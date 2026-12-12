@@ -1,0 +1,262 @@
+# What's new in Efira for Android
+
+## v1.35-beta (940) · 2026-12-12
+
+- NR-DC on MediaTek and Pixel too; with one carrier in each group the title is just «NR-DC».
+- Uplink CA: SCells with an uplink come from RRC — no more extra UL carriers.
+- Pwr Headr.: from the phone's maximum on the band and the network's limit; its own scale in Customize → Legends.
+- Forcing: a template applied over another undoes what the previous one set; on Pixel a template switches straight from one with a cell lock.
+- Charts: «Line → Steps» draws steps on every modem chart.
+- Qualcomm NSA: the NR leg shows at once, not 3s later.
+- Events: grouped under a sticky time, rows show milliseconds; tap a row for its full text; failures in red.
+- Scripts: after Call and Answer, Efira comes back over the dialer (with root or Shizuku).
+- Modem logs: an open log takes half as much memory.
+- Title: the voice service (VoLTE / VoNR / VoWiFi) after the network name — Customize → Pages, off by default.
+- NR: BWP-ID and Ports stay after RRC Release while the phone stays on the same cell.
+- Other fixes.
+
+## v1.3-beta (904) · 2026-12-10
+
+- Modem pages: a page you come back to opens from its top.
+- LTE SCells keep their order — S1, S2, S3 no longer swap places by level.
+- Forcing: «All / Invert» for bands in templates and in All bands; B11 and B21 in Asian bands.
+- Screenshots: «Trim empty space» cuts the empty bottom of short pages too (Settings → Screenshots).
+- Other fixes.
+
+## v1.25-beta (847) · 2026-12-10
+
+- Info on Pixel: a SIM tab, IMS for each SIM, Device and RIL.
+- Info → SIM: networks sorted by code, with the country's flag and the operator.
+- Modem logs: search and sorting; unsaved sessions go to the unsaved folder beside logs in your folder.
+- Speed test: «Stop» stops at once.
+- Modem pages are 90% size by default.
+- Charts: band beside EARFCN in eNB TX Antenna Differences.
+- Other fixes.
+
+## v1.2-beta (808) · 2026-12-10
+
+- Updates: a bar on the modem page shows what's new and offers «Restart»; an update never installs under the open app.
+- UE Capability: 1024-QAM in NR downlink per band; very long messages are decoded.
+- Quiet seconds: RB and BLER show 0, not a dash; MIMO, MCS and CQI keep their last value.
+- Map: the track ahead of a rewound moment keeps its colours, dimmed.
+- Colour picker: a «Shades» row.
+- Other fixes.
+
+## v1.1-beta (758) · 2026-12-09
+
+- 5G: the cell's vendor from its SIB1 — Ericsson, Huawei, Nokia, Samsung or Rakuten.
+- NR: carrier width from the cell's own SIB1 / RRC.
+- Uplink values stay while the cell is the same.
+- Forcing: «Whole channel» LTE lock without a PCI, also on SIM 2 (Qualcomm); templates can lock an NR cell.
+- Logs: «Export as .qmdl» (.sdmraw, .muxraw) in the log's ⋯ menu.
+- Qualcomm: NR and EN-DC combinations on more phones, like Fairphone 6; the cause of a lost LTE link; Signalling keeps up on busy logs.
+- Galaxy with Exynos: NR carriers, cell identity and RRC state on older modems.
+- 5G mmWave: logs of the NR-DC second cell group are read.
+- Screenshots: «Full page by default».
+- Fixed: Pixel cell identity and levels; TA, Ports and BWP no longer carry over to another cell.
+- Qualcomm: events on phones with a separate 5G modem, like Sony Xperia 5 II.
+- Other fixes.
+
+## v1.0-beta (676) · 2026-12-07
+
+- Screenshots: a shutter next to the floating bar takes the screen or the whole page, with crop and a caption (Settings → Screenshot button).
+- Modem logs: folders and «Record here»; logs are kept in Documents/Efira by default.
+- Signalling: far more decoded field by field — 5G / LTE NAS, 2G and 3G; Filter templates; a very long message can be shared or saved as .txt.
+- Speed test: public LibreSpeed servers to pick from.
+- Qualcomm: Info → Modem → RF front end; Info → EFS → Decoded shows the modem's settings in plain words.
+- Galaxy with Exynos and root: Forcing without the engineering menu; NR next to LTE on older Galaxy modems.
+- 5G mmWave: NR-DC shown as «NR-DC 1+7CA», its second cell group from the modem.
+- Forcing: long-press a cell in the Cell table to lock it, even when paused; templates keep Voice / Data centric.
+- Customize → Pages: «Dense rows» and value names at the left edge.
+- Qualcomm: Snapdragon X105 phones like Motorola signature 27 read much better; SA Access Channel and VoNR latency filled in.
+- Pixel: an NR SA cell lock holds during a connection; Data preferences work with KernelSU too.
+- The app is faster: modem pages, map, Car mode and switching between sections.
+- Fixed: Preferred network type no longer reverts on Samsung phones with Qualcomm.
+- Other fixes.
+
+## v0.99-alpha (565) · 2026-12-03
+
+- Pixel with root: Forcing → Data preferences turns off NR and LTE CA, UL CA and MIMO.
+- MediaTek Dimensity: cells, their IDs and the mode come from the modem, 2G and 3G too; NR neighbours with all their beams.
+- MediaTek: a cell lock now holds during a connection too.
+- Forcing reads the modem again when you come back to Efira or pull the page down.
+- The modem notification shows both SIMs, the one with mobile data first.
+- Signalling → Fields: levels and thresholds in dBm / dB, like «rsrp : 88 (−69 … −68 dBm)».
+- Cell table: «Mark the beams of the cells in use» in Customize → Cell table.
+- 5G SA: CSI-RSRP for secondary cells too; NR CQI bars are amber, as in LTE.
+- Qualcomm: modem pages on phones with diag-router, like Motorola signature.
+- Fixed: PCell in the SA CA Matrix right after start (Qualcomm), search arrows in Signalling, a crash in the combinations editor.
+
+## v0.95-alpha (535) · 2026-12-02
+
+- Indoor: walk a building with its floor plan instead of the map (Map → Layers → Indoor testing).
+- Speed test: every cell of the test with its time and speed; a test stopped by hand is kept in history.
+- CA combinations: UL Tx switching is read — the uplink of such a combination is its best band, not the sum; the UL column wraps instead of being cut.
+- MediaTek Dimensity: fixed LTE throughput per cell under load and missing SS-SINR.
+- MediaTek: raw DIAG is saved as .muxraw.
+- Qualcomm: no more network «000 000» and wrong TAC at NR handovers.
+- Fixed: satellites page and GPS test on Android 10.
+
+## v0.9-alpha (502) · 2026-12-01
+
+- Signalling: many more hints on messages — LTE and 5G link, capabilities, cell settings, registration etc.
+- Signalling → Customize: a message can open on Overview or Fields.
+- LTE CA Matrix and MIMO: transmission mode by name, like «TM3-OL SM».
+- Cell tables: «Dense rows» fit more cells, «Shade the cells in use», and the table header can be turned off.
+- Speed test: data used, live during the test; long tests run their full time.
+- The modem notification shows the SIM with mobile data.
+- Qualcomm and MediaTek: cells no longer in use leave the pages at once.
+- Qualcomm with root: a cell lock the modem refuses at first is tried again.
+- Qualcomm: modem logs start on phones like Xiaomi 13 Pro.
+- Data preferences: two-choice rows are a switch; «Modem's own» instead of «—».
+- MediaTek: right LTE throughput when the modem undercounts.
+
+## v0.89-alpha (464) · 2026-11-30
+
+- MediaTek: Forcing locks 2G / 3G cells and turns LTE carrier aggregation on or off.
+- MediaTek with root: Forcing works for SIM 2 too.
+- Forcing → Calls: VoLTE, Wi-Fi calling and VoNR switches for each SIM (root or Shizuku).
+- MediaTek Dimensity: call throughput during a call; set-up LTE secondary carriers stay in the cell table.
+- Events: tapping an event no longer hides the ones after it.
+- Car mode: you can swipe along the bottom bar.
+- Fixed: a SIM on a 2G / 3G cell is no longer titled «LTE».
+- Fixed: «All» for preferred bands in Forcing templates now works.
+
+## v0.85-alpha (443) · 2026-11-29
+
+- Logs → Share: an amber warning when Anonymous copy is off — the log goes as recorded.
+- Log links on efira.app: keep for 1 hour/12 hours/a day, 7 or 30 days.
+- VoNR / VxLTE Analysis on Qualcomm: codec with bandwidth and rate, like «EVS-SWB 13.2 kbps».
+- Qualcomm: RRC messages the modem writes in segments are joined (UE capabilities on newer modems).
+- Signalling: going to an opened message's time in a log no longer moves the list.
+- Fixed: Car mode trip summary counts from the first second.
+
+## v0.8-alpha (433) · 2026-11-29
+
+- Car mode: the levels of one or two SIMs in big type, alone or over the modem map, with voice, marks and a trip
+  summary (⋯ → Car mode; what it shows is in Settings).
+- Web Efira Viewer: share a log as a link or open a file on the site (efira.app/mlog); Download and Open in Efira there.
+- CA combos: share as a link on efira.app, a web page or a file; on the site — filters, columns, two lists compared.
+- Settings → Backup: export, import and reset settings; settings and scripts can be shared by link.
+- Scripts: share as a file, a message or a link; take them from files and other apps.
+- Info → EFS (Qualcomm with root): browse and edit the modem's files, with permissions and ZIP export.
+- Qualcomm with root (experimental): EFS, NV and the LTE channel lock also on phones without /dev/diag (not tested).
+- Raw DIAG in logs (Settings → Modem): Off, Standard or Everything; export to .qmdl, .sdmraw and .mtkraw.
+- Modem logs: «Start new log» under Saved.
+- Shannon: 3G serving cell and WCDMA pages; Ec/No added on all modems.
+- Qualcomm: CA combos of Snapdragon 8 Elite and 8 Elite Gen 5; media rows in VoNR / VxLTE Analysis.
+- 5G NAS: URSP rules with slices, also in anonymous logs.
+- Peak rates: TDD bands by their frame pattern, which you can pick.
+- Start button for scripts/speedtests on the right (Settings → Appearance).
+- Signalling: the opened message stays marked; long SIP lines wrap.
+- Data preferences: a switch the modem refused shows what it will be after a modem restart, with a restart button.
+- Fixed: the app no longer closes when a root helper is lost; Back closes a sheet, not the page under it.
+- Other fixes.
+
+## v0.7-alpha (284) · 2026-11-27
+
+- Settings → Modem → DIAG reading: DCI or Memory device (Qualcomm with root).
+- Charts: values in the legend, hold to read a moment, time under the chart.
+- SA: BWP table and BWP-ID; SSB Index, SC Offset and TDD slots in Cell Configurations.
+- NR-NSA: fixed LTE CA Matrix UL page; Cell Configurations show the NR leg.
+- Signalling: coloured hints next to the message name.
+- Fixed: scripts and speed tests on the mobile network with a VPN on.
+- Other fixes.
+
+## v0.65-alpha (251) · 2026-11-26
+
+- Forcing: Usage setting, voice- or data-centric for each SIM (Qualcomm with root; Shannon on Android 13+).
+- MediaTek Dimensity (experimental): GSM signalling and measurements, LTE secondary carriers in the cell table.
+- The first launch after an update is faster.
+- Smoother floating bar on 60 Hz screens.
+- Modem map: fewer switches in Layers; My files and map lines are also in Settings.
+- Signalling: very long values wrap.
+- Fixed: long screenshots of Speed test and Scripts.
+- Other fixes.
+
+## v0.6-alpha (229) · 2026-11-25
+
+- GPS spoofing is detected: the location comes from the network until the real GPS is back.
+- MediaTek Dimensity (experimental): VoNR and VoLTE calls, SIP, TX powers, per-carrier throughput, neighbours and more.
+- Pixel 11 (experimental): LTE and NR band lock with root.
+- Qualcomm: 5G NAS messages are decoded; PUCCH and SRS power in SA.
+- Forcing without root: rewritten, locks finish faster.
+- SCell colours: a colour for each SCell, eight templates.
+- Data preferences: new layout.
+- Other fixes.
+
+## v0.5-alpha (191) · 2026-11-24
+
+- Modem logs: share or save an anonymous copy.
+- Privacy: cell IDs stay on screen but are covered in screenshots and recordings (Android 12+).
+- Long-press an NR cell to lock it or its channel.
+- MediaTek Dimensity (experimental): signalling, LTE, neighbours, more NR data; fixed the modem not being found after
+  reopening the app.
+- Swipes: floating bar, modem pages, Speed test and script windows.
+- Modem map: search in your own cell files.
+- Signalling: arrows to the previous and next message.
+- CA combos: show or hide repeated bands (n78+n78).
+- Qualcomm: fixed NR CA and UL MIMO switches, CA combos filter, SIM 2 and logs after a modem restart.
+- After a crash, its cause is saved to the Debug archive.
+- Fixed: too thin font on some phones (MIUI).
+- Fixed: logs cut short or lost; false Speed test peak.
+- Other fixes.
+
+## v0.4-alpha (129) · 2026-11-23
+
+- Logs open 4–5× faster.
+- Signalling: many more message hints, and new headers (Customization → Signaling and events).
+- Modem map: speed and value labels along the track, cell names, search, movement speed.
+- Modulation and rank charts: a summary of shares under the legend.
+- Speed test can run for up to an hour.
+- Fixed: long recordings are no longer cut every 3 hours.
+- Fixed: false NR speed spikes on Shannon.
+- Other fixes.
+
+## v0.36-alpha (108) · 2026-11-22
+
+- Forcing templates can lock an LTE cell or channel.
+- Shannon: a template's network lock holds in Limited service.
+- Shannon: Clear all after a network lock works again.
+
+## v0.35-alpha (101) · 2026-11-22
+
+- Customization: sections, and your own SCell colours.
+- Signalling: message hints in the list (Customization → Signaling and events).
+- Other fixes.
+
+## v0.3-alpha (90) · 2026-11-22
+
+- Home screen widgets: serving cell, signal chart, modem log, forcing templates, speed test and cell site.
+- A new first-launch page asks for permissions one by one.
+- Logging keeps going with the screen off.
+- Settings → Battery saving: location only while the map is open, and keep the screen on.
+- Forcing templates can also lock a network (PLMN).
+- Qualcomm: a network lock survives airplane mode, and Limited service shows the cell the phone is on.
+- SA CA matrices: more rows in DL and UL, and table and card layouts.
+- Shannon: per-carrier values, uplink CA, VoLTE packet loss, steadier RB, MCS and BLER.
+- Signalling: scroll bars, and messages can be selected and copied.
+- Scripts: delete several at once; http:// works for scripts and your own speed server.
+- Fixes: map tracks, replay timeline on long logs, false locks in Forcing, root dropping out.
+
+## v0.2-alpha (49) · 2026-11-21
+
+- New Settings page: tap the gear in the floating bar.
+- What's new: this list, in Settings → Updates.
+- Hide cell IDs for screenshots: double-tap a PCI, TAC or cell ID.
+- Requirements and Debug archive are now at the bottom of Settings.
+- Signalling: message meanings for 5G NAS, 2G and 3G.
+- Open .mlog files shared from other apps.
+- More display formats, and separate settings for SIM 1 and SIM 2.
+- Shannon forcing fixed: bands can be changed after «NR SA only».
+- The map uses OpenStreetMap by default.
+
+## v0.1-alpha (22) · 2026-11-20
+
+- Modem pages for Qualcomm, Shannon and MediaTek (with root or Shizuku): serving cells, CA, MIMO, signalling, events and
+  more.
+- Modem logs with replay; a map with the track and your own cell files.
+- Forcing: technologies, bands, frequency and cell locks.
+- Modem capabilities and CA combos.
+- Speed test and scripts.
+- Updates right in the app.
