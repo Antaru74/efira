@@ -56,7 +56,7 @@
 #include "efira_socket.h"
 
 /* The app checks the version and replaces a helper of another build with its own. */
-#define HELPER_VERSION "efira-80"
+#define HELPER_VERSION "efira-83"
 /* The socket name; "-name <abstract name>" overrides it, so two helper builds can run on one phone. */
 static const char *socket_name = "efira_diag";
 #define WATCHDOG_MS 15000             /* the app asks about once a second; after this much silence the helper exits */
@@ -140,6 +140,8 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int sim_tags = 0;                /* libdiag granted the header naming each log's SIM */
 static long n_logs = 0;                 /* logs given to the readers since start */
 static long heard_ms;                   /* when the last log or event of any SIM came; initially the start time */
+static int tags_seen;                   /* a log came with the header naming its SIM: from then on only such logs and
+                                         * events count for heard_ms (decode_locked) */
 static const char *lib_route = "default";   /* how libdiag was opened: "default" or "sphal" */
 static volatile int draining;           /* the helper is exiting: callbacks do nothing */
 static char logs_off[200];              /* why no log is read, when none is: the first obstacle in libdiag */
@@ -328,7 +330,11 @@ static void decode_locked(int sub, int tagged, const uint8_t *ptr, int len) {
         return;
     }
     sim_select(sub - 1);
-    S->last_log = heard_ms = now_ms();
+    /* Once the modem names logs' SIMs, a log without the header is not taken as a sign of the modem: the raw stream's
+     * ranges also bring other processors' logs (0x19DA at 400/s on a Snapdragon 750G), which go on while
+     * the modem restarts and has forgotten the subscription. */
+    if (tagged) tags_seen = 1;
+    if (tagged || !tags_seen) S->last_log = heard_ms = now_ms();
     n_logs++;
     /* The raw stream and the samples keep the original subscription, so a secondary group's log stays distinct. */
     stream_keep(0x10, given, ptr, len);               /* the raw stream, while the app asks for it */
@@ -440,7 +446,7 @@ static void event_from(int src, const uint8_t *ptr, int len) {
     head_keep(ev_heads, HEADS, &ev_heads_n, ptr, len);
     n_events++;
     if (at < 0) n_events_unread++;
-    heard_ms = now_ms();
+    if (tagged || at == 11 || !tags_seen) heard_ms = now_ms();
     if (at < 0 || (decode_src >= 0 && src != decode_src)) { pthread_mutex_unlock(&lock); return; }
     /* The same modem's events come through its memory-device session with their SIM; these would be duplicates. */
     if (md_events_on && md_live(src)) {
@@ -470,8 +476,9 @@ static void event_md_locked(int sub, const uint8_t *event, int n) {
 }
 
 /* ── Resubscribing while nothing comes ─────────────────────────────
- * A restarted modem forgets which logs it was asked for. A Snapdragon 750G's kernel (4.19, /dev/diag) re-sends the
- * subscription; an SM8550's diag-router (kernel 5.15) does not: the modem is back after two seconds and
+ * A restarted modem forgets which logs it was asked for. A Snapdragon 750G's kernel (4.19, /dev/diag) re-sent the
+ * subscription after one restart, but not after its modem failed an assertion under heavy DCI logging; an SM8550's
+ * diag-router (kernel 5.15) does not: the modem is back after two seconds and
  * takes commands over the same DCI client, but no log comes on either SIM. So after QUIET_MS without a log or event (an
  * idle phone has some every paging cycle) the subscription is sent again, off then on, since an unchanged mask may
  * not be sent at all. Silence may be genuine (radio off), so the interval grows, up to QUIET_MOST_MS. The app also
@@ -1051,8 +1058,12 @@ int main(int argc, char **argv) {
         pthread_mutex_lock(&lock);
         int quiet = quiet_due(now_ms());
         pthread_mutex_unlock(&lock);
-        if (quiet) subscribe_again();
+        if (quiet) {
+            stream_silent(now_ms());
+            subscribe_again();
+        }
         stream_idle(now_ms());
+        stream_tick(now_ms());
         if (wait[0].revents & POLLIN) client_accept(&app, listener, app_uid);
         if (app.fd >= 0 && (wait[1].revents & (POLLIN | POLLHUP | POLLERR))) client_read(&app, &last_request);
     }

@@ -676,7 +676,7 @@ private fun ModemPage(
                     mapTitle = head.mapTitle,
                     toMap = mapForm,
                     panel = headPanel?.let { shown ->
-                        shown.primary?.let { primary -> { ModemSized(shownScale.floatValue, custom) { ServingPanel(shown, primary, card = false, hidable = !mapForm) } } }
+                        shown.primary?.let { primary -> { ModemSized(shownScale.floatValue, custom) { ServingPanel(shown, primary, modifier = if (mapForm) Modifier else Modifier.emptyTap(pageTap), card = false, hidable = !mapForm) } } }
                     },
                     panelLook = if (mapForm) Modifier else simFade.content.staleLook { staleness.value },
                 )
@@ -712,9 +712,9 @@ private fun ModemPage(
                     ModemSection.MODEM -> Column(Modifier.fillMaxSize()) {
                         // Room for the head, which is drawn over the sections.
                         Spacer(Modifier.headRoom { head.titleHeight })
-                        Column(Modifier.fillMaxWidth().weight(1f).then(simFade.content).staleLook { staleness.value }.emptyTap(pageTap)) {
-                            // Also above the notice cards, so they move as the panel comes and goes.
-                            Spacer(Modifier.headRoom { head.panelHeight })
+                        // The panel's room is outside the tap area: the panel lies below the sections and takes its own taps.
+                        // Also above the notice cards, so they move as the panel comes and goes.
+                        Column(Modifier.fillMaxWidth().weight(1f).then(simFade.content).staleLook { staleness.value }.roomAbove { head.panelHeight }.emptyTap(pageTap)) {
                             when {
                                 state.blocked == Blocked.PERMISSION -> Notice {
                                     CardMessage(stringResource(R.string.modem_permission_title), stringResource(R.string.modem_permission_text))
@@ -817,7 +817,7 @@ private fun ModemPage(
                                                 CompositionLocalProvider(LocalDensity provides pageDensity, LocalPageResizing provides (kotlin.math.abs(drawn - scale) > 0.0005f)) { MatrixNamesPage {
                                                 when (val page = pages.getOrElse(index) { ModemPage.CELLS }) {
                                                     // These two lists scroll themselves.
-                                                    ModemPage.SIGNALLING -> SignallingPage(view?.messages?.get(slot).orEmpty(), services.modem.decoder::decode, moment, services.settings.modemMessageZoom, services.settings.modemSignallingHidden, services.settings.modemSignallingTemplates, listPadding, newestLast, custom.signallingHints, custom.signallingHeaders, follow = custom.signallingFollow && holding, firstPane = custom.messagePane, logs = services.modem.logs)
+                                                    ModemPage.SIGNALLING -> SignallingPage(view?.messages?.get(slot).orEmpty(), services.modem.decoder::decode, moment, services.settings.modemMessageZoom, services.settings.modemSignallingHidden, services.settings.modemSignallingTemplates, listPadding, newestLast, custom.signallingHints, custom.signallingHeaders, follow = custom.signallingFollow && holding, firstPane = custom.messagePane, logs = services.modem.logs, originOf = { message -> (cursor?.session ?: liveSession)?.let { capabilityOrigin(it, slot, message.at) } })
                                                     ModemPage.EVENTS -> EventsPage(view?.events?.get(slot).orEmpty(), moment, listPadding, newestLast)
                                                     else -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState().also { scroll ->
                                                         // A page left for another starts at its top when swiped back to; the
@@ -851,6 +851,7 @@ private fun ModemPage(
                                                                 val ours = call?.live(if (holding) frame?.cursor?.at ?: System.currentTimeMillis() else System.currentTimeMillis()) == true
                                                                 val mine = accesses[shown.sim.slot].orEmpty()
                                                                 val standalone = sa(shown)
+                                                                val registered = androidSides[shown.sim.slot]?.ims
                                                                 if (shown.primary?.cell?.rat == Rat.GSM) {
                                                                     GsmRachPage(shown, gsmCells[shown.sim.slot])
                                                                 } else if (shown.primary?.cell?.rat == Rat.WCDMA) {
@@ -871,10 +872,10 @@ private fun ModemPage(
                                                                         accessed, diag?.nrRrcState, cell?.band ?: band.takeIf { !other }, cell?.scsKhz,
                                                                         call, diag?.rtpDown?.takeIf { ours }, diag?.rtpUp?.takeIf { ours },
                                                                         standalone = standalone, speech = diag?.speech?.takeIf { ours }, prachPower = diag?.nrPrachPower,
-                                                                        link = diag?.callLink?.takeIf { ours },
+                                                                        link = diag?.callLink?.takeIf { ours }, registered = registered,
                                                                     )
                                                                 } else {
-                                                                    RachPage(mine.filter { it.nr == null }, call, diag?.rtpDown?.takeIf { ours }, diag?.rtpUp?.takeIf { ours }, false, diag?.speech?.takeIf { ours }, diag?.callLink?.takeIf { ours })
+                                                                    RachPage(mine.filter { it.nr == null }, call, diag?.rtpDown?.takeIf { ours }, diag?.rtpUp?.takeIf { ours }, false, diag?.speech?.takeIf { ours }, diag?.callLink?.takeIf { ours }, registered)
                                                                 }
                                                             }
                                                             ModemPage.SESSIONS -> when {

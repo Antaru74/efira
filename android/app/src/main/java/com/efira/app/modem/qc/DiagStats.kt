@@ -549,7 +549,7 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
                 nrLayers = nrLayers, lteLayers = line.layers("lte"),
                 rtpDown = o.optJSONArray("rtp_down")?.let(::rtp), rtpUp = o.optJSONArray("rtp_up")?.let(::rtp),
                 speech = o.optJSONArray("speech")?.let { com.efira.app.modem.SpeechCodecs(if (it.isNull(0)) null else it.optString(0), if (it.isNull(1)) null else it.optString(1)) },
-                callLink = callLink(line.whole("rtt"), o.optJSONArray("rohc")),
+                callLink = callLink(line.whole("rtt"), o.optJSONArray("rohc"), line.whole("rtp_rat")),
                 nrRrcState = line.text("nr_rrc"), nrPrachPower = line.number("nr_prach"),
                 debug = line.json.optJSONObject("dbg")?.let(ModemDebug::parse),
                 gprs = o.optJSONObject("gprs")?.let(::gprs),
@@ -677,12 +677,13 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
         }
 
         /**
-         * "rtt" (ms) and "rohc" ([received, sent] %, null for none) as the helper and [toJson] write them; null
-         * without either.
+         * "rtt" (ms), "rohc" ([received, sent] %, null for none) and "rtp_rat" (1 LTE, 2 WLAN, 3 NR5G) as the helper
+         * and [toJson] write them; null without any.
          */
-        private fun callLink(rtt: Int?, rohc: JSONArray?): com.efira.app.modem.CallLink? {
+        private fun callLink(rtt: Int?, rohc: JSONArray?, rat: Int?): com.efira.app.modem.CallLink? {
             fun rate(at: Int) = rohc?.takeIf { it.length() > at && !it.isNull(at) }?.getDouble(at)
-            return com.efira.app.modem.CallLink(rtt?.takeIf { it > 0 }, rate(0), rate(1)).takeIf { it.roundTripMs != null || it.rohcDown != null || it.rohcUp != null }
+            return com.efira.app.modem.CallLink(rtt?.takeIf { it > 0 }, rate(0), rate(1), com.efira.app.modem.CallLink.accessOf(rat))
+                .takeIf { it.roundTripMs != null || it.rohcDown != null || it.rohcUp != null || it.access != null }
         }
 
         /** A call's RTP as [toJson] writes it (without SSRC), or a MediaTek one as MtkCall writes it (with SSRC). */

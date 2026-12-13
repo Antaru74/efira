@@ -9,12 +9,16 @@ import org.json.JSONObject
  * modem log while raw DIAG logging is on. Polled once a round, one reply at a time while the helper has more (up to its
  * whole ring, or [ROUND_MS] per round); each reply becomes a [DiagRecord] as is. When turned off, the helper is told
  * once (it re-subscribes to the modem's usual logs); without polls it would also stop by itself after a while. Losses
- * in the helper's ring or the kernel go into the log's journal, so the log records its gaps.
+ * in the helper's ring or the kernel go into the log's journal, so the log records its gaps, and so does the level the
+ * helper actually gives: a Qualcomm helper records everything only through the modem's logging session, and gives the
+ * standard set while it can't have one ("md") or after the modem restarted under everything ("most").
  */
 internal class RawStream(private val source: Int) {
     private var since = 0L
     private var on = false
     private var dropped = -1
+    private var level = -1
+    private var most = 2
 
     /**
      * One round: [wanted] whether the setting is on, [all] whether to ask for everything the modem has (Qualcomm level
@@ -24,6 +28,7 @@ internal class RawStream(private val source: Int) {
         if (!wanted || sink == null) {
             if (on) runCatching { helper.request(JSONObject().put("cmd", "diag").put("on", false)) }
             on = false
+            level = -1
             return
         }
         val started = android.os.SystemClock.elapsedRealtime()
@@ -34,8 +39,17 @@ internal class RawStream(private val source: Int) {
                 on = true
                 return
             }
-            if (!on) ModemJournal.add("Raw DIAG: on, level ${line.optInt("level")}")
+            val now = line.optInt("level")
+            if (now != level) {
+                val md = line.optString("md")
+                val why = if (md.isEmpty() || md == "starting") "" else " (everything needs the modem's logging session: $md)"
+                ModemJournal.add((if (on) "Raw DIAG: level $now" else "Raw DIAG: on, level $now") + why)
+                level = now
+            }
             on = true
+            val mostNow = line.optInt("most", 2)
+            if (mostNow < most) ModemJournal.add("Raw DIAG: the modem restarted while everything was recorded; the standard set from here on")
+            most = mostNow
             since = line.optLong("last", since)
             val lost = line.optLong("lost")
             if (lost > 0) ModemJournal.add("Raw DIAG: $lost logs lost (the helper's ring ran over before they were read)")

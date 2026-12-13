@@ -13,7 +13,7 @@ import java.io.File
 
 /**
  * Fills an LTE carrier's band and width when the modem names the cell but not them ([withLteBands]), as an X55
- * on Kyivstar does for its B3 SCell. The RRC widths come from an X52 reconfiguration
+ * does for its B3 SCell. The RRC widths come from an X52 reconfiguration
  * (Telekom.de: B3 1300 PCell, SCells B3 1444 / PCI 386 and B8 3749 / PCI 140, both n50) whose B184 named neither
  * SCell's band.
  */
@@ -42,24 +42,24 @@ class LteBandsTest {
     private fun shown(frame: NrFrame?, vararg carriers: String): List<Pair<Int?, Double?>> {
         val diag = DiagStats.parse(org.json.JSONObject("""{"ok":true,"ms":1000,"carriers":[${carriers.joinToString(",")}],"nr":[]}"""))
         val pcell = RadioCell(rat = Rat.LTE, role = CellRole.PRIMARY, pci = 74, arfcn = 3025)
-        val sim = SimRadio(1, 0, "Kyivstar", NetworkMode.LTE, listOf(pcell), diag = diag)
+        val sim = SimRadio(1, 0, "Vodafone", NetworkMode.LTE, listOf(pcell), diag = diag)
         return ResolvedSim(sim, null, ResolvedCell(pcell, null), emptyList(), emptyList()).withLteBands(frame).sim.diag!!.carriers.map { it.band to it.bandwidthMhz }
     }
 
     @Test
     fun theChannelsBandAndTheWidthRrcGave() {
-        val kyivstar = arrayOf(
+        val cells = arrayOf(
             """{"slot":0,"earfcn":3025,"pci":74,"state":2,"band":7,"bw":15.0}""",
             """{"slot":1,"earfcn":499,"pci":68,"state":2,"band":1,"bw":20.0}""",
             """{"slot":2,"earfcn":1500,"pci":5,"state":2}""",
         )
         // Without RRC: only the band, from the channel.
-        assertEquals(listOf(7 to 15.0, 1 to 20.0, 3 to null), shown(null, *kyivstar))
+        assertEquals(listOf(7 to 15.0, 1 to 20.0, 3 to null), shown(null, *cells))
         // With RRC: that cell's width; another PCI on the channel is another cell.
-        assertEquals(listOf(7 to 15.0, 1 to 20.0, 3 to 20.0), shown(NrFrame(lteWidths = mapOf(LteCellId(1500, 5) to 20.0)), *kyivstar))
-        assertEquals(listOf(7 to 15.0, 1 to 20.0, 3 to null), shown(NrFrame(lteWidths = mapOf(LteCellId(1500, 6) to 20.0)), *kyivstar))
+        assertEquals(listOf(7 to 15.0, 1 to 20.0, 3 to 20.0), shown(NrFrame(lteWidths = mapOf(LteCellId(1500, 5) to 20.0)), *cells))
+        assertEquals(listOf(7 to 15.0, 1 to 20.0, 3 to null), shown(NrFrame(lteWidths = mapOf(LteCellId(1500, 6) to 20.0)), *cells))
         // The modem's own values win.
-        assertEquals(listOf(7 to 15.0, 1 to 20.0, 3 to null), shown(NrFrame(lteWidths = mapOf(LteCellId(499, 68) to 10.0)), *kyivstar))
+        assertEquals(listOf(7 to 15.0, 1 to 20.0, 3 to null), shown(NrFrame(lteWidths = mapOf(LteCellId(499, 68) to 10.0)), *cells))
     }
 
     @Test
@@ -108,7 +108,7 @@ class LteBandsTest {
     fun aSimWithNothingMissingIsTheSame() {
         val diag = DiagStats.parse(org.json.JSONObject("""{"ok":true,"ms":1000,"carriers":[{"slot":0,"earfcn":3025,"pci":74,"state":2,"band":7,"bw":15.0},{"slot":1}],"nr":[]}"""))
         val pcell = RadioCell(rat = Rat.LTE, role = CellRole.PRIMARY, pci = 74, arfcn = 3025)
-        val resolved = ResolvedSim(SimRadio(1, 0, "Kyivstar", NetworkMode.LTE, listOf(pcell), diag = diag), null, ResolvedCell(pcell, null), emptyList(), emptyList())
+        val resolved = ResolvedSim(SimRadio(1, 0, "Vodafone", NetworkMode.LTE, listOf(pcell), diag = diag), null, ResolvedCell(pcell, null), emptyList(), emptyList())
         assertSame(resolved, resolved.withLteBands(NrFrame(lteWidths = mapOf(LteCellId(1500, 5) to 20.0))))
     }
 }

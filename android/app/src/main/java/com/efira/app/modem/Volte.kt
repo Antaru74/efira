@@ -52,11 +52,29 @@ data class SpeechCodecs(val down: String?, val up: String?)
  * RTCP and header compression stats beside RTP (Qualcomm, helper efira-71+: 0x156A, 0x1361, 0x1362). [roundTripMs] is
  * the last round trip the modem computed from an RTCP report block during the call. [rohcDown] and [rohcUp] are
  * compressed header bytes as a share of the original over the last second, % (smaller means better compression).
+ * [access] is what the modem tagged the last speech packet with (0x1568 RAT, helper efira-81+): LTE, WLAN or NR5G.
  * Null where the modem reported none.
  */
-data class CallLink(val roundTripMs: Int?, val rohcDown: Double?, val rohcUp: Double?) {
+data class CallLink(val roundTripMs: Int?, val rohcDown: Double?, val rohcUp: Double?, val access: ImsVoice? = null) {
     /** Half the round trip, whole ms. */
     val latencyMs: Int? get() = roundTripMs?.let { it / 2 }
+
+    companion object {
+        /** The RAT number of 0x1568 (1 LTE, 2 WLAN, 3 NR5G) as an access, and back. */
+        fun accessOf(rat: Int?): ImsVoice? = when (rat) {
+            1 -> ImsVoice.LTE
+            2 -> ImsVoice.WIFI
+            3 -> ImsVoice.NR
+            else -> null
+        }
+
+        fun ratOf(access: ImsVoice?): Int? = when (access) {
+            ImsVoice.LTE -> 1
+            ImsVoice.WIFI -> 2
+            ImsVoice.NR -> 3
+            else -> null
+        }
+    }
 }
 
 enum class CallState(val label: String) { CALLING("Calling"), RINGING("Ringing"), CONNECTED("Connected"), ENDED("Ended"), FAILED("Failed") }
@@ -74,6 +92,8 @@ data class VolteCall(
     val codecs: Map<Int, String>,
     val startedAt: Long,
     val updatedAt: Long,
+    /** The access the phone last named in the dialog (P-Access-Network-Info); null before it did. */
+    val access: ImsVoice? = null,
 ) {
     /** True while the call is up or just ended, so its RTP belongs to this SIM. */
     fun live(now: Long): Boolean = state == CallState.CALLING || state == CallState.RINGING || state == CallState.CONNECTED || now - updatedAt < LINGER_MS
@@ -82,6 +102,14 @@ data class VolteCall(
         const val LINGER_MS = 15_000L
     }
 }
+
+/**
+ * What a call runs over, from the best source there is: the modem's tag on its RTP ([rtp]: Qualcomm), the access its
+ * SIP last named ([sip]), Android's IMS registration where that is over Wi-Fi or the other SIM ([registered]); else the
+ * serving cell, an NR one (SA) for VoNR. LTE / NR from Android itself is not used ([ImsVoice.labelOn]).
+ */
+fun callTechnology(rtp: ImsVoice?, sip: ImsVoice?, registered: ImsVoice?, nr: Boolean): ImsVoice =
+    rtp ?: sip ?: registered?.takeIf { it == ImsVoice.WIFI || it == ImsVoice.CROSS_SIM } ?: if (nr) ImsVoice.NR else ImsVoice.LTE
 
 /** Minimal SIP text parsing for call tracking. */
 class SipText(text: String) {
@@ -107,6 +135,19 @@ class SipText(text: String) {
 
     /** The CSeq method, i.e. what a response answers. */
     val cseqMethod: String? = header("CSeq")?.split(' ')?.getOrNull(1)
+
+    /**
+     * The access network named first in P-Access-Network-Info (TS 24.229 7.2A.4): 3GPP-NR as NR, 3GPP-E-UTRAN as LTE,
+     * IEEE-802.11 (any variant) as Wi-Fi; null without the header or for other accesses.
+     */
+    val access: ImsVoice? = header("P-Access-Network-Info")?.uppercase()?.let { info ->
+        when {
+            info.startsWith("3GPP-NR") -> ImsVoice.NR
+            info.startsWith("3GPP-E-UTRAN") -> ImsVoice.LTE
+            info.startsWith("IEEE-802.11") -> ImsVoice.WIFI
+            else -> null
+        }
+    }
 
     /** SDP media and payload types, if the message carries an SDP. */
     val video: Boolean = lines.any { it.startsWith("m=video") }
@@ -159,6 +200,8 @@ class VolteTracker {
             video = start.video || sip.video,
             codecs = if (sip.codecs.isNotEmpty()) sip.codecs else start.codecs,
             updatedAt = message.at,
+            // The phone's own messages only: a value in a message to it need not be its own access.
+            access = sip.access?.takeIf { message.uplink != false } ?: start.access,
         )
         return true
     }

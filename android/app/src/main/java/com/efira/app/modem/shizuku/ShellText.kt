@@ -333,6 +333,7 @@ object RegistryDump {
         fun group(name: String) = Regex("""$name: \[\s*(.*?)\s*\]""").find(properties)?.groupValues?.get(1)
             ?.split(',')?.map { it.trim().removePrefix("/") }?.filter { it.isNotEmpty() }.orEmpty()
         val addresses = group("LinkAddresses").map { it.substringBefore('/') }
+        val qci = Regex("""(?:qosClassId|fiveQi)=(\d+)""").find(qos)?.groupValues?.get(1)
         return DataLink(
             id = id,
             state = state,
@@ -346,7 +347,8 @@ object RegistryDump {
             dns = group("DnsAddresses"),
             pcscf = group("PcscfAddresses"),
             mtu = Regex("""MTU: (\d+)""").find(properties)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 },
-            qci = Regex("""(?:qosClassId|fiveQi)=(\d+)""").find(qos)?.groupValues?.get(1),
+            qci = qci,
+            nrQos = qci?.let { "NrQos" in qos },
             // Android 17 appends the code: "NONE(0x0)".
             failCause = cause.takeIf { it != "NONE" && !it.startsWith("NONE(") },
         )
@@ -397,18 +399,19 @@ object ModemActivity {
  * and the dedicated bearers. The radio HAL reports them from 1.6; earlier the line has "null" and an empty list.
  */
 object DataCallQos {
-    class Call(val cid: Int, val qci: String?, val flows: List<com.efira.app.modem.QosFlow>)
+    /** [nrQos]: whether the default QoS is a 5G one (NrQos), [qci] then being a 5QI; null without a default QoS. */
+    class Call(val cid: Int, val qci: String?, val flows: List<com.efira.app.modem.QosFlow>, val nrQos: Boolean? = null)
 
     // Telephony's own text (DataCallResponse) and, from Android 13, the radio HAL's AIDL form
     // (SetupDataCallResult{cause: NONE, cid: 18, …, defaultQos: Qos.eps(EpsQos{qci: 5, …}), qosSessions: […]}).
     private val CID = Regex("""\bcid[=:]\s*(-?\d+)""")
-    private val DEFAULT = Regex("""defaultQos[=:]\s*(?:Qos\.(?:eps|nr)\()?(?:EpsQos|NrQos) ?\{ ?(?:qosClassId|fiveQi|qci)[=:]\s*(\d+)""")
+    private val DEFAULT = Regex("""defaultQos[=:]\s*(?:Qos\.(?:eps|nr)\()?(EpsQos|NrQos) ?\{ ?(?:qosClassId|fiveQi|qci)[=:]\s*(\d+)""")
     private val FLOW = Regex(
-        """QosBearerSession\{ ?qosBearerSessionId=(-?\d+) qos=(?:EpsQos|NrQos) ?\{ ?(?:qosClassId|fiveQi)=(\d+) """ +
+        """QosBearerSession\{ ?qosBearerSessionId=(-?\d+) qos=(EpsQos|NrQos) ?\{ ?(?:qosClassId|fiveQi)=(\d+) """ +
             """downlink=Bandwidth ?\{ ?maxBitrateKbps=(-?\d+) guaranteedBitrateKbps=(-?\d+) ?\} uplink=Bandwidth ?\{ ?maxBitrateKbps=(-?\d+) guaranteedBitrateKbps=(-?\d+)""",
     )
     private val FLOW_AIDL = Regex(
-        """QosSession\{qosSessionId: (-?\d+), qos: Qos\.(?:eps|nr)\((?:EpsQos|NrQos)\{(?:qci|fiveQi): (\d+), """ +
+        """QosSession\{qosSessionId: (-?\d+), qos: Qos\.(?:eps|nr)\((EpsQos|NrQos)\{(?:qci|fiveQi): (\d+), """ +
             """downlink: QosBandwidth\{maxBitrateKbps: (-?\d+), guaranteedBitrateKbps: (-?\d+)\}, uplink: QosBandwidth\{maxBitrateKbps: (-?\d+), guaranteedBitrateKbps: (-?\d+)\}""",
     )
 
@@ -416,10 +419,11 @@ object DataCallQos {
         val cid = CID.find(call)?.groupValues?.get(1)?.toIntOrNull() ?: return@mapNotNull null
         fun rate(text: String) = text.toIntOrNull()?.takeIf { it > 0 }
         val flows = (FLOW.findAll(call) + FLOW_AIDL.findAll(call)).map { match ->
-            val (id, qci, down, guaranteedDown, up, guaranteedUp) = match.destructured
-            com.efira.app.modem.QosFlow(id.toInt(), qci, rate(down), rate(guaranteedDown), rate(up), rate(guaranteedUp))
+            val (id, kind, qci, down, guaranteedDown, up, guaranteedUp) = match.destructured
+            com.efira.app.modem.QosFlow(id.toInt(), qci, rate(down), rate(guaranteedDown), rate(up), rate(guaranteedUp), nrQos = kind == "NrQos")
         }.toList()
-        Call(cid, DEFAULT.find(call)?.groupValues?.get(1), flows)
+        val default = DEFAULT.find(call)?.groupValues
+        Call(cid, default?.get(2), flows, default?.let { it[1] == "NrQos" })
     }
 }
 

@@ -11,7 +11,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
-/** 3G RRC from a Shannon modem (lifecell, Kyiv, SIM 1). */
+/** 3G RRC from a Shannon modem (SIM 1). */
 class UmtsCellTrackerTest {
     private val decoder = MessageDecoder { File("src/main/assets", it).inputStream() }
 

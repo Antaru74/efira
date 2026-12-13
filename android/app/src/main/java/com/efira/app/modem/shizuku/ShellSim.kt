@@ -2,12 +2,14 @@ package com.efira.app.modem.shizuku
 
 import com.efira.app.modem.qc.ModemInfoReads
 import com.efira.app.modem.qc.SimFiles
+import com.efira.app.modem.qc.Suci
+import com.efira.app.modem.qc.SuciScheme
 
 /**
  * Reads SIM files without root, as the shell user, through telephony's carrier-privileged card access: the same files
- * the Qualcomm path reads over QMI, plus the card's last registration locations. MF files (ICCID, EF.DIR) go through
- * telephony's file command; USIM files too where the radio accepts it without the application, else over a logical
- * channel to the USIM (Snapdragon radios need that). Read-only. Missing files are skipped; telephony refusing a call
+ * the Qualcomm path reads over QMI (DF.5GS ones included), plus the card's last registration locations. MF files
+ * (ICCID, EF.DIR) go through telephony's file command; USIM files too where the radio accepts it without the
+ * application, else over a logical channel to the USIM (Snapdragon radios need that). Read-only. Missing files are skipped; telephony refusing a call
  * (no Shizuku, no permission) is thrown to the caller.
  */
 internal object ShellSim {
@@ -22,8 +24,11 @@ internal object ShellSim {
 
     /** A logical channel to one of the card's applications; closing it releases it on the card. */
     interface Channel : AutoCloseable {
-        /** Sends one APDU (ISO 7816-4: 0xA4 SELECT, 0xB0 READ BINARY); the answer ends with the two status bytes. */
-        fun apdu(instruction: Int, p1: Int, p2: Int, p3: Int, data: String): ByteArray?
+        /**
+         * Sends one APDU (ISO 7816-4: 0xA4 SELECT, 0xB0 READ BINARY; [cla] without the channel bits); the answer ends
+         * with the two status bytes.
+         */
+        fun apdu(instruction: Int, p1: Int, p2: Int, p3: Int, data: String, cla: Int = 0x00): ByteArray?
     }
 
     /** Reads through [gate]. The root shell opens no channel on Android 13+, as that request carries a binder. */
@@ -33,7 +38,7 @@ internal object ShellSim {
         override fun open(aid: String): Channel? {
             val channel = ShellCalls.openChannel(subId, aid, gate) ?: return null
             return object : Channel {
-                override fun apdu(instruction: Int, p1: Int, p2: Int, p3: Int, data: String) = ShellCalls.channelApdu(subId, channel, instruction, p1, p2, p3, data, gate)
+                override fun apdu(instruction: Int, p1: Int, p2: Int, p3: Int, data: String, cla: Int) = ShellCalls.channelApdu(subId, channel, instruction, p1, p2, p3, data, gate, cla)
 
                 override fun close() {
                     runCatching { ShellCalls.closeChannel(subId, channel, gate) }
@@ -67,16 +72,28 @@ internal object ShellSim {
                 channel != null -> runCatching { selected(channel, USIM_ADF + under + "%04X".format(fileId)) }.getOrNull()
                 else -> null
             }
-            return SimFiles.ofContents(
+            val sim = SimFiles.ofContents(
                 iccidFile = iccid,
                 dir = dir,
                 // The ATR comes from the reader, not a file.
                 atr = null,
-                usim = ModemInfoReads.simFiles.associateWith { own(it) },
+                usim = ModemInfoReads.simFiles.associateWith { own(it) } + ModemInfoReads.fiveGsFiles.associateWith { own(it, DF_5GS) },
                 locations = SimFiles.locations(own(EF_LOCI), own(EF_PSLOCI), own(EF_EPSLOCI), own(EF_5GS3GPPLOCI, DF_5GS)),
-            ) ?: lastAnswer?.let { throw java.io.IOException("the card answered none of its files (last: $it)") }
+            ) ?: return lastAnswer?.let { throw java.io.IOException("the card answered none of its files (last: $it)") }
+            if (sim.suci != Suci.BY_SIM) return sim
+            return sim.copy(cardSuci = runCatching { cardSuci(card, channel, sim.apps.firstOrNull { it.kind == "USIM" }?.aid ?: usim) }.getOrNull())
         } finally {
             channel?.close()
+        }
+    }
+
+    /** GET IDENTITY ([SimFiles.cardSuci]) on the USIM channel already open, else on one opened for it. */
+    private fun cardSuci(card: Card, open: Channel?, aid: String): SuciScheme? {
+        val channel = open ?: card.open(aid.uppercase()) ?: return null
+        try {
+            return SimFiles.cardSuci { cla, ins, p1, p2, p3 -> channel.apdu(ins, p1, p2, p3, "", cla) }
+        } finally {
+            if (channel !== open) channel.close()
         }
     }
 

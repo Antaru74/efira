@@ -103,10 +103,13 @@ internal object ShellCalls {
             }
     }
 
-    /** One ISO 7816-4 command on a channel from [openChannel]: the card's reply followed by its two status bytes. */
-    fun channelApdu(subId: Int, channel: Int, instruction: Int, p1: Int, p2: Int, p3: Int, data: String, gate: Gate = ShizukuGate): ByteArray? {
+    /**
+     * One ISO 7816-4 command on a channel from [openChannel]: the card's reply followed by its two status bytes. [cla]
+     * without the channel bits; the radio adds them.
+     */
+    fun channelApdu(subId: Int, channel: Int, instruction: Int, p1: Int, p2: Int, p3: Int, data: String, gate: Gate = ShizukuGate, cla: Int = 0x00): ByteArray? {
         val transmit = method("iccTransmitApduLogicalChannel", 8) ?: throw IOException("telephony has no iccTransmitApduLogicalChannel")
-        val answer = transmit.callOn(telephony(gate), subId, channel, 0x00, instruction, p1, p2, p3, data) as? String ?: return null
+        val answer = transmit.callOn(telephony(gate), subId, channel, cla, instruction, p1, p2, p3, data) as? String ?: return null
         if (answer.length % 2 != 0) return null
         return runCatching { ByteArray(answer.length / 2) { answer.substring(it * 2, it * 2 + 2).toInt(16).toByte() } }.getOrNull()
     }

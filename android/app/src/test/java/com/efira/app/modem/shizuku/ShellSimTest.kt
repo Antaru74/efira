@@ -3,6 +3,8 @@ package com.efira.app.modem.shizuku
 import com.efira.app.modem.qc.SimFiles
 import com.efira.app.modem.qc.SimLocation
 import com.efira.app.modem.qc.SimPlmn
+import com.efira.app.modem.qc.Suci
+import com.efira.app.modem.qc.SuciScheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -17,6 +19,8 @@ class ShellSimTest {
         private val dir: List<ByteArray>,
         /** What a logical channel to the USIM reads, by path ("7FFF6F07"); null: the card offers no channel. */
         private val onChannel: Map<String, ByteArray>? = null,
+        /** The answer to GET IDENTITY on a channel, without the status bytes; null: the card refuses it. */
+        private val identity: ByteArray? = null,
     ) : ShellSim.Card {
         val asked = ArrayList<String>()
         var opened: String? = null
@@ -28,9 +32,10 @@ class ShellSimTest {
             return object : ShellSim.Channel {
                 var current: ByteArray? = null
 
-                override fun apdu(instruction: Int, p1: Int, p2: Int, p3: Int, data: String): ByteArray {
+                override fun apdu(instruction: Int, p1: Int, p2: Int, p3: Int, data: String, cla: Int): ByteArray {
                     val done = byteArrayOf(0x90.toByte(), 0x00)
                     return when (instruction) {
+                        0x78 -> if (cla == 0x80 && p2 == 1 && identity != null) identity + done else byteArrayOf(0x69, 0x85.toByte())
                         0xA4 -> {
                             current = reachable[data]
                             val file = current ?: return byteArrayOf(0x6A, 0x82.toByte())
@@ -87,10 +92,15 @@ class ShellSimTest {
                 "3F007FFF/6F7E" to bytes("C1 A2 B3 C4 62 F2 30 55 FB FF 00"),
                 "3F007FFF/6FE3" to bytes("0B F6 62 F2 30 80 01 05 D1 E2 F3 04 62 F2 30 55 FB 00"),
                 "3F007FFF5FC0/4F01" to ByteArray(20) { 0xFF.toByte() },
+                "3F007FFF5FC0/4F07" to bytes("A0 04 01 01 00 00 A1 05 80 01 32 81 00"),
+                "3F007FFF5FC0/4F0A" to bytes("F0 FF FF FF"),
             ),
             listOf(bytes("61 0E 4F 07 A0 00 00 00 87 10 02 50 04 55 53 49 4D FF")),
         )
         val sim = ShellSim.read(card)!!
+        // DF.5GS files are read under their directory.
+        assertEquals(listOf(SuciScheme(1, 50), SuciScheme(0, null)), sim.suciSchemes)
+        assertEquals("0", sim.routingIndicator)
         assertEquals("8949220000000123456", sim.iccid)
         assertEquals("262070123456789", sim.imsi)
         assertEquals(2, sim.mncLength)
@@ -209,5 +219,28 @@ class ShellSimTest {
             locations,
         )
         assertEquals(emptyList<SimLocation>(), SimFiles.locations(ByteArray(11) { 0xFF.toByte() }, null, ByteArray(18) { 0xFF.toByte() }, ByteArray(3)))
+    }
+
+    @Test
+    fun aCardThatConcealsItselfIsAskedForASuci() {
+        // Services 124 and 125 (byte 15, bits 3 and 4): the card calculates the SUCI and withholds EF.SUCI_Calc_Info.
+        val ust = ByteArray(16).also { it[15] = 0x18 }
+        val card = Card(
+            mapOf(
+                "3F007FFF/6F07" to bytes("08 29 26 70 10 32 54 76 98"),
+                "3F007FFF/6F38" to ust,
+            ),
+            listOf(bytes("61 0E 4F 07 A0 00 00 00 87 10 02 50 04 55 53 49 4D FF")),
+            onChannel = emptyMap(),
+            // A1: SUCI, 262 03, routing indicator 0, Profile A, key 5, then (part of) the scheme output.
+            identity = bytes("A1 0B 01 62 F2 30 F0 FF 01 05 AA BB CC"),
+        )
+        val sim = ShellSim.read(card)!!
+        assertEquals(Suci.BY_SIM, sim.suci)
+        assertEquals(SuciScheme(1, 5), sim.cardSuci)
+        assertEquals(true, sim.suciConcealed)
+        // A channel opened for it alone, to the USIM from EF.DIR, and closed.
+        assertEquals("A0000000871002", card.opened)
+        assertEquals(1, card.closed)
     }
 }

@@ -48,6 +48,8 @@ data class DataLink(
     val mtu: Int? = null,
     /** QCI (5QI in 5G) of the default bearer, where the radio interface reports it (Android 15+). */
     val qci: String? = null,
+    /** Whether [qci] came as a 5G QoS (NrQos), i.e. is a 5QI; null where the source does not say. */
+    val nrQos: Boolean? = null,
     /** Android's name for the failure cause; null if nothing failed. */
     val failCause: String? = null,
     /** Dedicated bearers (QoS flows in 5G), where the radio interface reports them (HAL 1.6+). */
@@ -63,6 +65,8 @@ data class QosFlow(
     val guaranteedDownKbps: Int? = null,
     val maxUpKbps: Int? = null,
     val guaranteedUpKbps: Int? = null,
+    /** Whether [qci] came as a 5G QoS (NrQos), i.e. is a 5QI; null where the source does not say. */
+    val nrQos: Boolean? = null,
 )
 
 class SimSessions(

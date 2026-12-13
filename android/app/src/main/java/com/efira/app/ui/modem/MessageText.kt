@@ -338,9 +338,11 @@ internal fun MessageText(
                         if (event.changes.count { it.pressed } >= 2) {
                             val factor = event.calculateZoom()
                             if (factor != 1f) zoomBy(factor, event.calculateCentroid(useCurrent = true))
-                            event.changes.forEach { it.consume() }
                             pinched = true
                         }
+                        // Up to the last lift: a drag node picks up the finger left after a pinch and jumps by the
+                        // distance moved since the first down (as in chartZoom).
+                        if (pinched) event.changes.forEach { it.consume() }
                     } while (event.changes.any { it.pressed })
                     if (pinched) keep(live)
                 }

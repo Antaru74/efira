@@ -1,5 +1,21 @@
 # What's new in Efira for Android
 
+## v1.4-beta (1011) · 2026-12-13
+
+- Signalling: SMS inside LTE and 5G NAS is decoded; ciphering chips name the layer — «RRC ciphering AES», «NAS ciphering AES».
+- Signalling: share combos straight from UE Capability Information; search and filter stay pinned with newest on top too.
+- UE Capability: DL 1024QAM per LTE band; choose how the peak counts 1024QAM.
+- Info → SIM: a SUCI row — whether the IMSI is hidden at 5G registration, and whether the phone or the SIM does it.
+- Info → SIM: network names checked worldwide, 479 more networks.
+- Info → MBN: search.
+- VxLTE: calls over Wi-Fi show as VoWiFi.
+- Title: VoLTE / VoNR follow the serving cell.
+- Qualcomm: Raw DIAG no longer crashes the modem at high speeds.
+- Qualcomm X60: NR powers.
+- Charts: no jump after a pinch.
+- Double-tap on PCI, TAC or Cell ID hides identifiers again.
+- Other fixes.
+
 ## v1.35-beta (940) · 2026-12-12
 
 - NR-DC on MediaTek and Pixel too; with one carrier in each group the title is just «NR-DC».

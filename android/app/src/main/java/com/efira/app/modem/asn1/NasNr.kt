@@ -249,10 +249,11 @@ internal object NasNr {
         }
     }
 
-    /** Payload container (§9.11.3.39), decoded in place: a session message, or a UE policy message (URSP, UE state). */
+    /** Payload container (§9.11.3.39), decoded in place: a session message, an SMS, or a UE policy message (URSP, UE state). */
     private fun payload(kind: Int, b: ByteArray): AsnNode {
         val inner = when (kind) {
             1 -> decode(b)?.children
+            2 -> NasGsm.sms("payloadContainer", b)?.children
             5 -> UePolicy.decode(b)
             else -> null
         }

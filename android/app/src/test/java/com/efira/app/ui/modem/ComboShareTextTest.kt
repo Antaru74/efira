@@ -3,6 +3,7 @@ package com.efira.app.ui.modem
 import com.efira.app.modem.qc.CaCombo
 import com.efira.app.modem.qc.CaComboSet
 import com.efira.app.modem.qc.ComboBand
+import com.efira.app.modem.qc.Qam1024Limit
 import com.efira.app.modem.qc.QcLogRaw
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -74,6 +75,26 @@ class ComboShareTextTest {
         assertTrue(text, "\nEN-DC: 1A⁴ n78A⁴₁₀₀ n78A⁴₁₀₀ · 12 layers · " in text)
         assertTrue(text, text.endsWith("G\n\nEfira"))
         assertTrue(text.length < ComboShareText.MESSAGE_MAX)
+    }
+
+    @Test
+    fun listsSentToANetworkSayWhereTheyWent() {
+        val sent = ComboSource("Efira", "Google Pixel 9", "", at, "UE Capability Information", sent = ComboSent("Vodafone (262 02)", "B1 B3 B7 n78"))
+        val summary = ComboShareText.summary(sent, set)
+        assertTrue(summary, summary.startsWith("Google Pixel 9\nSent to Vodafone (262 02) on 25.11.2026 22:06 · UE Capability Information\nAsked about B1 B3 B7 n78\nOnly what this network was told; the phone may support more\n\n"))
+        val parts = ComboShareText.parts(set, ComboScope.ALL, null)
+        assertEquals("Google Pixel 9 · LTE CA 3 · EN-DC 2 · NR CA 0 · sent to Vodafone (262 02)", ComboShareText.caption(sent, parts))
+        val text = ComboShareText.text(sent, set, parts, "")
+        assertTrue(text, text.startsWith("Efira — Google Pixel 9\nSent to Vodafone (262 02) on 25.11.2026 22:06"))
+        assertEquals("sent to Vodafone (262 02) on 25.11.2026 22:06 · asked about B1 B3 B7 n78 · the phone may support more", ComboShareText.page("{{META}}", sent, parts, ""))
+        val upload = JSONObject(ComboShareText.upload(sent, parts, ""))
+        assertEquals("Vodafone (262 02)", upload.getString("sent"))
+        assertEquals("B1 B3 B7 n78", upload.getString("asked"))
+        assertFalse(JSONObject(ComboShareText.upload(source, parts, "")).has("sent"))
+        // An unknown network still marks the lists as sent: the server tells them by the field.
+        val unknown = ComboSource("Efira", "Google Pixel 9", "", at, "UE Capability Information", sent = ComboSent("", ""))
+        assertEquals("the network", JSONObject(ComboShareText.upload(unknown, parts, "")).getString("sent"))
+        assertEquals("combos_Google-Pixel-9_2026-11-25_ue-capability", ComboShareText.fileName(sent.model, at, parts, ComboScope.ALL, sent = true))
     }
 
     @Test
@@ -151,6 +172,26 @@ class ComboShareTextTest {
         val n78 = CaCombo(listOf(ComboBand(78, true, 'A', listOf(4), 'A', listOf(1), listOf(100), listOf(256), scs = 30, ulMhz = listOf(40))))
         val body = JSONObject(ComboShareText.upload(source, listOf(ComboPart("EN-DC", listOf(IndexedValue(0, n78)))), ""))
         assertEquals("[78,1,\"A\",[4],[100],\"A\",[1],[256],30,[40]]", body.getJSONObject("lists").getJSONArray("EN-DC").getJSONObject(0).getJSONArray("b").getJSONArray(0).toString())
+    }
+
+    @Test
+    fun aBandFromAUeCapabilityCarriesItsDlModulation() {
+        // UE Capability Information: LTE 3A with 1024-QAM under the phone's limit, n78A with 1024-QAM at factor 0.8, 1A
+        // without: 12 fields only where the phone gave the DL modulation, and the limit as "q".
+        val combo = CaCombo(
+            listOf(
+                ComboBand(1, false, 'A', listOf(2), null, emptyList()),
+                ComboBand(3, false, 'A', listOf(4), null, emptyList(), dlQam = listOf(1024)),
+                ComboBand(78, true, 'A', listOf(4), null, emptyList(), dlQam = listOf(1024), qam1024Scale = 0.8),
+            ),
+            qam1024Limit = Qam1024Limit(1.25, 14),
+        )
+        val sent = JSONObject(ComboShareText.upload(source, listOf(ComboPart("EN-DC", listOf(IndexedValue(0, combo)))), "")).getJSONObject("lists").getJSONArray("EN-DC").getJSONObject(0)
+        assertEquals("[125,14]", sent.getJSONArray("q").toString())
+        val bands = sent.getJSONArray("b")
+        assertEquals("[1,0,\"A\",[2],[],null,[],[],0,[]]", bands.getJSONArray(0).toString())
+        assertEquals("[3,0,\"A\",[4],[],null,[],[],0,[],[1024],0]", bands.getJSONArray(1).toString())
+        assertEquals("[78,1,\"A\",[4],[],null,[],[],0,[],[1024],80]", bands.getJSONArray(2).toString())
     }
 
     @Test

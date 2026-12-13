@@ -42,7 +42,7 @@ class ModemLogTest {
 
     private fun snapshot(at: Long, pci: Int, rsrp: Double = -95.0) = RadioSnapshot(
         SourceKind.ANDROID, at,
-        listOf(SimRadio(7, 0, "Kyivstar", NetworkMode.LTE, listOf(cell(pci, rsrp), cell(360, -104.2, CellRole.NEIGHBOUR).copy(cellId = null, mcc = null, mnc = null)))),
+        listOf(SimRadio(7, 0, "Vodafone", NetworkMode.LTE, listOf(cell(pci, rsrp), cell(360, -104.2, CellRole.NEIGHBOUR).copy(cellId = null, mcc = null, mnc = null)))),
     )
 
     /** LTE RRC OTA, header version 27: PCI 51 on EARFCN 1500, channel number [pdu], then the message. */
@@ -99,7 +99,7 @@ class ModemLogTest {
         assertEquals(6_500, cells.takenAt)
         val sim = cells.sims.single()
         assertEquals(7, sim.subscriptionId)
-        assertEquals("Kyivstar", sim.carrier)
+        assertEquals("Vodafone", sim.carrier)
         assertEquals(snapshot(6_500, 51).sims.single().cells, sim.cells)
 
         assertEquals(Blocked.LOCATION_OFF, (back[3] as StoppedRecord).reason)

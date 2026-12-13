@@ -31,7 +31,7 @@
  *     close  the client is closed after the request (one used for this request alone).
  *     write  the request may hold messages that change something in the modem. Without it only messages this file
  *            lists as reads go out, so a read can never write, whatever it is handed; a message in neither list
- *            never goes out.
+ *            never goes out. UIM's APDU message goes out only with a command that reads (may_send).
  *   → {"ok":true,"got":[{"rx":"02…","ms":12},{"rx":"02…","ind":"04…","ms":140},{"err":"timeout"},…]}
  *     one entry per message, in send order: the answer as it came ("rx", the whole message with its header), or why
  *     there is none: "timeout", "send" (the socket would not take it), "refused" (not in the helper's lists).
@@ -86,7 +86,7 @@ int64_t modem_clock(void);
 #include <linux/qrtr.h>
 #endif
 
-#define VERSION "4"
+#define VERSION "5"
 
 /* Longest message either way: the most a QRTR datagram holds. */
 #define MESSAGE_MAX 65536
@@ -135,8 +135,9 @@ static const Message READS[] = {
     { NAS, 0x014C }, { NAS, 0x0159 }, { NAS, 0x0139 },
     /* DMS: the modem itself: capabilities, maker, model, revision, operating mode, bands, software. */
     { DMS, 0x0020 }, { DMS, 0x0021 }, { DMS, 0x0022 }, { DMS, 0x0023 }, { DMS, 0x002D }, { DMS, 0x0045 }, { DMS, 0x0051 },
-    /* UIM: a SIM file, a record of one, the card's answer to reset. */
-    { UIM, 0x0020 }, { UIM, 0x0021 }, { UIM, 0x0041 },
+    /* UIM: a SIM file, a record of one, the card's answer to reset; a logical channel to a card application opened
+     * (0x0042, older modems 0x003F) and closed (0x003F), for the APDU below. */
+    { UIM, 0x0020 }, { UIM, 0x0021 }, { UIM, 0x0041 }, { UIM, 0x0042 }, { UIM, 0x003F },
     /* SAR: the state the phone set. */
     { SAR, 0x0002 },
     /* IMSA: which SIM the client speaks for, the IMS registration and its services. */
@@ -576,9 +577,36 @@ static Client *client_for(uint32_t service, int chan, const Send *open, int open
     return c;
 }
 
+/*
+ * UIM's APDU message (0x003B) hands a command to the card itself, so it is in neither list: it goes out, with or without
+ * «write», only carrying one of the two commands that read: GET IDENTITY (TS 31.102 §7.5.2: INS 78, P1 00, P2 01 SUCI or
+ * 02 SUCI 5G NSWO, no data, Le) and GET RESPONSE (ISO 7816-4: INS C0, P1 P2 00, Le) for the rest of its answer. The
+ * command is TLV 0x02: a 16-bit length, then the APDU.
+ */
+#define UIM_APDU 0x003B
+
+static int apdu_reads(const uint8_t *v, int n) {
+    for (int o = 0; o + 3 <= n;) {
+        int length = v[o + 1] | v[o + 2] << 8;
+        if (o + 3 + length > n) return 0;
+        if (v[o] == 0x02) {
+            const uint8_t *a = v + o + 3;
+            if (length != 2 + 5 || (a[0] | a[1] << 8) != 5) return 0;
+            int ins = a[3], p1 = a[4], p2 = a[5];
+            return (ins == 0x78 && p1 == 0 && (p2 == 1 || p2 == 2)) || (ins == 0xC0 && p1 == 0 && p2 == 0);
+        }
+        o += 3 + length;
+    }
+    return 0;
+}
+
 /* Whether a request may send this message; opening messages are reads by nature and checked against the reads list. */
-static int may_send(uint32_t service, uint16_t message, int write) {
-    return is_read(service, message) || (write && is_write(service, message));
+static int may_send(uint32_t service, const Send *s, int write) {
+    if (service == UIM && s->message == UIM_APDU) {
+        static uint8_t values[MESSAGE_MAX];
+        return apdu_reads(values, send_values(s, values));
+    }
+    return is_read(service, s->message) || (write && is_write(service, s->message));
 }
 
 static int wait_of(const char *line, const char *key, int otherwise) {
@@ -611,7 +639,7 @@ static void qmi(const char *line, Out *o) {
     out_str(o, "{\"ok\":true,\"got\":[");
     for (int i = 0; i < sends; i++) {
         if (i) out_str(o, ",");
-        if (!may_send((uint32_t)service, send[i].message, write)) {
+        if (!may_send((uint32_t)service, &send[i], write)) {
             out_str(o, "{\"err\":\"refused\"}");
             continue;
         }
@@ -718,7 +746,7 @@ static void later_start(const char *line, Out *o) {
     for (int i = 0; i < opens; i++) {
         if (!is_read((uint32_t)service, open[i].message)) return fail(o, "an opening message that is not a read");
     }
-    if (!may_send((uint32_t)service, send.message, flag_of(line, "write"))) return fail(o, "refused");
+    if (!may_send((uint32_t)service, &send, flag_of(line, "write"))) return fail(o, "refused");
     Later *l = NULL;
     for (int i = 0; i < LATER && !l; i++) {
         if (!later[i].id) l = &later[i];

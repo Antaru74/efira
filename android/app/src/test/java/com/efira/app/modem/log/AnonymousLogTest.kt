@@ -345,8 +345,9 @@ class AnonymousLogTest {
             "callLink carriers debug gprs gsm lteDownCounted lteDownModsCounted lteLayers lteNeighbours lteTimingAdvance lteUpCounted lteUpModsCounted nr nrDownByCarrier nrLayers nrNeighbours nrPrachPower nrRatesByCarrier nrRrcState nrTimingAdvance nrUpByCarrier rtpDown rtpUp speech subscriptions wcdma windowMs",
             fields(DiagStats::class.java),
         )
-        // callLink (RTCP round trip and RoHC rates of a call, efira-71) identifies nothing: written as is.
-        assertEquals("rohcDown rohcUp roundTripMs", fields(com.efira.app.modem.CallLink::class.java))
+        // callLink (RTCP round trip and RoHC rates of a call, efira-71; the RAT of its RTP, efira-81) identifies nothing:
+        // written as is.
+        assertEquals("access rohcDown rohcUp roundTripMs", fields(com.efira.app.modem.CallLink::class.java))
         // nrPrachPower (last preamble power, Qualcomm B884) identifies nothing: written as is.
         // subscriptions (helper logs by subscription and log code, efira-70) identify nothing: written as is.
         // nrUpByCarrier (Shannon uplink by carrier, helper v31) only says how the modem counted: written as is.

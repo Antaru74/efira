@@ -47,7 +47,7 @@ static const char *B184 = "3000010000000000a406000071000305000000005c0e000035010
  * come under. 20 MHz (code 5), to tell its width from the PCell's. */
 static const char *B184_ID2 = "3000010000000000a406000071000305000000005c0e00003501080502000002";
 
-/* B184 v50 from an SM8250 (SDX55) on Kyivstar: PCell 3025/74 B7 15 MHz, SCells 499/68 B1 and 1500/5 B3,
+/* B184 v50 from an SM8250 (SDX55): PCell 3025/74 B7 15 MHz, SCells 499/68 B1 and 1500/5 B3,
  * 20 MHz each, both activated, ids 1 and 2. An SCell entry is 88 bytes: 12 of identity, 4 of padding, then three
  * counter blocks with 64-bit fields (the list starts at 328). */
 static const char *B184_V50_SONY =

@@ -4,7 +4,7 @@ import android.content.Context
 import java.util.Locale
 
 /**
- * Country and network names by MCC and MNC, from `assets/plmn.tsv` (built by tools/plmn_list.py). About 38 KB, read
+ * Country and network names by MCC and MNC, from `assets/plmn.tsv` (built by tools/plmn_list.py). About 41 KB, read
  * once; [of] blocks while reading, so call it off the main thread.
  */
 class PlmnNames private constructor(private val countries: Map<String, String>, private val networks: Map<String, String>) {
@@ -34,7 +34,7 @@ class PlmnNames private constructor(private val countries: Map<String, String>, 
 
         private fun read(context: Context): PlmnNames {
             val countries = HashMap<String, String>(256)
-            val networks = HashMap<String, String>(2048)
+            val networks = HashMap<String, String>(4096)
             runCatching {
                 context.assets.open("plmn.tsv").bufferedReader().useLines { lines ->
                     for (line in lines) {

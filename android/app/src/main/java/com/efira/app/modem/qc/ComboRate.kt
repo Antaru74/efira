@@ -11,8 +11,10 @@ import java.util.Locale
  * LTE widths are not in the modem's list, so each carrier counts as 20 MHz (one width table in 0xB826 versions before
  * 8 reads 25, more than LTE has). NR widths come from the list, else the band's widest common one. UL modulation is
  * the modem's where given ([ComboBand.ulQam]). The list never gives DL modulation: 256-QAM, FR2 64-QAM, unless UE
- * Capability Information reports 1024-QAM for an NR band ([ComboBand.dlQam]; TS 38.306 4.1.2 counts those carriers at
- * 1024-QAM where the network configures the 1024-QAM tables).
+ * Capability Information reports 1024-QAM for the band ([ComboBand.dlQam]). Those carriers count at 1024-QAM as
+ * [Qam1024.use] says: always, never, or as far as the phone can process it — LTE ones within the combination's
+ * [CaCombo.qam1024Limit] (TS 36.306 4.3.5.31, the set that gains most), NR ones at their 1024-QAM scaling factor where
+ * that beats 256-QAM (TS 38.306 4.1.2).
  */
 object ComboRate {
     enum class Rat { LTE, FR1, FR2 }
@@ -40,9 +42,37 @@ object ComboRate {
     fun ulQam(band: ComboBand, carrier: Int): Int =
         band.ulQam.getOrNull(carrier) ?: band.ulQam.lastOrNull() ?: if (rat(band) == Rat.FR2) 64 else 256
 
-    fun dlMbps(combo: CaCombo): Double = combo.downBands.sumOf { band ->
-        val tddFrame = frame(band)
-        band.dlLayers.sumIndexed { index, layers -> carrier(rat(band), true, tddFrame, mhz(band, index), layers, dlQam(band, index)) }
+    fun dlMbps(combo: CaCombo): Double {
+        val use = Qam1024.use
+        val limit = combo.qam1024Limit.takeIf { use == Qam1024Use.LIMIT }
+        var sum = 0.0
+        var lteLayers = 0
+        // LTE carriers that may switch to 1024-QAM within the limit: (layers, gain over 256-QAM).
+        val switchable = ArrayList<Pair<Int, Double>>()
+        for (band in combo.downBands) {
+            val rat = rat(band)
+            val tddFrame = frame(band)
+            band.dlLayers.forEachIndexed { index, layers ->
+                val mhz = mhz(band, index)
+                val qam = dlQam(band, index)
+                if (rat == Rat.LTE) lteLayers += layers
+                if (qam != 1024) {
+                    sum += carrier(rat, true, tddFrame, mhz, layers, qam)
+                    return@forEachIndexed
+                }
+                val plain = carrier(rat, true, tddFrame, mhz, layers, 256)
+                val full = carrier(rat, true, tddFrame, mhz, layers, 1024)
+                sum += when {
+                    use == Qam1024Use.NONE -> plain
+                    use == Qam1024Use.ALL -> full
+                    rat != Rat.LTE -> maxOf(plain, full * (band.qam1024Scale ?: 1.0))
+                    limit == null -> full
+                    else -> plain.also { switchable += layers to full - plain }
+                }
+            }
+        }
+        if (limit != null && switchable.isNotEmpty()) sum += limit.gain(lteLayers, switchable)
+        return sum
     }
 
     /** UL peak: all UL bands together, or the best one alone where UL switches between them ([CaCombo.ulSwitched]). */

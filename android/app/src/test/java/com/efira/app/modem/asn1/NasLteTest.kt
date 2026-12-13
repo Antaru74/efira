@@ -36,6 +36,22 @@ class NasLteTest {
     }
 
     @Test
+    fun anSmsOverSgsReadsInsideItsTransport() {
+        // Submitted to the short number 888 through a made-up service centre, then refused with RP cause 21.
+        val submit = Nas.lte(bytes("07 63 1b  39 01 18  00 19 00 06 91 2143658709  0d 010f038188f8000004d4f29c0e"), uplink = true)!!.find("nasMessageContainer")!!
+        assertEquals("0x01 (CP-Data)", submit.find("messageType")!!.value)
+        assertEquals("0 (RP-DATA, MS to network)", submit.find("rpMessageType")!!.value)
+        assertEquals("1234567890", submit.find("rpDestinationAddress")!!.find("digits")!!.value)
+        assertEquals("010f038188f8000004d4f29c0e", submit.find("tpdu")!!.value)
+        val error = Nas.lte(bytes("07 62 07  b9 01 04 05 19 01 15"), uplink = false)!!.find("nasMessageContainer")!!
+        assertEquals("5 (RP-ERROR, network to MS)", error.find("rpMessageType")!!.value)
+        assertEquals("21 (short message transfer rejected)", error.find("rpCause")!!.value)
+        assertEquals("0x04 (CP-Ack)", Nas.lte(bytes("07 62 02  b9 04"), uplink = false)!!.find("nasMessageContainer")!!.find("messageType")!!.value)
+        // Anything but an SMS stays bytes.
+        assertEquals("1122", Nas.lte(bytes("07 63 02  11 22"), uplink = true)!!.find("nasMessageContainer")!!.value)
+    }
+
+    @Test
     fun networkNameAndTime() {
         val information = Nas.lte(bytes("07 61  43 08 81 6f19a805229701  46 40  47 62113100557340  49 01 00"))!!
         assertEquals("o2 - de", information.find("fullNameForNetwork")!!.value)

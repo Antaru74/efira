@@ -171,7 +171,7 @@ class ShannonSource(
         }
     }
 
-    /** [network]: MCC+MNC of the SIM's current network ("25506"), else the SIM's own; empty if unknown. */
+    /** [network]: MCC+MNC of the SIM's current network ("26202"), else the SIM's own; empty if unknown. */
     private class Card(val subscriptionId: Int, val slot: Int, val carrier: String, val network: String)
 
     @SuppressLint("MissingPermission")

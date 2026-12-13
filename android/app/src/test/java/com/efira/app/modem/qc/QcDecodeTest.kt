@@ -41,7 +41,7 @@ class QcDecodeTest {
     )
 
     private fun sim(stats: String?, answers: Map<String, ByteArray> = frames): SimRadio {
-        val reading = QcDecode.reading(QcRaw(1_000, listOf(QcSimRaw(0, 1, "Kyivstar", true, answers, stats))))
+        val reading = QcDecode.reading(QcRaw(1_000, listOf(QcSimRaw(0, 1, "Vodafone", true, answers, stats))))
         return (reading as Reading.Cells).snapshot.sims.single()
     }
 
@@ -277,7 +277,7 @@ class QcDecodeTest {
     @Test
     fun aListedSimTheModemDoesNotAnswerForStaysWithoutService() {
         // SIM 1 locked to a band with no cell: no reply for it; SIM 2's round as usual.
-        val reading = QcDecode.reading(QcRaw(1_000, listOf(QcSimRaw(0, 1, "", true, emptyMap(), null), QcSimRaw(1, 2, "Kyivstar", true, frames, null))))
+        val reading = QcDecode.reading(QcRaw(1_000, listOf(QcSimRaw(0, 1, "", true, emptyMap(), null), QcSimRaw(1, 2, "Vodafone", true, frames, null))))
         val sims = (reading as Reading.Cells).snapshot.sims
         assertEquals(listOf(0, 1), sims.map { it.slot })
         assertEquals(NetworkMode.NONE, sims[0].mode)
@@ -288,7 +288,7 @@ class QcDecodeTest {
     @Test
     fun aSlotThePhoneDoesNotListOrNoAnswerAtAllShowsNoSim() {
         // A slot tried blindly (MIUI's empty SIM list) with no reply is not a SIM.
-        val blind = QcDecode.reading(QcRaw(1_000, listOf(QcSimRaw(0, 1, "", false, emptyMap(), null), QcSimRaw(1, 2, "Kyivstar", true, frames, null))))
+        val blind = QcDecode.reading(QcRaw(1_000, listOf(QcSimRaw(0, 1, "", false, emptyMap(), null), QcSimRaw(1, 2, "Vodafone", true, frames, null))))
         assertEquals(listOf(1), (blind as Reading.Cells).snapshot.sims.map { it.slot })
         // No reply for any SIM (the modem restarting): no SIM.
         val none = QcDecode.reading(QcRaw(1_000, listOf(QcSimRaw(0, 1, "", true, emptyMap(), null), QcSimRaw(1, 2, "", true, emptyMap(), null))))

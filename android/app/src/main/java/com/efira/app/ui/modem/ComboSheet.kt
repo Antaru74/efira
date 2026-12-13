@@ -1,7 +1,11 @@
 package com.efira.app.ui.modem
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -45,6 +49,7 @@ import com.efira.app.R
 import com.efira.app.modem.qc.CaCombo
 import com.efira.app.modem.qc.ComboRate
 import com.efira.app.modem.qc.ComboSort
+import com.efira.app.modem.qc.Qam1024
 import com.efira.app.modem.qc.TddFrames
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.pressable
@@ -62,12 +67,15 @@ internal fun ColumnScope.ComboSheet(rows: List<IndexedValue<CaCombo>>, scroll: L
     val colors = appColors
     val up = ModemInk.up
     val mono = AppType.mono.copy(fontSize = 12.sp, lineHeight = 18.sp)
-    // TDD frames for the rates; a choice in TddSheet recomputes them.
-    val frames = TddState.current()
+    // TDD frames and 1024-QAM for the rates; a choice in TddSheet or Qam1024Sheet recomputes them.
+    val frames = PeakChoices.current()
     val summary = remember(rows, frames) { ComboRate.summary(rows.map { it.value }) }
     val rates = remember(rows, frames) { rows.associate { it.index to ComboShareText.peak(it.value) } }
     val tddBands = remember(rows) { tddBands(rows.map { it.value }) }
     var tddOpen by remember { mutableStateOf(false) }
+    val combos = remember(rows) { rows.map { it.value } }
+    val qam1024 = remember(combos) { hasQam1024(combos) }
+    var qamOpen by remember { mutableStateOf(false) }
     val sheet = mono.copy(lineHeight = 20.sp, lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None))
     val mhz = stringResource(R.string.modem_caps_mhz)
     // Sort order is shared across lists (ComboLook): chosen for LTE CA, it stays for EN-DC.
@@ -104,10 +112,20 @@ internal fun ColumnScope.ComboSheet(rows: List<IndexedValue<CaCombo>>, scroll: L
                     Text(" ›", style = sheet, color = ModemInk.nr)
                 }
             }
+            if (qam1024) {
+                // Which carriers marked for 1024-QAM the peak rates count so.
+                Row(Modifier.fillMaxWidth().pressable({ qamOpen = true }, shape = RoundedCornerShape(6.dp), pressedScale = 0.98f)) {
+                    Text(stringResource(R.string.modem_caps_qam1024), style = sheet, color = colors.mutedForeground, modifier = Modifier.width(96.dp))
+                    AnimatedContent(Qam1024.use, transitionSpec = { fadeIn(tween(200, delayMillis = 60)) togetherWith fadeOut(tween(140)) }, label = "qam1024-use") { use ->
+                        Text(stringResource(qam1024Title(use)) + " ›", style = sheet, color = ModemInk.nr, maxLines = 1)
+                    }
+                }
+            }
         }
         Hairline(colors.border.copy(alpha = colors.border.alpha * 0.6f))
     }
     TddSheet(tddOpen, { tddOpen = false }, tddBands)
+    Qam1024Sheet(qamOpen, { qamOpen = false }, combos)
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 1.dp), verticalAlignment = Alignment.CenterVertically) {
         SortHead("#", ComboSort.NUMBER, sort, descending, onSort, mono, Modifier.width(NUMBER))
         SortHead(stringResource(R.string.modem_caps_sheet_dl), ComboSort.DOWN, sort, descending, onSort, mono, Modifier.weight(1f))

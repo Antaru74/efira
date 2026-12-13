@@ -38,10 +38,12 @@ data class ComboBand(
      */
     val dlRx: List<Int> = emptyList(),
     /**
-     * DL modulation per carrier, QAM (256, 1024), where the phone states it: UE Capability Information names NR bands
+     * DL modulation per carrier, QAM (256, 1024), where the phone states it: UE Capability Information names bands
      * with 1024-QAM ([com.efira.app.modem.asn1.CapabilityCombos]); a modem's own lists never do. Else empty.
      */
     val dlQam: List<Int> = emptyList(),
+    /** NR: the band's rate factor on 1024-QAM (scalingFactor-1024QAM-FR1-r17: 0.4, 0.75, 0.8); null where not given. */
+    val qam1024Scale: Double? = null,
 ) {
     /** "3", "n78": 3GPP combination notation writes LTE bands bare. */
     val name: String get() = if (nr) "n$band" else "$band"
@@ -74,7 +76,12 @@ data class ComboBand(
  * band at a time (Rel-16: one on one band and two on the other, 2T1T; Rel-17: two on either, 2T2T), so the uplink is
  * the best single band, not the sum. Sending on two bands at once is plain UL CA, listed as a separate row.
  */
-data class CaCombo(val bands: List<ComboBand>, val ulSwitched: Boolean = false) {
+data class CaCombo(
+    val bands: List<ComboBand>,
+    val ulSwitched: Boolean = false,
+    /** The phone's DL 1024-QAM limit for the combination's LTE carriers, where it states one; null else. */
+    val qam1024Limit: Qam1024Limit? = null,
+) {
     val dlCarriers: Int get() = bands.sumOf { it.dlLayers.size }
 
     /** UL carriers transmitting at once: one band's where UL switches between bands. */

@@ -61,14 +61,15 @@ private sealed class Outgoing {
 
 /**
  * Shares the combinations ([shown]: the filtered rows) or the modem's own logs ([sources]: Qualcomm packets in hex,
- * Shannon files, zipped).
+ * Shannon files, zipped). [source]: where lists that are not this phone's modem lists come from (a UE Capability
+ * Information in a log); null: this phone's modem.
  *
  * Anything long goes as a file (cache/share, via the app's FileProvider): text inside the Intent rides one binder
  * transaction of at most 1 MB, and the 7808 EN-DC combinations of a Snapdragon 8 Gen 2 come to 1.4 MB, which throws
  * TransactionTooLargeException or, near the limit, silently opens nothing.
  */
 @Composable
-internal fun ComboShareSheet(visible: Boolean, onDismiss: () -> Unit, set: CaComboSet?, shown: ComboShown?, sources: List<Pair<String, ByteArray>>) {
+internal fun ComboShareSheet(visible: Boolean, onDismiss: () -> Unit, set: CaComboSet?, shown: ComboShown?, sources: List<Pair<String, ByteArray>>, source: ComboSource? = null) {
     val colors = appColors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -81,17 +82,17 @@ internal fun ComboShareSheet(visible: Boolean, onDismiss: () -> Unit, set: CaCom
     // Each option's size, computed in the background on open: message lines and bytes.
     var sizes by remember { mutableStateOf<Map<ShareKind, Pair<Int, Long>>>(emptyMap()) }
 
-    LaunchedEffect(visible, set, shown, what) {
+    LaunchedEffect(visible, set, shown, what, source) {
         sizes = emptyMap()
         if (!visible || set == null) return@LaunchedEffect
         sizes = withContext(Dispatchers.Default) {
-            val maker = Maker(context, app, set, shown, what, sources)
+            val maker = Maker(context, app, set, shown, what, sources, source)
             ShareKind.entries.filter { maker.offers(it) }.associateWith { maker.size(it) }
         }
     }
 
     // Shared rates count TDD bands with the chosen frames (TddSheet).
-    TddState.current()
+    PeakChoices.current()
     GlassModalSheet(visible, onDismiss, cornerRadius = 14.dp) {
         set ?: return@GlassModalSheet
         Text(
@@ -108,7 +109,7 @@ internal fun ComboShareSheet(visible: Boolean, onDismiss: () -> Unit, set: CaCom
             Segmented(options, what, { picked = it }, Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp))
         }
         Column(Modifier.padding(top = 4.dp, bottom = 10.dp)) {
-            val maker = remember(set, shown, what, sources) { Maker(context, app, set, shown, what, sources) }
+            val maker = remember(set, shown, what, sources, source) { Maker(context, app, set, shown, what, sources, source) }
             for (kind in ShareKind.entries) {
                 if (!maker.offers(kind)) continue
                 val size = sizes[kind]
@@ -196,13 +197,15 @@ private class Maker(
     shown: ComboShown?,
     private val what: ComboScope,
     private val sources: List<Pair<String, ByteArray>>,
+    given: ComboSource?,
 ) {
-    private val source = ComboSource(
+    private val source = given ?: ComboSource(
         app,
         listOf(android.os.Build.MANUFACTURER.replaceFirstChar { it.uppercase() }, android.os.Build.MODEL).filter { it.isNotBlank() }.joinToString(" "),
         android.os.Build.getRadioVersion()?.split(',')?.map(String::trim)?.filter(String::isNotEmpty)?.distinct()?.joinToString(", ").orEmpty(),
         set.at,
         set.files.joinToString(", ").ifEmpty { listOfNotNull(set.lteVersion?.let { "0xB0CD v$it" }, set.nrVersion?.let { "0xB826 v$it" }).joinToString(", ") },
+        android.os.Build.MODEL,
     )
     private val parts = ComboShareText.parts(set, what, shown)
     private val filter = if (what == ComboScope.FOUND) shown?.filter.orEmpty() else ""
@@ -241,7 +244,7 @@ private class Maker(
         // Only the newest share is kept: the receiving app has read the previous one by now.
         dir.listFiles()?.forEach { it.delete() }
         val logs = kind == ShareKind.LOGS
-        val name = ComboShareText.fileName(android.os.Build.MODEL, set.at, parts, what, if (logs) "modem-logs" else null)
+        val name = ComboShareText.fileName(source.model, set.at, parts, what, if (logs) "modem-logs" else null, source.sent != null)
         if (logs && sources.isNotEmpty()) {
             val file = File(dir, "$name.zip")
             ZipOutputStream(file.outputStream().buffered()).use { zip ->

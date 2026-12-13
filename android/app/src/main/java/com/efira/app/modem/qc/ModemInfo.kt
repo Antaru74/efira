@@ -20,6 +20,9 @@ object ModemInfoReads {
     /** USIM files read through a SIM's provisioning session, under path 3F00/7FFF. */
     val simFiles: List<Int> = listOf(EF_IMSI, EF_AD, EF_SPN, EF_UST, EF_EHPLMN, EF_OPLMNWACT, EF_FPLMN)
 
+    /** USIM files under DF.5GS (3F00/7FFF/5FC0), read the same way. */
+    val fiveGsFiles: List<Int> = listOf(EF_SUCI_CALC_INFO, EF_ROUTING_INDICATOR)
+
     const val EF_ICCID = 0x2FE2
     const val EF_DIR = 0x2F00
     const val EF_IMSI = 0x6F07
@@ -30,12 +33,34 @@ object ModemInfoReads {
     const val EF_OPLMNWACT = 0x6F61
     const val EF_FPLMN = 0x6F7B
 
+    /** DF.5GS and its files (TS 31.102 §4.4.11). */
+    const val DF_5GS = 0x5FC0
+    const val EF_SUCI_CALC_INFO = 0x4F07
+    const val EF_ROUTING_INDICATOR = 0x4F0A
+
     /** QMI UIM sessions: primary and secondary provisioning (SIM 1, 2); card sessions for slots 1, 2. */
     private fun provisioning(slot: Int) = if (slot == 0) 0 else 2
     private fun card(slot: Int) = 6 + slot
 
-    /** READ TRANSPARENT of a whole USIM file. */
-    fun readUsim(slot: Int, file: Int): String = "0B:0020:" + hex(session(provisioning(slot)) + file(file, listOf(0x3F00, 0x7FFF)) + tlv(0x03, u16(0) + u16(0)))
+    /** READ TRANSPARENT of a whole USIM file, in the USIM's root or in [under] (a DF such as [DF_5GS]). */
+    fun readUsim(slot: Int, file: Int, under: List<Int> = emptyList()): String =
+        "0B:0020:" + hex(session(provisioning(slot)) + file(file, listOf(0x3F00, 0x7FFF) + under) + tlv(0x03, u16(0) + u16(0)))
+
+    /**
+     * A logical channel to card application [aid] (hex) on SIM [slot]'s card: UIM 0x0042, or 0x003F on older modems;
+     * the reply's TLV 0x10 is the channel.
+     */
+    fun openChannel(slot: Int, aid: String, older: Boolean = false): QmiRequest {
+        val id = hexToBytes(aid)
+        return QmiRequest(if (older) 0x003F else 0x0042, tlv(0x01, byteArrayOf((slot + 1).toByte())) + tlv(0x10, byteArrayOf(id.size.toByte()) + id))
+    }
+
+    fun closeChannel(slot: Int, channel: Int): QmiRequest =
+        QmiRequest(0x003F, tlv(0x01, byteArrayOf((slot + 1).toByte())) + tlv(0x11, byteArrayOf(channel.toByte())))
+
+    /** One command to the card on [channel] (UIM 0x003B); the reply's TLV 0x10 is a 16-bit length and the answer. */
+    fun apdu(slot: Int, channel: Int, command: ByteArray): QmiRequest =
+        QmiRequest(0x003B, tlv(0x01, byteArrayOf((slot + 1).toByte())) + tlv(0x02, u16(command.size) + command) + tlv(0x10, byteArrayOf(channel.toByte())))
 
     /** The card's own files: ICCID, then EF.DIR records 1…[records], and the ATR. */
     fun card(slot: Int, records: Int = 4): List<String> = buildList {
@@ -214,6 +239,18 @@ data class SimLocation(
     val status: String?,
 )
 
+/** Where the SUCI is calculated, from the USIM service table. */
+enum class Suci { OFF, BY_PHONE, BY_SIM }
+
+/** A SUCI protection scheme from the card (TS 33.501 Annex C) and its home network public key identifier. */
+data class SuciScheme(val scheme: Int, val key: Int?) {
+    companion object {
+        const val NULL = 0
+        const val PROFILE_A = 1
+        const val PROFILE_B = 2
+    }
+}
+
 /** A SIM's decoded files (QMI UIM). The identities are personal data. */
 data class SimFiles(
     val atr: String?,
@@ -232,7 +269,40 @@ data class SimFiles(
     val fplmn: List<SimPlmn>,
     /** The card's last-registration records (read without root; the QMI read omits them). */
     val locations: List<SimLocation> = emptyList(),
+    /**
+     * EF.SUCI_Calc_Info's protection schemes, highest priority first; null when the file couldn't be read (absent, or
+     * withheld from the phone, as usual when the USIM calculates the SUCI itself).
+     */
+    val suciSchemes: List<SuciScheme>? = null,
+    /** EF.Routing_Indicator's 1–4 digits, which go into the SUCI. */
+    val routingIndicator: String? = null,
+    /** The scheme of a SUCI the card calculated itself when asked ([cardSuci]); only where the card calculates it. */
+    val cardSuci: SuciScheme? = null,
 ) {
+    /**
+     * Who conceals the subscription identity in 5G registration (TS 31.102 §4.2.8, services 124 and 125); null when the
+     * service table wasn't read.
+     */
+    val suci: Suci?
+        get() = when {
+            services.isEmpty() -> null
+            124 !in services -> Suci.OFF
+            125 in services -> Suci.BY_SIM
+            else -> Suci.BY_PHONE
+        }
+
+    /**
+     * Whether the subscriber number leaves concealed: false when SUCI is off or the card's preferred scheme is the null
+     * scheme (an empty list too: no key provisioned means the null scheme, TS 33.501 §6.12.2); null when that can't be
+     * known.
+     */
+    val suciConcealed: Boolean?
+        get() = when (suci) {
+            null -> null
+            Suci.OFF -> false
+            else -> cardSuci?.let { it.scheme != SuciScheme.NULL } ?: suciSchemes?.let { list -> list.firstOrNull()?.let { it.scheme != SuciScheme.NULL } ?: false }
+        }
+
     /** The home network from the IMSI and MNC length: "262 07". */
     val home: SimPlmn?
         get() {
@@ -280,7 +350,85 @@ data class SimFiles(
                 oplmn = usim[ModemInfoReads.EF_OPLMNWACT]?.let { plmns(it, 5) }.orEmpty(),
                 fplmn = usim[ModemInfoReads.EF_FPLMN]?.let { plmns(it, 3) }.orEmpty(),
                 locations = locations,
+                suciSchemes = usim[ModemInfoReads.EF_SUCI_CALC_INFO]?.let(::suciSchemes),
+                routingIndicator = usim[ModemInfoReads.EF_ROUTING_INDICATOR]?.takeIf { it.size >= 2 }?.let { bcd(it.copyOfRange(0, 2)) }?.ifEmpty { null },
             )
+        }
+
+        /**
+         * EF.SUCI_Calc_Info (TS 31.102 §4.4.11.8): A0 holds (scheme, key index) pairs in priority order, A1 the home
+         * network public keys as 80 (identifier) and 81 (key) pairs; key index n is the n-th key, 0 none. Null when
+         * the list object is missing; an unwritten file (all FF) is null too.
+         */
+        internal fun suciSchemes(bytes: ByteArray): List<SuciScheme>? {
+            val objects = berTlv(bytes, 0, bytes.size)
+            val list = objects.firstOrNull { it.first == 0xA0 }?.second ?: return null
+            val keys = objects.firstOrNull { it.first == 0xA1 }?.second?.let { berTlv(it, 0, it.size) }.orEmpty()
+                .filter { it.first == 0x80 }.map { it.second.firstOrNull()?.toInt()?.and(0xFF) }
+            return (0 until list.size / 2).map { index ->
+                val keyIndex = list[index * 2 + 1].toInt() and 0xFF
+                SuciScheme(list[index * 2].toInt() and 0xFF, if (keyIndex == 0) null else keys.getOrNull(keyIndex - 1))
+            }
+        }
+
+        /**
+         * Asks the card for a SUCI (GET IDENTITY in SUCI context, TS 31.102 §7.5.2: CLA 80, INS 78, P1 00, P2 01, Le
+         * 00) through [send] (CLA, INS, P1, P2, P3; the answer ends with the status bytes) and returns its scheme. 61 xx
+         * is fetched with GET RESPONSE, 6C xx asked again with that length. The card refuses (69 85) unless it
+         * calculates the SUCI itself. Null when it gave none.
+         */
+        fun cardSuci(send: (cla: Int, ins: Int, p1: Int, p2: Int, p3: Int) -> ByteArray?): SuciScheme? {
+            var answer = send(0x80, 0x78, 0x00, 0x01, 0x00) ?: return null
+            repeat(3) {
+                if (answer.size < 2) return null
+                val sw1 = answer[answer.size - 2].toInt() and 0xFF
+                val sw2 = answer[answer.size - 1].toInt() and 0xFF
+                answer = when (sw1) {
+                    0x90, 0x91 -> return identityScheme(answer.copyOfRange(0, answer.size - 2))
+                    0x61 -> send(0x00, 0xC0, 0x00, 0x00, sw2) ?: return null
+                    0x6C -> send(0x80, 0x78, 0x00, 0x01, sw2) ?: return null
+                    else -> return null
+                }
+            }
+            return null
+        }
+
+        /**
+         * The scheme in GET IDENTITY's answer: tag A1 around a SUCI coded as the 5GS mobile identity from its octet 4
+         * (TS 31.102 §7.5.2.1, TS 24.501 §9.11.3.4): type and SUPI format, MCC MNC (3), routing indicator (2),
+         * protection scheme (low 4 bits), home network public key identifier, then the scheme output, which is not
+         * kept (the null scheme puts the subscriber number there). Only the IMSI form is read.
+         */
+        internal fun identityScheme(bytes: ByteArray): SuciScheme? {
+            val suci = berTlv(bytes, 0, bytes.size).firstOrNull { it.first == 0xA1 }?.second ?: return null
+            if (suci.size < 8) return null
+            val head = suci[0].toInt() and 0xFF
+            // Type of identity 1 (SUCI), SUPI format 0 (IMSI).
+            if (head and 0x07 != 1 || (head shr 4) and 0x07 != 0) return null
+            val scheme = suci[6].toInt() and 0x0F
+            return SuciScheme(scheme, if (scheme == SuciScheme.NULL) null else suci[7].toInt() and 0xFF)
+        }
+
+        /** BER-TLV objects with one-byte tags (lengths up to 82 xx xx) until the end or FF filler. */
+        private fun berTlv(bytes: ByteArray, from: Int, to: Int): List<Pair<Int, ByteArray>> = buildList {
+            var o = from
+            while (o + 2 <= to) {
+                val tag = bytes[o].toInt() and 0xFF
+                if (tag == 0xFF || tag == 0x00) break
+                var length = bytes[o + 1].toInt() and 0xFF
+                var head = 2
+                if (length == 0x81 || length == 0x82) {
+                    val count = length - 0x80
+                    if (o + 2 + count > to) break
+                    length = (0 until count).fold(0) { value, index -> (value shl 8) or (bytes[o + 2 + index].toInt() and 0xFF) }
+                    head += count
+                } else if (length > 0x7F) {
+                    break
+                }
+                if (o + head + length > to) break
+                add(tag to bytes.copyOfRange(o + head, o + head + length))
+                o += head + length
+            }
         }
 
         /**

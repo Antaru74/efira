@@ -19,12 +19,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.efira.app.R
 import com.efira.app.modem.CallLink
+import com.efira.app.modem.ImsVoice
 import com.efira.app.modem.RachAccess
 import com.efira.app.modem.RachResult
 import com.efira.app.modem.RadioCell
 import com.efira.app.modem.RtpStream
 import com.efira.app.modem.SpeechCodecs
 import com.efira.app.modem.VolteCall
+import com.efira.app.modem.callTechnology
 import com.efira.app.modem.qc.RadioTick
 import com.efira.app.ui.settings.Card
 import com.efira.app.ui.theme.AppType
@@ -37,10 +39,10 @@ import kotlin.math.roundToInt
 @Composable
 internal fun RachPage(
     accesses: List<RachAccess>, call: VolteCall? = null, rtpDown: RtpStream? = null, rtpUp: RtpStream? = null, nr: Boolean = false, speech: SpeechCodecs? = null,
-    link: CallLink? = null,
+    link: CallLink? = null, registered: ImsVoice? = null,
 ) {
     val talking = call != null || rtpDown != null || rtpUp != null
-    if (talking) VolteSection(call, rtpDown, rtpUp, speech, link, nr)
+    if (talking) VolteSection(call, rtpDown, rtpUp, speech, link, nr, registered)
     PageHeading("LTE RACH Analysis", under = talking)
     val access = accesses.lastOrNull()
     if (access == null) {
@@ -149,11 +151,11 @@ internal fun RachPage(
 @Composable
 internal fun SaAccessPage(
     accesses: List<RachAccess>, rrcState: String?, band: Int?, scsKhz: Int?, call: VolteCall? = null, rtpDown: RtpStream? = null, rtpUp: RtpStream? = null,
-    standalone: Boolean = true, speech: SpeechCodecs? = null, prachPower: Double? = null, link: CallLink? = null,
+    standalone: Boolean = true, speech: SpeechCodecs? = null, prachPower: Double? = null, link: CallLink? = null, registered: ImsVoice? = null,
 ) {
     val talking = call != null || rtpDown != null || rtpUp != null
     // With an LTE anchor (NSA) the call runs on LTE.
-    if (talking) VolteSection(call, rtpDown, rtpUp, speech, link, nr = standalone)
+    if (talking) VolteSection(call, rtpDown, rtpUp, speech, link, nr = standalone, registered)
     PageHeading(if (standalone) "SA Access Channel" else "NSA Access Channel", under = talking)
     val access = accesses.lastOrNull()
     if (access == null) {
@@ -324,11 +326,14 @@ private fun clock(at: Long): String = SimpleDateFormat("HH:mm:ss", Locale.US).fo
 
 /**
  * The call's SIP dialog and its RTP each way over the last second. Latency is half the RTCP round trip ([link]); jitter
- * is RFC 3550, of the received stream; the codec is the modem's ([speech]), else the SDP's for the payload type.
+ * is RFC 3550, of the received stream; the codec is the modem's ([speech]), else the SDP's for the payload type. The
+ * technology is [callTechnology]'s: [nr] (the serving cell is NR SA) and [registered] (Android's IMS registration) only
+ * where the modem and SIP say nothing.
  */
 @Composable
-private fun VolteSection(call: VolteCall?, down: RtpStream?, up: RtpStream?, speech: SpeechCodecs?, link: CallLink?, nr: Boolean) {
-    PageHeading(if (nr) "VoNR Analysis" else "VxLTE Analysis")
+private fun VolteSection(call: VolteCall?, down: RtpStream?, up: RtpStream?, speech: SpeechCodecs?, link: CallLink?, nr: Boolean, registered: ImsVoice?) {
+    val technology = callTechnology(link?.access, call?.access, registered, nr)
+    PageHeading(if (technology == ImsVoice.NR) "VoNR Analysis" else "VxLTE Analysis")
     val colors = appColors
     fun codec(stream: RtpStream?): String? = stream?.takeIf { it.payloadType >= 0 }?.let { call?.codecs?.get(it.payloadType)?.substringBefore('/') ?: "PT ${it.payloadType}" }
     Card {
@@ -342,7 +347,7 @@ private fun VolteSection(call: VolteCall?, down: RtpStream?, up: RtpStream?, spe
         Facts("SIP Request", call?.request, "SIP Response", call?.response)
         // The call state gets its own row: a third of the width cannot fit "487 Request Terminated".
         Facts(
-            "Technology", if (nr) "VoNR" else "VoLTE", "Call Type", call?.let { if (it.video) "Video" else "Voice" },
+            "Technology", technology.label, "Call Type", call?.let { if (it.video) "Video" else "Voice" },
             "Latency", link?.latencyMs?.let { "$it ms" }, "State", call?.state?.label,
         )
         Facts(

@@ -10,9 +10,28 @@ import java.util.Locale
 
 /**
  * Where shared lists come from: the [app], the phone ("Samsung SM-S928B"), its modem firmware, when the lists were
- * written, and their source ("0xB0CD v41, 0xB826 v14", or Shannon files).
+ * written, and their source ("0xB0CD v41, 0xB826 v14", or Shannon files). [model] names the files; [sent] is set for
+ * lists read from a UE Capability Information instead of the modem.
  */
-internal class ComboSource(val app: String, val device: String, val baseband: String, val at: Long, val from: String)
+internal class ComboSource(
+    val app: String,
+    val device: String,
+    val baseband: String,
+    val at: Long,
+    val from: String,
+    val model: String = device,
+    val sent: ComboSent? = null,
+)
+
+/**
+ * Lists the phone sent in a UE Capability Information: what one network was told, cut down to the bands it asked
+ * about, so possibly fewer than the modem supports. [network]: "Vodafone (262 02)", empty if unknown; [asked]: "B1 B3 B7 n78",
+ * empty if the network named no bands.
+ */
+internal class ComboSent(val network: String, val asked: String) {
+    /** "sent to Vodafone (262 02)". */
+    val words: String get() = "sent to " + network.ifEmpty { "the network" }
+}
 
 /** Share scope: every list, the visible one, or its filtered rows. */
 internal enum class ComboScope { ALL, LIST, FOUND }
@@ -47,12 +66,13 @@ internal object ComboShareText {
 
     /** "Samsung SM-S928B · LTE CA 1583 · EN-DC 7808": the lists in one line, for a file caption. */
     fun caption(source: ComboSource, parts: List<ComboPart>): String =
-        (listOf(source.device) + parts.map { "${it.name} ${it.rows.size}" }).joinToString(" · ")
+        (listOf(source.device) + parts.map { "${it.name} ${it.rows.size}" } + listOfNotNull(source.sent?.words)).joinToString(" · ")
 
     /** Totals: list lengths and maxima, EN-DC bands, 4×4 MIMO, and each list's fastest. */
     fun summary(source: ComboSource, set: CaComboSet): String = buildString {
-        appendLine("${source.device} · ${source.baseband}")
-        appendLine("Combinations written ${date(source.at)}" + if (source.from.isNotEmpty()) " · ${source.from}" else "")
+        appendLine(listOf(source.device, source.baseband).filter { it.isNotEmpty() }.joinToString(" · "))
+        if (source.sent == null) appendLine("Combinations written ${date(source.at)}" + if (source.from.isNotEmpty()) " · ${source.from}" else "")
+        else sentLines(source, source.sent).forEach(::appendLine)
         appendLine()
         val lists = lists(set)
         for ((name, list) in lists) {
@@ -87,7 +107,7 @@ internal object ComboShareText {
 
     /** One line per combination with its list index: "#478  1A⁴ 3A⁴ 40C⁴⁴ n78A⁴₁₀₀ · 24 · 4.4G · UL 7A-n78A". */
     fun lines(source: ComboSource, parts: List<ComboPart>, filter: String): String = buildString {
-        appendLine("${source.device} · " + parts.joinToString(", ") { it.name })
+        appendLine((listOf(source.device, parts.joinToString(", ") { it.name }) + listOfNotNull(source.sent?.words)).joinToString(" · "))
         if (filter.isNotEmpty() && parts.size == 1) appendLine(found(parts.single(), filter))
         for (part in parts) {
             if (parts.size > 1) {
@@ -106,8 +126,9 @@ internal object ComboShareText {
      * layouts with their bytes.
      */
     fun text(source: ComboSource, set: CaComboSet, parts: List<ComboPart>, filter: String): String = buildString {
-        appendLine("${source.app} — ${source.device}, ${source.baseband}")
-        appendLine(date(source.at) + if (source.from.isNotEmpty()) " · ${source.from}" else "")
+        appendLine("${source.app} — " + listOf(source.device, source.baseband).filter { it.isNotEmpty() }.joinToString(", "))
+        if (source.sent == null) appendLine(date(source.at) + if (source.from.isNotEmpty()) " · ${source.from}" else "")
+        else sentLines(source, source.sent).forEach(::appendLine)
         if (filter.isNotEmpty() && parts.size == 1) appendLine(found(parts.single(), filter))
         for (part in parts) {
             appendLine()
@@ -150,7 +171,9 @@ internal object ComboShareText {
     fun page(template: String, source: ComboSource, parts: List<ComboPart>, filter: String): String {
         val data = "{\"lists\":" + lists(parts) + "}"
         val title = "${source.device} — band combinations"
-        val meta = listOf(source.baseband, "written ${date(source.at)}", source.from).filter { it.isNotEmpty() }.joinToString(" · ") +
+        val origin = source.sent?.let { sent -> listOf("${sent.words} on ${date(source.at)}", asked(sent), "the phone may support more") }
+            ?: listOf("written ${date(source.at)}", source.from)
+        val meta = (listOf(source.baseband) + origin).filter { it.isNotEmpty() }.joinToString(" · ") +
             if (filter.isNotEmpty() && parts.size == 1) " · " + found(parts.single(), filter) else ""
         return template
             .replace("{{TITLE}}", html(title))
@@ -163,17 +186,22 @@ internal object ComboShareText {
 
     /**
      * The lists as the link server takes them (efira.app/api/combos, version 1), with their source: phone, firmware,
-     * time, log and filter. No SIM data.
+     * time, log and filter; for lists from a UE Capability Information also the network they went to ("sent", never
+     * empty: the server tells such lists by it) and the bands it asked about. No SIM data.
      */
     fun upload(source: ComboSource, parts: List<ComboPart>, filter: String): String =
         "{\"v\":1,\"device\":${json(source.device)},\"baseband\":${json(source.baseband)},\"written\":${source.at}," +
-            "\"source\":${json(source.from)},\"filter\":${json(if (parts.size == 1) filter else "")},\"lists\":${lists(parts)}}"
+            "\"source\":${json(source.from)},\"filter\":${json(if (parts.size == 1) filter else "")}," +
+            (source.sent?.let { sent -> "\"sent\":${json(sent.network.ifEmpty { "the network" })},\"asked\":${json(sent.asked)}," } ?: "") +
+            "\"lists\":${lists(parts)}}"
 
     /**
      * {"LTE CA":[{"n":1,"d":398,"u":98,"b":[[1,0,"A",[4],[],"A",[1],[256],0,[]]]}, …]}: d and u are the peak down and
-     * up, Mbps; "s":1 when the uplink switches between its bands ([CaCombo.ulSwitched]). A band is [number, NR, class,
-     * layers per carrier, MHz, uplink class or null, uplink layers, uplink QAM, NR subcarrier spacing kHz (0: unknown),
-     * uplink MHz].
+     * up, Mbps; "s":1 when the uplink switches between its bands ([CaCombo.ulSwitched]); "q":[125,14] the phone's DL
+     * 1024-QAM limit for the LTE carriers, a layer's weight ×100 and weighted layers ([CaCombo.qam1024Limit]). A band is
+     * [number, NR, class, layers per carrier, MHz, uplink class or null, uplink layers, uplink QAM, NR subcarrier spacing
+     * kHz (0: unknown), uplink MHz], and where the phone gave its DL modulation (UE Capability Information) two more: DL
+     * QAM per carrier and the NR 1024-QAM rate factor ×100 (0: not given). The service takes 8, 10 or 12 fields.
      */
     private fun lists(parts: List<ComboPart>): String {
         val data = StringBuilder("{")
@@ -185,6 +213,7 @@ internal object ComboShareText {
                 data.append("{\"n\":").append(index + 1).append(",\"d\":").append(Math.round(ComboRate.dlMbps(combo)))
                     .append(",\"u\":").append(Math.round(ComboRate.ulMbps(combo)))
                 if (combo.ulSwitched) data.append(",\"s\":1")
+                combo.qam1024Limit?.let { data.append(",\"q\":[").append(Math.round(it.scale * 100)).append(',').append(it.layers).append(']') }
                 data.append(",\"b\":[")
                 combo.bands.forEachIndexed { b, band ->
                     if (b > 0) data.append(',')
@@ -194,7 +223,12 @@ internal object ComboShareText {
                     data.append(band.ulClass?.let { "\"$it\"" } ?: "null").append(',')
                     ints(data, band.ulLayers).append(',')
                     ints(data, band.ulQam).append(',').append(band.scs).append(',')
-                    ints(data, band.ulMhz).append(']')
+                    ints(data, band.ulMhz)
+                    if (band.dlQam.isNotEmpty() || band.qam1024Scale != null) {
+                        data.append(',')
+                        ints(data, band.dlQam).append(',').append(Math.round((band.qam1024Scale ?: 0.0) * 100))
+                    }
+                    data.append(']')
                 }
                 data.append("]}")
             }
@@ -210,15 +244,18 @@ internal object ComboShareText {
         for (raw in set.raw) appendLine("0x%04X ".format(raw.code) + hex(raw.payload))
     }
 
-    /** "combos_SM-S928B_2026-11-25_EN-DC_found": a shared file name from the phone, the day and the part. */
-    fun fileName(model: String, at: Long, parts: List<ComboPart>, scope: ComboScope, what: String? = null): String {
+    /**
+     * "combos_SM-S928B_2026-11-25_EN-DC_found": a shared file name from the phone, the day and the part;
+     * "…_ue-capability_…" for lists from a UE Capability Information ([sent]).
+     */
+    fun fileName(model: String, at: Long, parts: List<ComboPart>, scope: ComboScope, what: String? = null, sent: Boolean = false): String {
         val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(at))
         val part = when {
             what != null || scope == ComboScope.ALL -> emptyList()
             scope == ComboScope.LIST -> listOfNotNull(parts.singleOrNull()?.name)
             else -> listOfNotNull(parts.singleOrNull()?.name, "found")
         }
-        return (listOf("combos", model, day) + part + listOfNotNull(what)).joinToString("_") { it.replace(Regex("[^A-Za-z0-9.-]+"), "-").trim('-') }
+        return (listOf("combos", model, day) + listOfNotNull("ue-capability".takeIf { sent }) + part + listOfNotNull(what)).joinToString("_") { it.replace(Regex("[^A-Za-z0-9.-]+"), "-").trim('-') }
     }
 
     private fun lists(set: CaComboSet): List<Pair<String, List<CaCombo>>> =
@@ -226,6 +263,19 @@ internal object ComboShareText {
 
     /** "EN-DC: 3 of 7808 · “n78 40c 1a 3a 7a” · without n78+n78". */
     private fun found(part: ComboPart, filter: String): String = "${part.name}: ${part.rows.size} of ${part.total} · $filter"
+
+    /**
+     * Where lists from a UE Capability Information went, and that they may be fewer than the phone supports (the
+     * network asks about some bands, the phone answers for those).
+     */
+    private fun sentLines(source: ComboSource, sent: ComboSent): List<String> = listOfNotNull(
+        "${sent.words.replaceFirstChar { it.uppercase() }} on ${date(source.at)}" + if (source.from.isNotEmpty()) " · ${source.from}" else "",
+        asked(sent).ifEmpty { null }?.replaceFirstChar { it.uppercase() },
+        "Only what this network was told; the phone may support more",
+    )
+
+    /** "asked about B1 B3 B7 n78"; empty if the network named no bands. */
+    private fun asked(sent: ComboSent): String = if (sent.asked.isEmpty()) "" else "asked about ${sent.asked}"
 
     /** "   2  3C(4+4)-7A(4)   12  1.2G  3A": a combination in the page's columns, list number first. */
     fun columns(index: Int, combo: CaCombo): String {

@@ -16,9 +16,11 @@ import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
@@ -84,6 +86,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -104,6 +107,7 @@ import com.efira.app.modem.asn1.AsnNode
 import com.efira.app.modem.asn1.CapabilityCombos
 import com.efira.app.modem.asn1.MessageCarriers
 import com.efira.app.modem.asn1.NamedCarrier
+import com.efira.app.modem.qc.CaComboSet
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.log.LogStore
@@ -171,6 +175,8 @@ internal fun SignallingPage(
     firstPane: MessagePane = MessagePane.OVERVIEW,
     /** Where a message too long for the clipboard is saved as a text file (beside the saved logs). */
     logs: LogStore,
+    /** The phone and network of a UE Capability Information, for sharing its combinations; blocking. */
+    originOf: (L3Message) -> CapabilityOrigin? = { null },
 ) {
     val colors = appColors
     val scope = rememberCoroutineScope()
@@ -208,7 +214,7 @@ internal fun SignallingPage(
         picked != null -> picked[picked.size - 1 - index]
         else -> messages.size - 1 - index
     }
-    // With newest last the heading is outside the list: items are rows (or the empty-state line).
+    // The heading is outside the list. With newest last the items are rows (or the empty-state line).
     val lastIndex = (if (count == 0) 1 else 0) + count - 1
     val saved = rememberLazyListState()
     val list = if (newestLast) rememberListAtNewest(lastIndex) else saved
@@ -224,8 +230,8 @@ internal fun SignallingPage(
         val at = messages.indexOfLast { it === target }.takeIf { it >= 0 } ?: return@LaunchedEffect
         val shownAt = if (picked != null) picked.indexOf(at) ?: return@LaunchedEffect else at
         val row = if (newestLast) shownAt else count - 1 - shownAt
-        // Newest first: two items (heading, search) precede the rows; near the top, go to the very top.
-        val item = if (newestLast) row else row + 2
+        // Newest first: the top anchor precedes the rows; near the top, go to the very top.
+        val item = if (newestLast) row else row + 1
         if (list.layoutInfo.visibleItemsInfo.none { it.index == item }) list.scrollToItem(if (!newestLast && row < 3) 0 else item)
     }
     fun open(place: Int): OpenMessage = OpenMessage(messages[place], place, scope) { decodeContents(it, decode, headers) }
@@ -263,7 +269,7 @@ internal fun SignallingPage(
                 }
             },
         )
-        // Focus only when the search is opened, not each time the lazy item scrolls back into view.
+        // Focus only when the search is opened, not each time the field is composed again.
         LaunchedEffect(listFocusAsked) {
             if (listFocusAsked) {
                 focus.requestFocus()
@@ -332,19 +338,17 @@ internal fun SignallingPage(
     val searchField: @Composable () -> Unit = {
         AnimatedVisibility(listSearching, enter = SearchIn, exit = SearchOut) { search() }
     }
-    // Sessions run to thousands of messages, hence a draggable scrollbar.
-    if (newestLast) {
-        PinnedHeadList(list, padding, {
-            heading()
-            searchField()
-        }, rows, Modifier.listScrollbar(list))
-    } else {
-        LazyColumn(Modifier.fillMaxSize().listScrollbar(list), state = list, contentPadding = padding) {
-            item(key = "heading") { heading() }
-            item(key = "search") { searchField() }
-            rows()
-        }
-    }
+    // Sessions run to thousands of messages, hence a draggable scrollbar. The heading and search stay pinned in both
+    // orders, so they are at hand anywhere in the list.
+    PinnedHeadList(list, padding, {
+        heading()
+        searchField()
+    }, {
+        // Newest first: the list keeps its first visible item by key, so a row inserted above the first row would stay
+        // out of view. A thin first item keeps a list at its top following new rows (0 dp would count as scrolled past).
+        if (!newestLast) item(key = "top") { Spacer(Modifier.height(1.dp)) }
+        rows()
+    }, Modifier.listScrollbar(list))
 
     val counted = remember { KindCounts() }
     GlassModalSheet(filtering, { filtering = false }, cornerRadius = 14.dp) {
@@ -398,6 +402,10 @@ internal fun SignallingPage(
     opened?.let { shown.value = it }
     // Text too long for the clipboard, pending LongCopySheet.
     var tooLong by remember { mutableStateOf<LongCopy?>(null) }
+    // The message whose combinations are being shared, and what ComboShareSheet gets for it.
+    var sharing by remember { mutableStateOf<OpenMessage?>(null) }
+    var shared by remember { mutableStateOf<SharedCombos?>(null) }
+    val app = stringResource(R.string.app_name)
     // Steps go in time order through the messages the search and filter leave. The next message is shown once decoded
     // (or after DECODE_WAIT_MS) so the sheet takes its height in one go.
     var forward by remember { mutableStateOf(true) }
@@ -445,13 +453,19 @@ internal fun SignallingPage(
                 }
             }
             val finding = searching && !view.shows(tab)
-            RoundToggle(R.drawable.ic_search, finding, stringResource(R.string.modem_signalling_search)) {
-                if (finding) {
-                    searching = false
-                } else {
-                    searching = true
-                    tab = MessageTab.FIELDS
-                    focusAsked = true
+            // No gap between the two: the share button folds to nothing without the row's spacing jumping at the end.
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                AnimatedVisibility(view.shows(tab) && view.decoded?.overview != null, enter = ShareIn, exit = ShareOut, label = "message-share") {
+                    RoundToggle(R.drawable.ic_share, false, stringResource(R.string.modem_caps_share)) { sharing = view }
+                }
+                RoundToggle(R.drawable.ic_search, finding, stringResource(R.string.modem_signalling_search)) {
+                    if (finding) {
+                        searching = false
+                    } else {
+                        searching = true
+                        tab = MessageTab.FIELDS
+                        focusAsked = true
+                    }
                 }
             }
         }
@@ -484,9 +498,24 @@ internal fun SignallingPage(
         }
         Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.ime.exclude(WindowInsets.navigationBars)))
     }
-    // Composed after the message sheet so it draws above it and Back closes it first.
+    // Built off the main thread (a reading unpacked, network names loaded); the last one stays while the sheet slides out.
+    val currentOrigin by rememberUpdatedState(originOf)
+    LaunchedEffect(sharing) {
+        val open = sharing ?: return@LaunchedEffect
+        val overview = open.decoded?.overview ?: return@LaunchedEffect
+        if (shared?.open === open) return@LaunchedEffect
+        shared = withContext(Dispatchers.IO) {
+            val (set, source) = capabilityShare(context, app, open.message, overview, currentOrigin(open.message))
+            SharedCombos(open, set, source)
+        }
+    }
+    // Composed after the message sheet so they draw above it and Back closes them first.
+    ComboShareSheet(sharing != null && shared?.open === sharing, { sharing = null }, shared?.set, shared?.open?.combos, emptyList(), shared?.source)
     LongCopySheet(tooLong, { tooLong = null }, logs)
 }
+
+/** A UE Capability's combinations ready for ComboShareSheet. */
+private class SharedCombos(val open: OpenMessage, val set: CaComboSet, val source: ComboSource)
 
 /**
  * A message open in the sheet: its [place] in the session list and its contents once decoded (off the main thread;
@@ -501,6 +530,9 @@ private class OpenMessage(val message: L3Message, val place: Int, scope: Corouti
     val decoding: Job = scope.launch { decoded = contents(message) }
 
     val hasOverview: Boolean get() = message.facts.isNotEmpty() || decoded?.overview != null || decoded?.carriers != null
+
+    /** The combination list in view on the overview (ComboTabs), for sharing. */
+    var combos by mutableStateOf<ComboShown?>(null)
 
     /** True if the overview, not the fields, shows on [tab]. */
     fun shows(tab: MessageTab): Boolean = hasOverview && tab == MessageTab.OVERVIEW
@@ -757,7 +789,7 @@ private fun ColumnScope.MessageBody(
         Column(Modifier.fillMaxWidth()) {
             if (open.shows(shownTab)) {
                 if (message.facts.isNotEmpty()) FactsOverview(message.facts.map { it to hideIdsIn(factText(context, it)) })
-                if (overview != null) CapabilityOverview(overview)
+                if (overview != null) CapabilityOverview(overview) { open.combos = it }
                 if (carriers != null) CarriersOverview(carriers, message.arfcn)
             } else {
                 FieldsPane(fields, finding, query, onQuery, focusAsked, onFocused, matches, current, reveal, step, doc, zoom)
@@ -911,6 +943,8 @@ private val OpenMove = tween<IntOffset>(OPEN_MS, easing = OpenEase)
 private val CloseFade = tween<Float>(150, easing = OpenEase)
 private val SearchIn = expandVertically(tween(OPEN_MS, easing = OpenEase), expandFrom = Alignment.Top) + fadeIn(tween(OPEN_MS, easing = OpenEase))
 private val SearchOut = shrinkVertically(tween(160, easing = OpenEase), shrinkTowards = Alignment.Top) + fadeOut(tween(120))
+private val ShareIn = expandHorizontally(tween(OPEN_MS, easing = OpenEase), expandFrom = Alignment.End) + fadeIn(tween(OPEN_MS, easing = OpenEase))
+private val ShareOut = shrinkHorizontally(tween(160, easing = OpenEase), shrinkTowards = Alignment.End) + fadeOut(tween(120))
 
 /** Tab transition matching CapsPage's PartSwitch; the fields tab lies to the right. */
 private fun tabChange(toFields: Boolean): ContentTransform {
@@ -1093,6 +1127,7 @@ private fun overviewLines(context: android.content.Context, overview: Capability
         add(context.getString(R.string.modem_capinfo_category) to listOfNotNull(overview.categoryDl?.let { "DL $it" }, overview.categoryUl?.let { "UL $it" }).joinToString(" · "))
     }
     val qam1024 = listOf(
+        overview.qam1024Lte.joinToString(" ") { "B$it" },
         overview.qam1024.joinToString(" ") { "n$it" },
         overview.qam1024TwoLayers.takeIf { it.isNotEmpty() }?.let { bands -> context.getString(R.string.modem_capinfo_1024qam_two, bands.joinToString(" ") { "n$it" }) }.orEmpty(),
     ).filter { it.isNotEmpty() }
@@ -1103,7 +1138,7 @@ private fun overviewLines(context: android.content.Context, overview: Capability
 
 /** UE Capability overview: the combinations as the message has them, so the same for every modem. */
 @Composable
-private fun androidx.compose.foundation.layout.ColumnScope.CapabilityOverview(overview: CapabilityCombos.Overview) {
+private fun androidx.compose.foundation.layout.ColumnScope.CapabilityOverview(overview: CapabilityCombos.Overview, onShown: (ComboShown) -> Unit) {
     val context = LocalContext.current
     val lines = remember(overview) { overviewLines(context, overview) }
     val fold = rememberComboFold()
@@ -1111,7 +1146,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.CapabilityOverview(ov
         for ((title, value) in lines) CapsLine(title, value)
         Text(stringResource(R.string.modem_capinfo_note), style = AppType.xs, color = appColors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp))
     }
-    ComboTabs(overview.lte, overview.endc, overview.nrca, fold = fold)
+    ComboTabs(overview.lte, overview.endc, overview.nrca, fold = fold, onShown = onShown)
 }
 
 /** Hex dump, 16 bytes per line. */

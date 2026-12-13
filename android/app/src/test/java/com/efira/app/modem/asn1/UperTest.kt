@@ -62,7 +62,7 @@ class UperTest {
 
     @Test
     fun aCellsIdentitiesShowAsNumbers() {
-        // SIB1 of a lifecell site in Ukraine (Snapdragon 8+ Gen 1, 0xB0C0 version 27).
+        // SIB1 of an LTE site (Snapdragon 8+ Gen 1, 0xB0C0 version 27).
         val sib1 = lte.decode("BCCH-DL-SCH-Message", bytes("4849540d31a5e62d41d814708081844d4c00"))
         val shown = ReadableTree.of(sib1)
         assertEquals("255", shown.find("mcc")!!.value)

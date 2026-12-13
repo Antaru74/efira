@@ -3,6 +3,7 @@ package com.efira.app.modem.asn1
 import com.efira.app.modem.qc.CaCombo
 import com.efira.app.modem.qc.ComboBand
 import com.efira.app.modem.qc.L3Message
+import com.efira.app.modem.qc.Qam1024Limit
 
 /**
  * Band combinations a phone reported in its UE Capability Information (RRC, LTE or NR), read from the decoded tree
@@ -24,7 +25,13 @@ import com.efira.app.modem.qc.L3Message
  * - NR DL modulation, CA and EN-DC alike: 1024-QAM where supportedBandListNR gives the band pdsch-1024QAM-FR1-r17, or
  *   pdsch-1024QAM-2MIMO-FR1-r17 for its carriers of up to two layers (TS 38.306 4.1.2: the better of 1024-QAM on two
  *   and 256-QAM on all); else 256-QAM. supportedModulationOrderDL in feature sets tops out at qam256 and is the same
- *   for every band, so it is not read.
+ *   for every band, so it is not read. A DL feature set's scalingFactor-1024QAM-FR1-r17 (featureSetsDownlink-v1700)
+ *   is the band's rate factor on 1024-QAM.
+ * - LTE DL modulation: 1024-QAM where the band carries dl-1024QAM-r15 within the combination — LTE CA in the -v1530
+ *   lists beside supportedBandCombination-r10, -Add-r11 and -Reduced-r13 (same order, a band list per combination),
+ *   EN-DC in featureSetsDL-v1550 beside featureSetsDL-r15. The limit across carriers (TS 36.306 4.3.5.31): scaling
+ *   factor and weighted layers from RF-Parameters-v1570, an EN-DC combination's own weighted layers from
+ *   supportedBandCombinationList-v1570 where given.
  */
 object CapabilityCombos {
     class Overview(
@@ -42,6 +49,8 @@ object CapabilityCombos {
         /** NR bands with DL 1024-QAM (pdsch-1024QAM-FR1-r17), and those with it on up to two layers (-2MIMO-). */
         val qam1024: List<Int> = emptyList(),
         val qam1024TwoLayers: List<Int> = emptyList(),
+        /** LTE bands with DL 1024-QAM in at least one combination (dl-1024QAM-r15). */
+        val qam1024Lte: List<Int> = emptyList(),
     ) {
         val empty: Boolean get() = lte.isNullOrEmpty() && endc.isNullOrEmpty() && nrca.isNullOrEmpty()
     }
@@ -60,8 +69,9 @@ object CapabilityCombos {
         val nrSets = nr?.child("featureSets")?.let(::NrSets)
         val eutraSets = eutra?.find("featureSetsEUTRA-r15")?.let(::EutraSets)
         val qam = NrQam(nr)
-        val nrca = nr?.child("rf-Parameters")?.let { rf -> combinations(rf, nr.child("featureSetCombinations"), nrSets, eutraSets, qam) }
-        val endc = mrdc?.child("rf-ParametersMRDC")?.let { rf -> combinations(rf, mrdc.child("featureSetCombinations"), nrSets, eutraSets, qam) }
+        val nrca = nr?.child("rf-Parameters")?.let { rf -> combinations(rf, nr.child("featureSetCombinations"), nrSets, eutraSets, qam, eutra) }
+        val endc = mrdc?.child("rf-ParametersMRDC")?.let { rf -> combinations(rf, mrdc.child("featureSetCombinations"), nrSets, eutraSets, qam, eutra) }
+        val lte = eutra?.let(::lteCombos)
         val requestedNr = LinkedHashSet<Int>()
         val requestedLte = LinkedHashSet<Int>()
         for ((_, container) in containers) {
@@ -72,7 +82,7 @@ object CapabilityCombos {
         }
         eutra?.find("requestedBands-r11")?.children?.forEach { band -> band.int()?.let { requestedLte += it } }
         return Overview(
-            lte = eutra?.let(::lteCombos),
+            lte = lte,
             endc = endc,
             nrca = nrca,
             containers = containers.map { (rat, container) ->
@@ -90,6 +100,7 @@ object CapabilityCombos {
             categoryUl = eutra?.let { category(it, ul = true) },
             qam1024 = qam.full.sorted(),
             qam1024TwoLayers = qam.twoLayers.sorted(),
+            qam1024Lte = (lte.orEmpty() + endc.orEmpty()).asSequence().flatMap { it.bands }.filter { !it.nr && 1024 in it.dlQam }.map { it.band }.distinct().sorted().toList(),
         )
     }
 
@@ -125,33 +136,60 @@ object CapabilityCombos {
 
     private fun lteCombos(eutra: AsnNode): List<CaCombo> {
         val combos = ArrayList<CaCombo>()
+        val limit = lteLimit(eutra, null)
+        fun combo(bands: List<ComboBand>) = CaCombo(bands, qam1024Limit = limit.takeIf { bands.any { 1024 in it.dlQam } })
+        // dl-1024QAM-r15 of band j in combination i of a -v1530 list.
+        fun qam1024(list: AsnNode?, i: Int, j: Int) =
+            list?.children?.getOrNull(i)?.child("bandParameterList-v1530")?.children?.getOrNull(j)?.child("dl-1024QAM-r15") != null
         eutra.find("supportedBandCombination-r10")?.let { list ->
             val above64 = eutra.find("supportedBandCombination-v1090")
+            val qam = eutra.find("supportedBandCombination-v1530")
             list.children.forEachIndexed { i, combination ->
-                combos += CaCombo(combination.children.mapIndexedNotNull { j, band ->
+                combos += combo(combination.children.mapIndexedNotNull { j, band ->
                     val number = above64?.children?.getOrNull(i)?.children?.getOrNull(j)?.child("bandEUTRA-v1090")?.int()
                         ?: band.child("bandEUTRA-r10")?.int() ?: return@mapIndexedNotNull null
-                    lteBand(number, band.child("bandParametersDL-r10")?.children?.firstOrNull(), band.child("bandParametersUL-r10")?.children?.firstOrNull())
+                    lteBand(number, band.child("bandParametersDL-r10")?.children?.firstOrNull(), band.child("bandParametersUL-r10")?.children?.firstOrNull(), qam1024(qam, i, j))
                 })
             }
         }
-        eutra.find("supportedBandCombinationAdd-r11")?.children?.forEach { combination ->
-            combos += CaCombo(combination.child("bandParameterList-r11")?.children.orEmpty().mapNotNull { band ->
-                val number = band.child("bandEUTRA-r11")?.int() ?: return@mapNotNull null
-                lteBand(number, band.child("bandParametersDL-r11")?.children?.firstOrNull(), band.child("bandParametersUL-r11")?.children?.firstOrNull())
-            })
+        eutra.find("supportedBandCombinationAdd-r11")?.let { list ->
+            val qam = eutra.find("supportedBandCombinationAdd-v1530")
+            list.children.forEachIndexed { i, combination ->
+                combos += combo(combination.child("bandParameterList-r11")?.children.orEmpty().mapIndexedNotNull { j, band ->
+                    val number = band.child("bandEUTRA-r11")?.int() ?: return@mapIndexedNotNull null
+                    lteBand(number, band.child("bandParametersDL-r11")?.children?.firstOrNull(), band.child("bandParametersUL-r11")?.children?.firstOrNull(), qam1024(qam, i, j))
+                })
+            }
         }
-        eutra.find("supportedBandCombinationReduced-r13")?.children?.forEach { combination ->
-            combos += CaCombo(combination.child("bandParameterList-r13")?.children.orEmpty().mapNotNull { band ->
-                val number = band.child("bandEUTRA-r13")?.int() ?: return@mapNotNull null
-                lteBand(number, band.child("bandParametersDL-r13"), band.child("bandParametersUL-r13"))
-            })
+        eutra.find("supportedBandCombinationReduced-r13")?.let { list ->
+            val qam = eutra.find("supportedBandCombinationReduced-v1530")
+            list.children.forEachIndexed { i, combination ->
+                combos += combo(combination.child("bandParameterList-r13")?.children.orEmpty().mapIndexedNotNull { j, band ->
+                    val number = band.child("bandEUTRA-r13")?.int() ?: return@mapIndexedNotNull null
+                    lteBand(number, band.child("bandParametersDL-r13"), band.child("bandParametersUL-r13"), qam1024(qam, i, j))
+                })
+            }
         }
         return combos.filter { it.bands.isNotEmpty() }
     }
 
+    /**
+     * LTE's DL 1024-QAM limit from RF-Parameters-v1570; [layers], an EN-DC combination's own weighted-layers value,
+     * replaces the phone's. Null without a scaling factor.
+     */
+    private fun lteLimit(eutra: AsnNode?, layers: Int?): Qam1024Limit? {
+        val scale = when (eutra?.find("dl-1024QAM-ScalingFactor-r15")?.value) {
+            "v1" -> 1.0
+            "v1dot2" -> 1.2
+            "v1dot25" -> 1.25
+            else -> return null
+        }
+        val value = layers ?: eutra.find("dl-1024QAM-TotalWeightedLayers-r15")?.int() ?: return null
+        return Qam1024Limit(scale, 10 + 2 * value)
+    }
+
     /** A band of an LTE combination from its DL and UL parameters (CA-MIMO-ParametersDL/UL of any release). */
-    private fun lteBand(band: Int, dl: AsnNode?, ul: AsnNode?): ComboBand? {
+    private fun lteBand(band: Int, dl: AsnNode?, ul: AsnNode?, qam1024: Boolean): ComboBand? {
         val dlClass = dl?.children?.firstOrNull { it.name.startsWith("ca-BandwidthClassDL") }?.value?.uppercase()?.firstOrNull() ?: return null
         val carriers = lteCarriers(dlClass)
         val bandLayers = maxOf(
@@ -172,6 +210,7 @@ object CapabilityCombos {
             dlLayers = dlLayers.sortedDescending(),
             ulClass = ulClass,
             ulLayers = if (ulClass == null) emptyList() else List(lteCarriers(ulClass)) { ulLayers },
+            dlQam = if (qam1024) List(dlLayers.size) { 1024 } else emptyList(),
         )
     }
 
@@ -184,11 +223,15 @@ object CapabilityCombos {
 
     // --- NR CA and EN-DC ---
 
-    private fun combinations(rf: AsnNode, setCombinations: AsnNode?, nrSets: NrSets?, eutraSets: EutraSets?, qam: NrQam): List<CaCombo> {
-        val combinations = rf.child("supportedBandCombinationList")?.children.orEmpty().map { it to false } +
-            rf.child("supportedBandCombinationList-UplinkTxSwitch-r16")?.children.orEmpty().mapNotNull { it.child("bandCombination-r16")?.let { combination -> combination to true } }
+    private fun combinations(rf: AsnNode, setCombinations: AsnNode?, nrSets: NrSets?, eutraSets: EutraSets?, qam: NrQam, eutra: AsnNode?): List<CaCombo> {
+        // Each combination with its BandCombination-v1570 (the LTE part's own 1024-QAM weighted layers) and whether UL switches.
+        val v1570 = rf.child("supportedBandCombinationList-v1570")?.children.orEmpty()
+        val combinations = rf.child("supportedBandCombinationList")?.children.orEmpty().mapIndexed { i, it -> Triple(it, v1570.getOrNull(i), false) } +
+            rf.child("supportedBandCombinationList-UplinkTxSwitch-r16")?.children.orEmpty().mapNotNull { entry ->
+                entry.child("bandCombination-r16")?.let { combination -> Triple(combination, entry.child("bandCombination-v1570"), true) }
+            }
         val out = ArrayList<CaCombo>()
-        for ((combination, switched) in combinations) {
+        for ((combination, extension, switched) in combinations) {
             val bands = combination.child("bandList")?.children.orEmpty().mapNotNull { it.children.firstOrNull() }
             if (bands.isEmpty()) continue
             val sets = combination.child("featureSetCombination")?.int()?.let { setCombinations?.children?.getOrNull(it) }
@@ -206,7 +249,10 @@ object CapabilityCombos {
                         else -> eutraBand(band, choice, eutraSets)
                     }
                 }
-                if (taken.isNotEmpty()) variants += CaCombo(taken.sortedBy { it.nr }, ulSwitched = switched && taken.count { it.ulClass != null } >= 2)
+                if (taken.isNotEmpty()) {
+                    val limit = if (taken.any { !it.nr && 1024 in it.dlQam }) lteLimit(eutra, extension?.find("dl-1024QAM-TotalWeightedLayers")?.int()) else null
+                    variants += CaCombo(taken.sortedBy { it.nr }, ulSwitched = switched && taken.count { it.ulClass != null } >= 2, qam1024Limit = limit)
+                }
             }
             out += variants
         }
@@ -223,6 +269,7 @@ object CapabilityCombos {
         val ulLayers = if (up != null && sets != null) sets.up(up) else if (ulClass != null) listOf(0) else emptyList()
         val uplink = ulClass != null && (up == null || up > 0)
         val layers = dlLayers.sortedDescending()
+        val dlQam = qam.down(number, layers)
         return ComboBand(
             band = number,
             nr = true,
@@ -230,7 +277,8 @@ object CapabilityCombos {
             dlLayers = layers,
             ulClass = if (uplink) ulClass else null,
             ulLayers = if (uplink) ulLayers.sortedDescending() else emptyList(),
-            dlQam = qam.down(number, layers),
+            dlQam = dlQam,
+            qam1024Scale = if (1024 in dlQam && down != null) sets?.scale1024(down) else null,
         )
     }
 
@@ -257,6 +305,7 @@ object CapabilityCombos {
             dlLayers = dlLayers.sortedDescending(),
             ulClass = if (uplink) ulClass else null,
             ulLayers = if (uplink) ulLayers.sortedDescending() else emptyList(),
+            dlQam = if (down != null && sets?.qam1024(down) == true) List(dlLayers.size) { 1024 } else emptyList(),
         )
     }
 
@@ -288,6 +337,15 @@ object CapabilityCombos {
         private val downlinkPerCc = sets.child("featureSetsDownlinkPerCC")?.children.orEmpty()
         private val uplink = sets.child("featureSetsUplink")?.children.orEmpty()
         private val uplinkPerCc = sets.child("featureSetsUplinkPerCC")?.children.orEmpty()
+        private val downlinkV1700 = sets.child("featureSetsDownlink-v1700")?.children.orEmpty()
+
+        /** The DL set's rate factor on 1024-QAM (scalingFactor-1024QAM-FR1-r17); null where not given. */
+        fun scale1024(id: Int): Double? = when (downlinkV1700.getOrNull(id - 1)?.child("scalingFactor-1024QAM-FR1-r17")?.value) {
+            "f0p4" -> 0.4
+            "f0p75" -> 0.75
+            "f0p8" -> 0.8
+            else -> null
+        }
 
         fun down(id: Int): List<Int> = downlink.getOrNull(id - 1)?.child("featureSetListPerDownlinkCC")?.children.orEmpty().map { cc ->
             val perCc = cc.int()?.let { downlinkPerCc.getOrNull(it - 1) } ?: return@map 0
@@ -309,6 +367,10 @@ object CapabilityCombos {
         private val downlinkPerCc = sets.child("featureSetsDL-PerCC-r15")?.children.orEmpty()
         private val uplink = sets.child("featureSetsUL-r15")?.children.orEmpty()
         private val uplinkPerCc = sets.child("featureSetsUL-PerCC-r15")?.children.orEmpty()
+        private val downlinkV1550 = sets.child("featureSetsDL-v1550")?.children.orEmpty()
+
+        /** Whether the DL set has 1024-QAM (featureSetsDL-v1550, same order as featureSetsDL-r15). */
+        fun qam1024(id: Int): Boolean = downlinkV1550.getOrNull(id - 1)?.child("dl-1024QAM-r15") != null
 
         fun down(id: Int): List<Int> = downlink.getOrNull(id - 1)?.child("featureSetPerCC-ListDL-r15")?.children.orEmpty().map { cc ->
             val perCc = cc.int()?.let { downlinkPerCc.getOrNull(it) } ?: return@map 0

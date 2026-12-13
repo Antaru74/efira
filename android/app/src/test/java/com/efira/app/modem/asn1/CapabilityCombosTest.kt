@@ -193,6 +193,119 @@ class CapabilityCombosTest {
     }
 
     @Test
+    fun anLteBandWith1024QamInItsCombinationTakesItWithThePhonesLimit() {
+        // A Reduced list with its -v1530 twin: 1A-3A where only band 3 carries dl-1024QAM-r15, then 3A alone with an
+        // empty -v1530 entry; RF-Parameters-v1570 gives scaling 1.25 and 10 + 2 × 2 = 14 weighted layers.
+        fun leaf(name: String, value: String) = AsnNode(name, value, emptyList())
+        fun node(name: String, vararg children: AsnNode) = AsnNode(name, null, children.toList())
+        fun band(index: Int, number: Int) = node("[$index]", leaf("bandEUTRA-r13", "$number"), node("bandParametersDL-r13", leaf("ca-BandwidthClassDL-r13", "a"), leaf("fourLayerTM3-TM4-r13", "supported")))
+        val capability = node(
+            "ueCapabilityRAT-Container",
+            leaf("accessStratumRelease", "rel15"),
+            node(
+                "nonCriticalExtension",
+                node(
+                    "supportedBandCombinationReduced-r13",
+                    node("[0]", node("bandParameterList-r13", band(0, 1), band(1, 3))),
+                    node("[1]", node("bandParameterList-r13", band(0, 3))),
+                ),
+                node(
+                    "rf-Parameters-v1530",
+                    node(
+                        "supportedBandCombinationReduced-v1530",
+                        node("[0]", node("bandParameterList-v1530", node("[0]"), node("[1]", leaf("dl-1024QAM-r15", "supported")))),
+                        node("[1]"),
+                    ),
+                ),
+                node("rf-Parameters-v1570", leaf("dl-1024QAM-ScalingFactor-r15", "v1dot25"), leaf("dl-1024QAM-TotalWeightedLayers-r15", "2")),
+            ),
+        )
+        val tree = node("UL-DCCH-Message", node("ueCapabilityRAT-ContainerList", node("[0]", leaf("rat-Type", "eutra"), capability)))
+        val overview = CapabilityCombos.of(tree)!!
+        assertEquals(listOf(3), overview.qam1024Lte)
+        val (pair, alone) = overview.lte!!
+        assertEquals(emptyList<Int>(), pair.bands[0].dlQam)
+        assertEquals(listOf(1024), pair.bands[1].dlQam)
+        assertEquals(com.efira.app.modem.qc.Qam1024Limit(1.25, 14), pair.qam1024Limit)
+        assertEquals(emptyList<Int>(), alone.bands[0].dlQam)
+        assertNull(alone.qam1024Limit)
+    }
+
+    @Test
+    fun anEnDcLteBandTakes1024QamFromItsFeatureSetAndTheCombinationsOwnLayers() {
+        // EN-DC 3A-n78A: the LTE DL set 1 has dl-1024QAM-r15 in featureSetsDL-v1550; the combination's
+        // BandCombination-v1570 says 10 + 2 × 0 = 10 weighted layers, over the LTE container's 14. n78's DL set has
+        // scalingFactor-1024QAM-FR1-r17 f0p8.
+        fun leaf(name: String, value: String) = AsnNode(name, value, emptyList())
+        fun node(name: String, vararg children: AsnNode) = AsnNode(name, null, children.toList())
+        val eutra = node(
+            "ueCapabilityRAT-Container",
+            node("rf-Parameters-v1570", leaf("dl-1024QAM-ScalingFactor-r15", "v1dot2"), leaf("dl-1024QAM-TotalWeightedLayers-r15", "2")),
+            node(
+                "featureSetsEUTRA-r15",
+                node("featureSetsDL-r15", node("[0]", node("featureSetPerCC-ListDL-r15", leaf("[0]", "0")))),
+                node("featureSetsDL-PerCC-r15", node("[0]", leaf("fourLayerTM3-TM4-r15", "supported"))),
+                node("featureSetsDL-v1550", node("[0]", leaf("dl-1024QAM-r15", "supported"))),
+            ),
+        )
+        val nr = node(
+            "ue-CapabilityRAT-Container",
+            leaf("accessStratumRelease", "rel17"),
+            node("rf-Parameters", node("supportedBandListNR", node("[0]", leaf("bandNR", "78"), leaf("pdsch-1024QAM-FR1-r17", "supported")))),
+            node(
+                "featureSets",
+                node("featureSetsDownlink", node("[0]", node("featureSetListPerDownlinkCC", leaf("[0]", "1")))),
+                node("featureSetsDownlinkPerCC", node("[0]", leaf("maxNumberMIMO-LayersPDSCH", "fourLayers"))),
+                node("featureSetsDownlink-v1700", node("[0]", leaf("scalingFactor-1024QAM-FR1-r17", "f0p8"))),
+            ),
+        )
+        val mrdc = node(
+            "ue-CapabilityRAT-Container",
+            node(
+                "rf-ParametersMRDC",
+                node(
+                    "supportedBandCombinationList",
+                    node(
+                        "[0]",
+                        node(
+                            "bandList",
+                            node("[0]", node("eutra", leaf("bandEUTRA", "3"), leaf("ca-BandwidthClassDL-EUTRA", "a"), leaf("ca-BandwidthClassUL-EUTRA", "a"))),
+                            node("[1]", node("nr", leaf("bandNR", "78"), leaf("ca-BandwidthClassDL-NR", "a"))),
+                        ),
+                        leaf("featureSetCombination", "0"),
+                    ),
+                ),
+                node("supportedBandCombinationList-v1570", node("[0]", node("ca-ParametersEUTRA-v1570", leaf("dl-1024QAM-TotalWeightedLayers", "0")))),
+            ),
+            node(
+                "featureSetCombinations",
+                node(
+                    "[0]",
+                    node("[0]", node("[0]", node("eutra", leaf("downlinkSetEUTRA", "1"), leaf("uplinkSetEUTRA", "0")))),
+                    node("[1]", node("[0]", node("nr", leaf("downlinkSetNR", "1"), leaf("uplinkSetNR", "0")))),
+                ),
+            ),
+        )
+        val tree = node(
+            "UL-DCCH-Message",
+            node(
+                "ue-CapabilityRAT-ContainerList",
+                node("[0]", leaf("rat-Type", "eutra"), eutra),
+                node("[1]", leaf("rat-Type", "nr"), nr),
+                node("[2]", leaf("rat-Type", "eutra-nr"), mrdc),
+            ),
+        )
+        val overview = CapabilityCombos.of(tree)!!
+        val combo = overview.endc!!.single()
+        assertEquals(listOf(1024), combo.bands[0].dlQam)
+        assertEquals(listOf(4), combo.bands[0].dlLayers)
+        assertEquals(com.efira.app.modem.qc.Qam1024Limit(1.2, 10), combo.qam1024Limit)
+        assertEquals(listOf(1024), combo.bands[1].dlQam)
+        assertEquals(0.8, combo.bands[1].qam1024Scale!!, 1e-9)
+        assertEquals(listOf(3), overview.qam1024Lte)
+    }
+
+    @Test
     fun onlyThePhonesCapabilityHasAnOverview() {
         val enquiry = L3Message(1, 0, 1, L3Layer.NR_RRC, false, "DL-DCCH", "UE Capability Enquiry", null, null, null, ByteArray(4), "DL-DCCH-Message")
         assertFalse(CapabilityCombos.isCapability(enquiry))

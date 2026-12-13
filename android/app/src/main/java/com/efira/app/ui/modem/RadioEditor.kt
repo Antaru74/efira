@@ -37,7 +37,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.R
 import com.efira.app.modem.ModemMonitor
 import com.efira.app.modem.qc.ModemSwitch
-import com.efira.app.modem.qc.RadioCheck
 import com.efira.app.modem.qc.RadioChoice
 import com.efira.app.modem.qc.RadioControl
 import com.efira.app.modem.qc.RadioGroup
@@ -186,10 +185,10 @@ internal fun RadioEditor(modem: ModemMonitor, slot: Int, bottom: Dp) {
                                 }
                                 // The modem doesn't report these; see [RadioControl.Category].
                                 val category = pendingCategory ?: now.category
-                                OnOffRow("LTE UL CA", R.string.modem_radio_live, category.uplinkCa, changed = category.uplinkCa != now.category.uplinkCa, enabled = !busy) { on ->
+                                OnOffRow("LTE UL CA", null, category.uplinkCa, changed = category.uplinkCa != now.category.uplinkCa, enabled = !busy) { on ->
                                     pendingCategory = category.copy(uplinkCa = on).takeUnless { it == now.category }
                                 }
-                                OnOffRow("LTE DL 256-QAM / 1K-QAM", R.string.modem_radio_live, category.dl256, changed = category.dl256 != now.category.dl256, enabled = !busy) { on ->
+                                OnOffRow("LTE DL 256-QAM / 1K-QAM", null, category.dl256, changed = category.dl256 != now.category.dl256, enabled = !busy) { on ->
                                     pendingCategory = category.copy(dl256 = on).takeUnless { it == now.category }
                                 }
                             }
@@ -257,7 +256,7 @@ internal fun RadioRow(
         Column(Modifier.weight(1f)) {
             val ink by animateColorAsState(if (changed) colors.amber else colors.foreground, tween(CHANGE_MS), label = "radio-changed")
             Text(title, style = RowTitleStyle, color = ink)
-            // [how] is null where every row would say the same (Shannon: all need a modem restart).
+            // [how] notes only what differs from the page's other rows (Data preferences: a modem restart); null otherwise.
             if (how != null) Text(stringResource(how), style = DescriptionStyle, color = colors.mutedForeground, modifier = Modifier.padding(top = 1.dp))
             below?.invoke()
         }
@@ -274,13 +273,7 @@ private fun SettingRow(
     setting: RadioSetting, choice: RadioChoice, changed: Boolean, enabled: Boolean,
     waits: RadioChoice? = null, restarting: Boolean = false, onRestart: () -> Unit = {}, onChoose: (RadioChoice) -> Unit,
 ) {
-    val how = when {
-        setting.live != null && setting.check == RadioCheck.WORKS -> R.string.modem_radio_live_checked
-        setting.live != null -> R.string.modem_radio_live
-        setting.check == RadioCheck.NO_EFFECT_SEEN -> R.string.modem_radio_restart_no_effect
-        setting.check == RadioCheck.WORKS -> R.string.modem_radio_restart_checked
-        else -> R.string.modem_radio_after_restart
-    }
+    val how = if (setting.live == null) R.string.modem_radio_after_restart else null
     val below: (@Composable () -> Unit)? = waits?.let { { WaitsForRestart(it, enabled, restarting, onRestart) } }
     if (RadioChoice.DEFAULT !in setting.choices) {
         OnOffRow(setting.title, how, choice == RadioChoice.ON, changed, enabled, below) { on -> onChoose(if (on) RadioChoice.ON else RadioChoice.OFF) }
@@ -306,7 +299,7 @@ private fun SettingRow(
 /** A switch the modem keeps itself; applies at once. */
 @Composable
 private fun SwitchRow(switch: ModemSwitch, on: Boolean, changed: Boolean, enabled: Boolean, onChoose: (Boolean) -> Unit) {
-    OnOffRow(switch.title, if (switch.check == RadioCheck.WORKS) R.string.modem_radio_live_checked else R.string.modem_radio_live, on, changed, enabled, onChoose = onChoose)
+    OnOffRow(switch.title, null, on, changed, enabled, onChoose = onChoose)
 }
 
 @Composable
@@ -334,7 +327,7 @@ private fun WaitsForRestart(waits: RadioChoice, enabled: Boolean, restarting: Bo
 private fun FilterRow(held: RadioControl.Filter, value: Pair<Boolean, String>, changed: Boolean, enabled: Boolean, onChange: (Boolean, String) -> Unit) {
     val (on, text) = value
     Column(Modifier.fillMaxWidth()) {
-        OnOffRow("LTE CA combos filter · ${held.network.replace(' ', '\u00A0')}", R.string.modem_radio_live, on, changed, enabled) { onChange(it, text) }
+        OnOffRow("LTE CA combos filter · ${held.network.replace(' ', '\u00A0')}", null, on, changed, enabled) { onChange(it, text) }
         Reveal(on) {
             AppTextField(
                 text, { onChange(true, it) }, "7c4c 3c4 1a4; 3a4a 1a4", Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 14.dp),

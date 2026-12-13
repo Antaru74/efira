@@ -127,7 +127,7 @@ class NasAnswersTest {
 
     /** 262-01 and 255-03 as the cell location packs a network. */
     private val telekom = intArrayOf(0x62, 0xF2, 0x10)
-    private val kyivstar = intArrayOf(0x52, 0xF5, 0x30)
+    private val plmn = intArrayOf(0x52, 0xF5, 0x30)
 
     private fun lteServing(earfcn: Int, vararg cells: IntArray) = value(
         0x13, 0, *telekom, *le16(26768), *le32(29_166_368), *le16(earfcn), *le16(51), 1, 2, 3, 4, cells.size,
@@ -227,7 +227,7 @@ class NasAnswersTest {
     @Test
     fun theWcdmaCellAndItsNeighbours() {
         val cells = value(
-            0x11, *le16(0x1234), *kyivstar, *le16(4000), *le16(10687), *le16(133), *le16(-87 and 0xFFFF), *le16(-9 and 0xFFFF),
+            0x11, *le16(0x1234), *plmn, *le16(4000), *le16(10687), *le16(133), *le16(-87 and 0xFFFF), *le16(-9 and 0xFFFF),
             1, *le16(10712), *le16(64), *le16(-95 and 0xFFFF), *le16(-14 and 0xFFFF),
             1, 1, 2, 3, 4, 5, 6,
         )
@@ -252,10 +252,10 @@ class NasAnswersTest {
         val location = NasLocation.of(
             reply(
                 value(
-                    0x10, *le32(4711), *kyivstar, *le16(4000), *le16(37), 0x2B, *nothing, *le16(40),
+                    0x10, *le32(4711), *plmn, *le16(4000), *le16(37), 0x2B, *nothing, *le16(40),
                     3,
                     *nothing, 0xFF, 0xFF, 0xFF, *le16(123), *le16(41), 0xFF, *le16(63),
-                    *le32(4712), *kyivstar, *le16(4001), *le16(45), 0x11, *le16(0),
+                    *le32(4712), *plmn, *le16(4001), *le16(45), 0x11, *le16(0),
                     *nothing, 0xFF, 0xFF, 0xFF, *le16(0), *le16(52), 0x0A, *le16(62),
                 ),
             ),

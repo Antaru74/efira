@@ -160,7 +160,7 @@ class TestCell(
     val station: String?,
     /** All carriers' bands ("B3", "n78"): PCell, LTE SCells, then NR; older results have only [band] and [nrBand]. */
     val bands: List<String> = emptyList(),
-    /** The SIM's network name ("Київстар", "vodafone.de"); null in older results. */
+    /** The SIM's network name ("Telekom.de", "vodafone.de"); null in older results. */
     val network: String? = null,
     /** NR carriers in [bands] that belong to the NR-DC secondary group (B825's second list). */
     val scg: Int = 0,

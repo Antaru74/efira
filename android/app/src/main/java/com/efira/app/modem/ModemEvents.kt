@@ -68,8 +68,11 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
         fun event(measId: Int): String? = triggers[reports[measId] ?: return null]
     }
 
-    /** A call's progress from its signalling: direction, technology, and how far it got. */
-    private class Call(val outgoing: Boolean, val tech: String, val sipId: String?, val at: Long) {
+    /**
+     * A call's progress from its signalling: direction, technology, and how far it got. An IMS call's technology follows
+     * the access the phone names in its SIP, which changes at a handover between Wi-Fi and the mobile network.
+     */
+    private class Call(val outgoing: Boolean, var tech: String, val sipId: String?, val at: Long) {
         /** SIP: the INVITE got any response (stopping Timer B). */
         var answered = false
         var setup = false
@@ -122,6 +125,10 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
         /** The last dedicated message was NR (SA): a call now is VoNR. */
         var onNr = false
 
+        /** IMS voice registration as Android reports it, and the access the phone's last REGISTER named. */
+        var ims: ImsVoice? = null
+        var registeredOver: ImsVoice? = null
+
         var call: Call? = null
         var registration: Registration? = null
 
@@ -168,8 +175,8 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
             is DiagEvent -> eventReport(sim(log.sim), log, add)
             // Without root: the event from the radio interface's log.
             is ShellEvent -> add(log.title, log.detail)
-            is ShellLinks, is com.efira.app.modem.qc.ShellStatsLog, is com.efira.app.modem.qc.AndroidNetLog, is com.efira.app.modem.qc.AndroidRatesLog, is com.efira.app.modem.qc.DataSimLog,
-            is com.efira.app.modem.qc.ImsVoiceLog -> Unit
+            is com.efira.app.modem.qc.ImsVoiceLog -> sim(log.sim).ims = log.voice
+            is ShellLinks, is com.efira.app.modem.qc.ShellStatsLog, is com.efira.app.modem.qc.AndroidNetLog, is com.efira.app.modem.qc.AndroidRatesLog, is com.efira.app.modem.qc.DataSimLog -> Unit
         }
         return out
     }
@@ -593,19 +600,29 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
         val text = SipText(String(message.pdu, Charsets.UTF_8))
         val up = message.uplink == true
         val status = text.status
+        // The phone's own access in this message; one in a message to it need not be its own.
+        val access = text.access?.takeIf { up }
         when {
-            text.method == "REGISTER" -> if (up) register(sim, text, add)
+            text.method == "REGISTER" -> if (up) {
+                access?.let { sim.registeredOver = it }
+                register(sim, text, add)
+            }
             status != null && text.cseqMethod == "REGISTER" -> if (!up) registered(sim, text, status, add)
             text.method == "INVITE" -> {
-                // Resent with credentials, or a re-INVITE within the call: the same call.
-                if (sim.call?.let { it.sipId != null && it.sipId == text.callId } == true) return
-                val call = Call(up, if (sim.onNr) "VoNR" else "VoLTE", text.callId, now)
+                // Resent with credentials, or a re-INVITE within the call (after a handover, with the new access).
+                sim.call?.takeIf { it.sipId != null && it.sipId == text.callId }?.let { same ->
+                    if (access != null) same.tech = technology(sim, access)
+                    return
+                }
+                val call = Call(up, technology(sim, access), text.callId, now)
                 sim.call = call
                 add(call.prefix + "Attempt", call.tech)
             }
             status != null && text.cseqMethod == "INVITE" -> {
                 val call = sim.call?.takeIf { it.sipId != null && it.sipId == text.callId && up != it.outgoing } ?: return
                 call.answered = true
+                // An incoming INVITE names no access of the phone's; its answers do.
+                if (access != null) call.tech = technology(sim, access)
                 when {
                     status == 183 -> if (!call.setup) {
                         call.setup = true
@@ -639,6 +656,9 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
             }
         }
     }
+
+    /** An IMS call's technology name ([callTechnology]) from the [access] the phone's SIP named, if it did. */
+    private fun technology(sim: Sim, access: ImsVoice?): String = callTechnology(null, access, sim.ims ?: sim.registeredOver, sim.onNr).label
 
     private fun register(sim: Sim, text: SipText, add: (String, String?) -> Unit) {
         val off = text.header("Expires")?.trim() == "0" || text.header("Contact", "m")?.let { EXPIRES_ZERO.containsMatchIn(it) } == true

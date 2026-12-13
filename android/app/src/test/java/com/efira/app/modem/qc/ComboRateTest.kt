@@ -47,6 +47,49 @@ class ComboRateTest {
     }
 
     @Test
+    fun ltePeakKeeps1024QamWithinThePhonesLimit() {
+        // 1A⁴ 3A⁴ 7A⁴ 20A² 28A² with 1024-QAM on all: 16 layers. Scaling 1.25, 18 weighted layers: 1.25·W + (16 − W) ≤ 18
+        // lets W = 8 layers switch — both two-layer carriers and one four-layer one, as LTE layers add up less than
+        // linearly (two give 1.91×, four 3.59×).
+        fun qam(band: Int, layers: Int) = ComboBand(band = band, nr = false, dlClass = 'A', dlLayers = listOf(layers), ulClass = null, ulLayers = emptyList(), dlQam = listOf(1024))
+        val bands = listOf(qam(1, 4), qam(3, 4), qam(7, 4), qam(20, 2), qam(28, 2))
+        val four = ComboRate.carrier(ComboRate.Rat.LTE, true, null, 20, 4, 256)
+        val two = ComboRate.carrier(ComboRate.Rat.LTE, true, null, 20, 2, 256)
+        val plain = 3 * four + 2 * two
+        val limited = CaCombo(bands, qam1024Limit = Qam1024Limit(1.25, 18))
+        assertEquals(plain + (four + 2 * two) * 0.25, ComboRate.dlMbps(limited), 0.01)
+        // More layers than the weighted ones: no carrier can take 1024-QAM.
+        assertEquals(plain, ComboRate.dlMbps(CaCombo(bands, qam1024Limit = Qam1024Limit(1.25, 14))), 0.01)
+        // Scaling 1: all or none by the sum of layers alone.
+        assertEquals(plain * 1.25, ComboRate.dlMbps(CaCombo(bands, qam1024Limit = Qam1024Limit(1.0, 16))), 0.01)
+        // No limit stated: every carrier.
+        assertEquals(plain * 1.25, ComboRate.dlMbps(CaCombo(bands)), 0.01)
+        try {
+            Qam1024.use = Qam1024Use.ALL
+            assertEquals(plain * 1.25, ComboRate.dlMbps(limited), 0.01)
+            Qam1024.use = Qam1024Use.NONE
+            assertEquals(plain, ComboRate.dlMbps(limited), 0.01)
+        } finally {
+            Qam1024.use = Qam1024Use.LIMIT
+        }
+    }
+
+    @Test
+    fun anNrCarrierOn1024QamTakesItsScalingFactorWhereThatGains() {
+        val at256 = ComboRate.dlMbps(CaCombo(listOf(nr(78, listOf(4), listOf(100)))))
+        fun scaled(scale: Double) = ComboRate.dlMbps(CaCombo(listOf(nr(78, listOf(4), listOf(100), dlQam = listOf(1024)).copy(qam1024Scale = scale))))
+        // 0.8 × 10 bits is 8: no more than 256-QAM; 0.4 would be less, so 256-QAM stays.
+        assertEquals(at256, scaled(0.8), 0.5)
+        assertEquals(at256, scaled(0.4), 0.5)
+        try {
+            Qam1024.use = Qam1024Use.ALL
+            assertEquals(at256 * 1.25, scaled(0.8), 0.5)
+        } finally {
+            Qam1024.use = Qam1024Use.LIMIT
+        }
+    }
+
+    @Test
     fun theWholeFrameCountsEverySlot() {
         TddFrames.chosen = mapOf("n78" to TddFrame.MAX, "B41" to TddFrame.MAX)
         try {

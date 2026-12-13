@@ -1552,13 +1552,16 @@ internal fun DataLinksPage(
                 else -> link.state.lowercase().replaceFirstChar(Char::uppercase)
             }
             val use = MAIN_USES.firstOrNull { it in link.types } ?: link.types.firstOrNull()
-            Facts("Type", use, "QCI", link.qci, "RAT", link.ratNow(dataRat)?.replace('_', ' '), "State", state)
+            // NrQos carries a 5QI, EpsQos a QCI; where the source doesn't say (older logs), the connection's RAT decides.
+            val nr = link.nrQos ?: (link.network == "NR")
+            fun qosClass(nrQos: Boolean) = if (nrQos) "5QI" else "QCI"
+            Facts("Type", use, qosClass(nr), link.qci, "RAT", link.ratNow(dataRat)?.replace('_', ' '), "State", state)
             // Android hides a connection's APN from apps: shown only when read through Shizuku.
             if (link.apn != null) Facts("APN", link.apn, null, null)
             // Dedicated bearers: the guaranteed bit rate, else the maximum.
             for (flow in link.flows) {
                 fun rate(guaranteed: Int?, most: Int?) = (guaranteed ?: most)?.let { "$it kbps" }
-                Facts("Dedicated", "#${flow.id}", "QCI", flow.qci, "DL", rate(flow.guaranteedDownKbps, flow.maxDownKbps), "UL", rate(flow.guaranteedUpKbps, flow.maxUpKbps))
+                Facts("Dedicated", "#${flow.id}", qosClass(flow.nrQos ?: nr), flow.qci, "DL", rate(flow.guaranteedDownKbps, flow.maxDownKbps), "UL", rate(flow.guaranteedUpKbps, flow.maxUpKbps))
             }
             if (link.ipv4 != null || link.ipv6 != null) {
                 NamedLines("IP Addresses", listOf("IPv4" to link.ipv4?.let { hideId(it) }, "IPv6" to link.ipv6?.let { hideId(it) }))

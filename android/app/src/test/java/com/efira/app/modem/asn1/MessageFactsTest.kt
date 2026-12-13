@@ -122,9 +122,12 @@ class MessageFactsTest {
     @Test
     fun securityCausesAndFailuresInWords() {
         val none = node("DL-DCCH-Message", node("securityAlgorithmConfig", leaf("cipheringAlgorithm", "eea0"), leaf("integrityProtAlgorithm", "eia2")))
-        assertEquals(listOf(fact(FactKind.NO_CIPHERING)), facts(L3Layer.LTE_RRC, "Security Mode Command", none))
+        assertEquals(listOf(fact(FactKind.NO_CIPHERING, "RRC")), facts(L3Layer.LTE_RRC, "Security Mode Command", none))
         val aes = node("DL-DCCH-Message", node("securityAlgorithmConfig", leaf("cipheringAlgorithm", "nea2"), leaf("integrityProtAlgorithm", "nia0")))
-        assertEquals(listOf(fact(FactKind.CIPHERING, "AES"), fact(FactKind.NO_INTEGRITY)), facts(L3Layer.NR_RRC, "Security Mode Command", aes))
+        assertEquals(listOf(fact(FactKind.CIPHERING, "RRC", "AES"), fact(FactKind.NO_INTEGRITY, "RRC")), facts(L3Layer.NR_RRC, "Security Mode Command", aes))
+        // NAS's own command names its layer, apart from RRC's with the same algorithm.
+        val nas = node("EMM", node("selectedNasSecurityAlgorithms", leaf("ciphering", "EEA2"), leaf("integrity", "EIA0")))
+        assertEquals(listOf(fact(FactKind.CIPHERING, "NAS", "AES"), fact(FactKind.NO_INTEGRITY, "NAS")), facts(L3Layer.LTE_EMM, "Security Mode Command", nas))
         assertEquals(listOf(fact(FactKind.CAUSE_ANSWER)), facts(L3Layer.LTE_RRC, "RRC Connection Request", node("UL-CCCH-Message", leaf("establishmentCause", "mt-Access"))))
         assertEquals(listOf(fact(FactKind.CAUSE_VOICE)), facts(L3Layer.LTE_RRC, "RRC Connection Request", node("UL-CCCH-Message", leaf("establishmentCause", "mo-VoiceCall-v1280"))))
         assertEquals(listOf(fact(FactKind.NR_LOST_SIGNAL)), facts(L3Layer.LTE_RRC, "SCG Failure Information NR", node("UL-DCCH-Message", leaf("failureType-r15", "t310-Expiry"))))
@@ -442,6 +445,28 @@ class MessageFactsTest {
         )
         val older = node("UL-DCCH-Message", list("ue-CapabilityRAT-ContainerList", node("x", leaf("rat-Type", "utra"), leaf("ueCapabilityRAT-Container", "4000")), node("x", leaf("rat-Type", "geran-cs")), node("x", leaf("rat-Type", "geran-ps"))))
         assertEquals(listOf(fact(FactKind.CAPS_SENT, "3G · 2G")), facts(L3Layer.LTE_RRC, "UE Capability Information", older, uplink = true))
+        // DL 1024-QAM after the RAT that has it: LTE per band of a combination (-v1530), NR per band.
+        val qam = node(
+            "UL-DCCH-Message",
+            list(
+                "ue-CapabilityRAT-ContainerList",
+                node(
+                    "x", leaf("rat-Type", "eutra"),
+                    node(
+                        "ueCapabilityRAT-Container", leaf("ue-CategoryDL-v1350", "22"), leaf("ue-CategoryUL-v1430", "n18"),
+                        list("supportedBandCombinationReduced-v1530", node("x", list("bandParameterList-v1530", node("x", leaf("dl-1024QAM-r15", "supported"))))),
+                    ),
+                ),
+                node(
+                    "x", leaf("rat-Type", "nr"),
+                    node("ue-CapabilityRAT-Container", leaf("accessStratumRelease", "rel17"), list("supportedBandListNR", node("x", leaf("bandNR", "78"), leaf("pdsch-1024QAM-2MIMO-FR1-r17", "supported")))),
+                ),
+            ),
+        )
+        assertEquals(
+            listOf(fact(FactKind.CAPS_SENT, "LTE Cat 22/18 ↓1024QAM · 5G Rel-17 ↓1024QAM")),
+            facts(L3Layer.LTE_RRC, "UE Capability Information", qam, uplink = true),
+        )
         // The reports the network requests, and the ones the UE says it has stored.
         assertEquals(
             listOf(fact(FactKind.REPORT_ASKED_RACH)),
@@ -843,6 +868,19 @@ class MessageFactsTest {
     }
 
     @Test
+    fun aShortMessageOverLteOr5gNasSaysWhomItIsFor() {
+        fun bytes(hex: String) = hex.replace(" ", "").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val submit = "39 01 18  00 19 00 06 91 2143658709  0d 010f038188f8000004d4f29c0e"
+        assertEquals(listOf(fact(FactKind.SMS_TO, "888")), facts(L3Layer.LTE_EMM, "Uplink NAS Transport", Nas.lte(bytes("07 63 1b $submit"), uplink = true)!!, uplink = true))
+        assertEquals(
+            listOf(fact(FactKind.SMS_FAILED, "short message transfer rejected")),
+            facts(L3Layer.LTE_EMM, "Downlink NAS Transport", Nas.lte(bytes("07 62 07 b9 01 04 05 19 01 15"), uplink = false)!!),
+        )
+        assertEquals(emptyList<MessageFact>(), facts(L3Layer.LTE_EMM, "Downlink NAS Transport", Nas.lte(bytes("07 62 02 b9 04"), uplink = false)!!))
+        assertEquals(listOf(fact(FactKind.SMS_TO, "888")), facts(L3Layer.NR_MM, "UL NAS Transport", NasNr.decode(bytes("7e 00 67 02 00 1b $submit"))!!, uplink = true))
+    }
+
+    @Test
     fun aShortMessageSaysWhomItIsForAndFrom() {
         fun sms(relay: String, unit: String) = facts(L3Layer.SMS, "CP-Data", node("SMS", node("cpUserData", leaf("rpMessageType", relay), leaf("tpdu", unit))))
         // A Pixel's voicemail activation as logged: submitted to the short number 73240.
@@ -965,13 +1003,13 @@ class MessageFactsTest {
         assertEquals(listOf(fact(FactKind.VOICE_FLOW)), nr("2e 01 02 cb 79 0006 02 20 41 01 01 01", sm = true))
         // Telekom.de's security mode command: IE 0x57 (EPS algorithms) is two octets with no length byte.
         val command = "7e 00 5d 22 00 04 f070f0f0 e1 57 22 36 01 00 19 04 f0f0c040"
-        assertEquals(listOf(fact(FactKind.CIPHERING, "AES")), nr(command))
+        assertEquals(listOf(fact(FactKind.CIPHERING, "NAS", "AES")), nr(command))
         val tree = Nas.nr(command.replace(" ", "").let { hex -> ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() } })!!
         assertEquals("EEA2", tree.find("selectedEpsNasSecurityAlgorithms")!!.children.first().value)
         assertEquals("1", tree.find("imeisvRequest")!!.value)
         assertEquals(null, tree.find("informationElements"))
         // An element that does not fit keeps the fields decoded before it, followed by its bytes.
-        assertEquals(listOf(fact(FactKind.CIPHERING, "SNOW 3G")), nr("7e 00 5d 11 00 02 f070 2a ff 01"))
+        assertEquals(listOf(fact(FactKind.CIPHERING, "NAS", "SNOW 3G")), nr("7e 00 5d 11 00 02 f070 2a ff 01"))
         // The UE asked for its IMEI; a detach with the switch-off bit; a session released by the network.
         assertEquals(listOf(fact(FactKind.IMEI_ASKED)), nr("7e 00 5b 03"))
         assertEquals(listOf(fact(FactKind.IMSI_ASKED)), nr("7e 00 5b 01"))
@@ -995,8 +1033,8 @@ class MessageFactsTest {
 
     @Test
     fun twoGSaysCipheringCodecAndTheCall() {
-        assertEquals(listOf(fact(FactKind.NO_CIPHERING)), facts(L3Layer.GSM_RR, "Ciphering Mode Command", node("RR", leaf("cipherModeSetting", "no ciphering"))))
-        assertEquals(listOf(fact(FactKind.CIPHERING, "A5/3")), facts(L3Layer.GSM_RR, "Ciphering Mode Command", node("RR", leaf("cipherModeSetting", "start ciphering, A5/3"))))
+        assertEquals(listOf(fact(FactKind.NO_CIPHERING, "RR")), facts(L3Layer.GSM_RR, "Ciphering Mode Command", node("RR", leaf("cipherModeSetting", "no ciphering"))))
+        assertEquals(listOf(fact(FactKind.CIPHERING, "RR", "A5/3")), facts(L3Layer.GSM_RR, "Ciphering Mode Command", node("RR", leaf("cipherModeSetting", "start ciphering, A5/3"))))
         assertEquals(listOf(fact(FactKind.CODEC, "AMR")), facts(L3Layer.GSM_RR, "Assignment Command", node("RR", leaf("channelMode", "speech version 3"))))
         assertEquals(
             listOf(fact(FactKind.CELL, "262-01 · LAC 4660 · CI 1234")),
@@ -1089,7 +1127,7 @@ class MessageFactsTest {
         }
         assertEquals(listOf(fact(FactKind.CAUSE_VOICE)), umts("UL-CCCH", "20900101012345678900"))
         assertEquals(listOf(fact(FactKind.CONGESTION)), umts("DL-DCCH", "3c06"))
-        assertEquals(listOf(fact(FactKind.NO_CIPHERING)), umts("DL-DCCH", "40800030003000"))
+        assertEquals(listOf(fact(FactKind.NO_CIPHERING, "RRC")), umts("DL-DCCH", "40800030003000"))
         // A CM Service Request inside an Initial Direct Transfer: an outgoing call.
         assertEquals(listOf(fact(FactKind.CAUSE_VOICE)), umts("UL-DCCH", "14000000782920881a98cd104148808192a3b4c7c8"))
     }

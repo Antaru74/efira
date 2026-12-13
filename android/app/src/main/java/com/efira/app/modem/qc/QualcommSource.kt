@@ -146,13 +146,43 @@ class QualcommSource(
         val dms = qmiRead(ModemInfoReads.dms)
         val ims = qmiRead(ModemInfoReads.ims(slot))
         val card = qmiRead(ModemInfoReads.card(slot))
-        val usim = qmiRead(ModemInfoReads.simFiles.map { ModemInfoReads.readUsim(slot, it) })
+        val files = ModemInfoReads.simFiles + ModemInfoReads.fiveGsFiles
+        val usim = qmiRead(ModemInfoReads.simFiles.map { ModemInfoReads.readUsim(slot, it) } + ModemInfoReads.fiveGsFiles.map { ModemInfoReads.readUsim(slot, it, listOf(ModemInfoReads.DF_5GS)) })
+        val sim = SimFiles.of(card, files.zip(usim).toMap())
+        // Where the card conceals the identity itself, it is asked for a SUCI to learn the scheme it uses.
+        val usimAid = sim?.apps?.firstOrNull { it.kind == "USIM" }?.aid
+        val withSuci = if (sim?.suci == Suci.BY_SIM && usimAid != null) sim.copy(cardSuci = runCatching { cardSuci(slot, usimAid) }.getOrNull()) else sim
         return ModemDetails(
             dms = DmsInfo.of(ModemInfoReads.dms.zip(dms).mapNotNull { (entry, frame) -> frame?.let { entry.substring(3, 7).toInt(16) to it } }.toMap()),
             ims = ImsStatus.of(listOf(0x0033, 0x0020, 0x0021).zip(ims).mapNotNull { (message, frame) -> frame?.let { message to it } }.toMap()),
-            sim = SimFiles.of(card, ModemInfoReads.simFiles.zip(usim).toMap()),
+            sim = withSuci,
             at = System.currentTimeMillis(),
         )
+    }
+
+    /**
+     * GET IDENTITY on a logical channel to the USIM ([SimFiles.cardSuci]), on a UIM client of its own: the channel's
+     * number is known only from the opening reply, so the requests go one by one. The channel outlives the client that
+     * opened it (X52), so it is closed by itself first.
+     */
+    private fun cardSuci(slot: Int, aid: String): SuciScheme? {
+        fun ask(request: QmiRequest) = pipe.ask(ModemInfoReads.UIM, request, SUCI_CLIENT, waitMs = ONCE_WAIT_MS).done
+        try {
+            val opened = ask(ModemInfoReads.openChannel(slot, aid)) ?: ask(ModemInfoReads.openChannel(slot, aid, older = true)) ?: return null
+            val channel = opened.value(0x10)?.firstOrNull()?.toInt()?.and(0xFF) ?: return null
+            try {
+                return SimFiles.cardSuci { cla, ins, p1, p2, p3 ->
+                    val command = byteArrayOf(cla.toByte(), ins.toByte(), p1.toByte(), p2.toByte(), p3.toByte())
+                    ask(ModemInfoReads.apdu(slot, channel, command))?.value(0x10)?.takeIf { it.size >= 2 }?.let { v ->
+                        v.copyOfRange(2, minOf(v.size, 2 + ((v[0].toInt() and 0xFF) or ((v[1].toInt() and 0xFF) shl 8))))
+                    }
+                }
+            } finally {
+                runCatching { ask(ModemInfoReads.closeChannel(slot, channel)) }
+            }
+        } finally {
+            runCatching { pipe.close(ModemInfoReads.UIM, SUCI_CLIENT) }
+        }
     }
 
     /**
@@ -968,7 +998,7 @@ class QualcommSource(
 
     private companion object {
         /** modemd/efira-diagd.c HELPER_VERSION, bumped on every change; a running helper with another is replaced. */
-        const val DIAG_HELPER_VERSION = "efira-80"
+        const val DIAG_HELPER_VERSION = "efira-83"
 
         /** Max bytes the helper reads from a file in one reply, and takes in one request (modemd/diag_efs.h). */
         const val READ_PIECE = 65_536
@@ -981,7 +1011,7 @@ class QualcommSource(
         const val DROPS_NEAR_MS = 30_000L
 
         /** modemd/efira-qmid.c VERSION, bumped the same way. */
-        const val QMI_HELPER_VERSION = "4"
+        const val QMI_HELPER_VERSION = "5"
 
         val ROUND = QmiReads.ROUND.map { QmiRequest(it.toInt(16)) }
 
@@ -997,6 +1027,9 @@ class QualcommSource(
 
         /** The helper's NAS client bound to no SIM. */
         val UNBOUND = QmiPipe.Client(3)
+
+        /** The UIM client that holds a logical channel to the card for one GET IDENTITY. */
+        val SUCI_CLIENT = QmiPipe.Client(4)
 
         /** Switches the modem keeps per SIM (set with the radio on), and modem-wide ones it takes only in low power. */
         val SIM_SWITCHES = setOf(0x00E7, 0x010B, 0x0118)

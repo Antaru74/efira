@@ -139,7 +139,7 @@ class RawSampleTest {
                 rat = Rat.LTE, role = CellRole.PRIMARY, mcc = "255", mnc = "03", tac = 1, cellId = 2, pci = 51, arfcn = 1500, band = 3,
                 bandwidthKhz = 20_000, rsrp = -95.0, rsrq = -10.0, rssi = null, sinr = 10.0, cqi = 9, timingAdvance = 1,
             )
-            return RadioSnapshot(SourceKind.QUALCOMM, at, listOf(SimRadio(1, 0, "Kyivstar", NetworkMode.LTE, listOf(cell))))
+            return RadioSnapshot(SourceKind.QUALCOMM, at, listOf(SimRadio(1, 0, "Vodafone", NetworkMode.LTE, listOf(cell))))
         }
         var at = 1_000_000L
         // Requested at the start, every 15 s in the first minute, then once a minute.

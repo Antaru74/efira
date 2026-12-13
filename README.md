@@ -82,5 +82,5 @@ maps work in any build.
 
 ## Licence
 
-Efira is free software under the [GNU General Public License v3.0](LICENSE). Third-party libraries, fonts and icons it
-includes are listed with their licences in [`android/app/src/main/assets/licenses`](android/app/src/main/assets/licenses).
+Efira is free software under the [GNU General Public License v3.0](LICENSE). Third-party libraries, data, fonts and
+icons it includes are listed with their licences in [`android/app/src/main/assets/licenses`](android/app/src/main/assets/licenses).

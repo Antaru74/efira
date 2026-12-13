@@ -190,6 +190,10 @@ internal val LocalChartSpan = staticCompositionLocalOf { ChartSpan(null) }
 /**
  * Pinch to change the span; single-finger events stay with the pager and scrolling. A double tap resets, a single tap
  * goes to [onTap]. [current] is the span when the pinch starts.
+ *
+ * Once a second finger lands, every change is consumed until the last finger lifts. Foundation's drag node (1.12)
+ * resumes a gesture at its first unconsumed change and counts the slop from the first down, so a finger left after a
+ * pinch made the pager jump by the distance the fingers had moved, then spring back.
  */
 private fun Modifier.chartZoom(chart: ChartSpan, onTap: () -> Unit, current: () -> Long): Modifier = this
     .pointerInput(chart) {
@@ -199,15 +203,16 @@ private fun Modifier.chartZoom(chart: ChartSpan, onTap: () -> Unit, current: () 
             var pinched = false
             while (true) {
                 val event = awaitPointerEvent()
-                if (event.changes.none { it.pressed }) break
-                if (event.changes.count { it.pressed } < 2) continue
-                val zoom = event.calculateZoom()
-                if (zoom != 1f) {
-                    span = (span / zoom).coerceIn(ChartSpan.SPANS.first().toDouble(), ChartSpan.SPANS.last().toDouble())
-                    chart.move(span.toLong())
+                if (event.changes.count { it.pressed } >= 2) {
+                    val zoom = event.calculateZoom()
+                    if (zoom != 1f) {
+                        span = (span / zoom).coerceIn(ChartSpan.SPANS.first().toDouble(), ChartSpan.SPANS.last().toDouble())
+                        chart.move(span.toLong())
+                    }
+                    pinched = true
                 }
-                pinched = true
-                event.changes.forEach { it.consume() }
+                if (pinched) event.changes.forEach { it.consume() }
+                if (event.changes.none { it.pressed }) break
             }
             if (pinched) chart.settle()
         }

@@ -201,6 +201,28 @@ class EventCatalogueTest {
         assertEquals("VoNR", events(sip(invite("t2"), up = false)).single().detail)
     }
 
+    /** An IMS call over Wi-Fi: named by the access the phone's own SIP gives, else by Android's registration. */
+    @Test
+    fun aWiFiCallHandedOverToLteAndAnIncomingOne() {
+        fun with(text: String, access: String) = text.removeSuffix("\r\n") + "P-Access-Network-Info: $access\r\n\r\n"
+        val made = events(
+            sip(with(invite("w1"), "IEEE-802.11;i-wlan-node-id=ffffffffffff"), up = true), sip(answer("w1", "180 Ringing"), up = false),
+            sip(answer("w1", "200 OK"), up = false),
+            // The handover to LTE: a re-INVITE naming the new access.
+            sip(with(invite("w1"), "3GPP-E-UTRAN-FDD;utran-cell-id-3gpp=25001123456789ab"), up = true),
+            sip("BYE sip:x SIP/2.0\r\nCall-ID: w1\r\nCSeq: 3 BYE\r\n\r\n", up = true),
+        )
+        assertEquals(listOf("Outgoing_Call_Attempt", "Outgoing_Call_Alerting", "Outgoing_Call_Connected", "Outgoing_Call_Complete"), made.map { it.title })
+        assertEquals(listOf("VoWiFi", "VoWiFi", "VoWiFi", "VoLTE, by the phone"), made.map { it.detail })
+        // Incoming while Android has IMS voice over Wi-Fi: the INVITE's own header is the caller's side, not the phone's.
+        tracker.on(com.efira.app.modem.qc.ImsVoiceLog(++number, 5_000, 1, ImsVoice.WIFI))
+        val incoming = events(
+            sip(with(invite("w2"), "3GPP-E-UTRAN-FDD;utran-cell-id-3gpp=25001123456789ab"), up = false),
+            sip(with(answer("w2", "180 Ringing"), "IEEE-802.11"), up = true),
+        )
+        assertEquals(listOf("VoWiFi", "VoWiFi"), incoming.map { it.detail })
+    }
+
     @Test
     fun aCsFallbackCallAndA2g3gCall() {
         val made = events(

@@ -259,6 +259,34 @@ int main(void) {
               && strstr(ask("{\"cmd\":\"qmi\",\"svc\":3,\"send\":[\"004d:abc\"]}"), "bad request") && strstr(ask("{\"cmd\":\"nothing\"}"), "unknown command"),
           "requests that are none");
     check(is_write(DMS, 0x002E) && !is_read(DMS, 0x002E) && is_read(DMS, 0x002D), "the operating mode: read freely, set only with «write»");
+    {
+        /* UIM's APDU message: slot 1 (TLV 0x01), the command (TLV 0x02: length, APDU), channel 2 (TLV 0x10). */
+        const char *reads[] = {
+            "01010001" "02070005008078000100" "10010002", /* GET IDENTITY, SUCI */
+            "01010001" "02070005008078000200" "10010002", /* GET IDENTITY, SUCI 5G NSWO */
+            "01010001" "020700050000C0000030" "10010002", /* GET RESPONSE */
+        };
+        const char *others[] = {
+            "01010001" "02070005008078000300" "10010002",   /* GET IDENTITY in an unknown context */
+            "01010001" "020800060000D6000001FF" "10010002", /* UPDATE BINARY */
+            "01010001" "0209000700807800010100" "10010002", /* GET IDENTITY with data */
+            "0101000110010002",                             /* no command */
+            "0101000102",                                   /* cut short */
+        };
+        int reads_go = 1, others_stay = 1;
+        for (size_t i = 0; i < sizeof reads / sizeof *reads; i++) {
+            Send apdu = { UIM_APDU, reads[i], (int)strlen(reads[i]) / 2 };
+            reads_go &= may_send(UIM, &apdu, 0);
+        }
+        for (size_t i = 0; i < sizeof others / sizeof *others; i++) {
+            Send apdu = { UIM_APDU, others[i], (int)strlen(others[i]) / 2 };
+            others_stay &= !may_send(UIM, &apdu, 1);
+        }
+        check(reads_go, "GET IDENTITY and GET RESPONSE go out through UIM's APDU message, even without «write»");
+        check(others_stay, "any other card command does not, even with «write»");
+        Send open = { 0x0042, "", 0 }, write_file = { 0x0022, "", 0 };
+        check(may_send(UIM, &open, 0) && !may_send(UIM, &write_file, 1), "a channel opens as a read; a SIM file is never written");
+    }
     check(!strcmp(ask("{\"cmd\":\"version\"}"), "{\"ok\":true,\"version\":\"" VERSION "\"}\n"), "its version");
 
     fresh();

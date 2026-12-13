@@ -82,6 +82,14 @@ class MessageSummaryTest {
     }
 
     @Test
+    fun aNasTransportNamesTheSmsItCarries() {
+        val submit = "39 01 18  00 19 00 06 91 2143658709  0d 010f038188f8000004d4f29c0e"
+        assertEquals("Uplink NAS Transport//CP-Data", nas(L3Layer.LTE_EMM, "07 63 1b $submit", uplink = true).line)
+        assertEquals("Downlink NAS Transport//CP-Ack", nas(L3Layer.LTE_EMM, "07 62 02 b9 04").line)
+        assertEquals("UL NAS Transport//CP-Data", nas(L3Layer.NR_MM, "7e 00 67 02 00 1b $submit", uplink = true).line)
+    }
+
+    @Test
     fun fiveGNasNamesItsSessionMessageAndItsCause() {
         assertEquals("UL NAS Transport//PDU Session Establishment Request", nas(L3Layer.NR_MM, "7e 00 67 01 00 05 2e 01 01 c1 ff 12 01", uplink = true).line)
         assertEquals("Registration Reject : 5GS services not allowed", nas(L3Layer.NR_MM, "7e 00 44 07").line)

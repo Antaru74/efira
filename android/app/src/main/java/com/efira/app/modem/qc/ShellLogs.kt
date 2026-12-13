@@ -139,6 +139,7 @@ object ShellLogs {
             list("pcscf", link.pcscf)
             link.mtu?.let { o.put("mtu", it) }
             text("qci", link.qci)
+            link.nrQos?.let { o.put("nr", it) }
             text("cause", link.failCause)
             if (link.flows.isNotEmpty()) o.put("flows", JSONArray().also { flows ->
                 for (flow in link.flows) {
@@ -148,6 +149,7 @@ object ShellLogs {
                     flow.guaranteedDownKbps?.let { f.put("gdown", it) }
                     flow.maxUpKbps?.let { f.put("up", it) }
                     flow.guaranteedUpKbps?.let { f.put("gup", it) }
+                    flow.nrQos?.let { f.put("nr", it) }
                     flows.put(f)
                 }
             })
@@ -166,15 +168,17 @@ object ShellLogs {
                     val o = list.getJSONObject(index)
                     fun text(key: String) = o.optString(key).ifEmpty { null }
                     fun list(key: String) = o.optJSONArray(key)?.let { array -> (0 until array.length()).map(array::getString) }.orEmpty()
+                    // "nr" is absent in records written before it was kept.
+                    fun nr(of: JSONObject) = if (of.has("nr")) of.optBoolean("nr") else null
                     DataLink(
                         id = o.optInt("id"), state = o.optString("state"), apn = text("apn"), name = text("name"), types = list("types"),
                         network = text("network"), iface = text("iface"), ipv4 = text("v4"), ipv6 = text("v6"), dns = list("dns"), pcscf = list("pcscf"),
-                        mtu = if (o.has("mtu")) o.optInt("mtu") else null, qci = text("qci"), failCause = text("cause"),
+                        mtu = if (o.has("mtu")) o.optInt("mtu") else null, qci = text("qci"), nrQos = nr(o), failCause = text("cause"),
                         flows = o.optJSONArray("flows")?.let { flows ->
                             (0 until flows.length()).map { number ->
                                 val f = flows.getJSONObject(number)
                                 fun rate(key: String) = if (f.has(key)) f.optInt(key) else null
-                                QosFlow(f.optInt("id"), f.optString("qci").ifEmpty { null }, rate("down"), rate("gdown"), rate("up"), rate("gup"))
+                                QosFlow(f.optInt("id"), f.optString("qci").ifEmpty { null }, rate("down"), rate("gdown"), rate("up"), rate("gup"), nr(f))
                             }
                         }.orEmpty(),
                     )

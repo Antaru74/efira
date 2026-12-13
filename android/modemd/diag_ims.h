@@ -42,6 +42,9 @@ struct rtp_dir {
 static struct rtp_dir rtp_s[SIMS][2]; /* [SIM][0 received, 1 sent] */
 static long rtp_logs, rtp_other;      /* 0x1568 logs read; of an unknown version, too short or unreadable */
 static int rtp_other_version;         /* version of the last such log */
+/* The RAT of the SIM's last speech packet (v6 on): 1 LTE, 2 WLAN, 3 NR5G; 0 unknown. Seen as 3 in a VoNR call and 1 in
+ * a VoLTE call (v22); 2 is the modem's name for IMS over Wi-Fi (ePDG). */
+static int rtp_rat[SIMS];
 
 /* ── EVS bandwidth ─────────────────────────────────────────────────
  * Packets do not carry it; it comes from two event reports and covers both directions.
@@ -144,6 +147,8 @@ static void rtp_log(uint64_t stamp, const uint8_t *p, int n) {
         seq = le16(p + 2); ssrc = le32(p + 4); ts = le32(p + 8);
         codec = p[12];
         if (p[13] != 0 || !rtp_codec_clock(codec)) return;          /* video, telephone events, text */
+        /* Before v6 the whole byte is the direction, so these bits are 0. */
+        if (p[1] >> 3 >= 1 && p[1] >> 3 <= 3) rtp_rat[sim] = p[1] >> 3;
         size = le16(p + 14);
         if (version != 7) {
             const int evs_mode = codec == 7 && version >= 8, at = RTP_FT_MODE + evs_mode;
@@ -277,7 +282,8 @@ static void rohc_log(int up, const uint8_t *p, int n) {
  * [span ms, packets, payload bytes, lost, last payload size, payload type (-1: unknown), jitter ms, clock Hz, packets
  * since the stream began, lost since, null, null, SSRC]; "speech" [received, sent] names the codec and rate
  * (rtp_speech_name). Reported while packets arrive and for three windows after, so the app sees the call end; the
- * window's sums then restart. "rtt": the call's last RTCP round trip, ms (while its streams are reported); "rohc":
+ * window's sums then restart. "rtt": the call's last RTCP round trip, ms (while its streams are reported); "rtp_rat":
+ * the RAT its last speech packet ran over (1 LTE, 2 WLAN, 3 NR5G; while its streams are reported); "rohc":
  * header compression rate [received, sent], % (null: none). "rtp_logs" and "rtcp_logs": 0x1568 and 0x156A logs read
  * and unread, with the last unread version (reveals a modem newer than the known layouts); "rohc_logs": RoHC logs
  * read and unread. Returns the length written; like snprintf, more than [cap] when it did not fit. */
@@ -301,7 +307,7 @@ static size_t rtp_put(char *out, size_t cap, long ms) {
     }
     /* The call is over: its bandwidth and round trip must not carry into the next call, whose events precede its
      * first packet. */
-    if (rtp_live[sim] && !live) evs_band_params[sim] = evs_band_init[sim] = rtcp_rtt[sim] = 0;
+    if (rtp_live[sim] && !live) evs_band_params[sim] = evs_band_init[sim] = rtcp_rtt[sim] = rtp_rat[sim] = 0;
     rtp_live[sim] = live;
     if (names[0] || names[1]) {
         RPUT(",\"speech\":[");
@@ -312,6 +318,7 @@ static size_t rtp_put(char *out, size_t cap, long ms) {
         RPUT("]");
     }
     if (live && rtcp_rtt[sim]) RPUT(",\"rtt\":%d", rtcp_rtt[sim]);
+    if (live && rtp_rat[sim]) RPUT(",\"rtp_rat\":%d", rtp_rat[sim]);
     int rates = 0;
     for (int up = 0; up < 2; up++) {
         struct rohc_dir *r = &rohc_s[sim][up];

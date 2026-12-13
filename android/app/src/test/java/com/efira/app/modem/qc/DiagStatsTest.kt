@@ -313,4 +313,15 @@ class DiagStatsTest {
         assertEquals(com.efira.app.modem.CallLink(null, null, 5.0), DiagStats.parse(JSONObject("""{"carriers":[],"rohc":[null,5.0]}""")).callLink)
         assertNull(DiagStats.parse(JSONObject("""{"ok":true,"ms":1000,"carriers":[]}""")).callLink)
     }
+
+    /** The RAT the modem tagged the call's RTP with (efira-81, 0x1568): 2 is WLAN, a call over Wi-Fi. */
+    @Test
+    fun theCallsAccessComesBack() {
+        val stats = DiagStats.parse(JSONObject("""{"ok":true,"ms":1000,"carriers":[],"rtt":40,"rtp_rat":2}"""))
+        assertEquals(com.efira.app.modem.CallLink(40, null, null, com.efira.app.modem.ImsVoice.WIFI), stats.callLink)
+        assertEquals(stats, DiagStats.parse(JSONObject(stats.toJson().toString())))
+        assertEquals(com.efira.app.modem.ImsVoice.NR, DiagStats.parse(JSONObject("""{"carriers":[],"rtp_rat":3}""")).callLink?.access)
+        // A number the modem does not use names nothing.
+        assertNull(DiagStats.parse(JSONObject("""{"carriers":[],"rtp_rat":7}""")).callLink)
+    }
 }

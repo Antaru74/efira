@@ -53,8 +53,17 @@ internal fun RawDiagAllDialog(onRecord: () -> Unit, onDismiss: () -> Unit, media
         },
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            val size = if (mediatek) R.string.set_raw_diag_all_size_mtk else R.string.set_raw_diag_all_size
-            listOf(size, R.string.set_raw_diag_all_phone, R.string.set_raw_diag_all_short).forEach { line ->
+            val lines = if (mediatek) {
+                listOf(R.string.set_raw_diag_all_size_mtk, R.string.set_raw_diag_all_phone, R.string.set_raw_diag_all_short)
+            } else {
+                // Qualcomm's everything goes through the modem's memory-device session (modemd/diag_raw.h), which one
+                // reader holds at a time.
+                listOf(
+                    R.string.set_raw_diag_all_size, R.string.set_raw_diag_all_drops, R.string.set_raw_diag_all_session,
+                    R.string.set_raw_diag_all_phone, R.string.set_raw_diag_all_short,
+                )
+            }
+            lines.forEach { line ->
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("•", style = DescriptionStyle, color = colors.mutedForeground)
                     Text(stringResource(line), style = DescriptionStyle, color = colors.foreground, modifier = Modifier.weight(1f))

@@ -1453,7 +1453,7 @@ class SdmDecodeTest {
     }
 
     /**
-     * SIM 1 of a Shannon modem camping on lifecell 3G: basic information as the modem sent it (WCDMA on 2112.8 MHz,
+     * SIM 1 of a Shannon modem camping on 3G: basic information as the modem sent it (WCDMA on 2112.8 MHz,
      * uplink UARFCN 9614 × 100 000); the cell broadcast as the source passes it (255 06, LAC 13417, RNC 1241 / CID
      * 16831); a synthetic RF item (no 3G log has one yet).
      */
@@ -1473,7 +1473,7 @@ class SdmDecodeTest {
             (SdmDecode.reading(SdmRaw(2_000L, 900, listOf(SdmSimRaw(0, 1, "lifecell", true, mapOf(*items))))) as Reading.Cells).snapshot.sims.single()
 
         assertEquals(10564, SdmDecode.umtsCarrier(mapOf(basic)))
-        // DC-HSDPA in a call (SIM 2, Kyivstar): the middle of 10712 and 10737; the uplink's 9787 pairs with 10737.
+        // DC-HSDPA in a call (SIM 2): the middle of 10712 and 10737; the uplink's 9787 pairs with 10737.
         assertEquals(10737, SdmDecode.umtsCarrier(mapOf(SdmRaw.key(0x01, 0x00) to item(hex("120301a093d87fe0c6553a0000000000ffffffffffffff")))))
         // Not 3G, or stale: none.
         assertNull(SdmDecode.umtsCarrier(mapOf(SdmRaw.key(0x01, 0x00) to item(hex("170003a0c7827e209c2f73")))))
@@ -1518,7 +1518,7 @@ class SdmDecodeTest {
     }
 
     /**
-     * 3G as a Shannon modem measured it with helper v29 (lifecell on SIM 1): items as logged (identities in
+     * 3G as a Shannon modem measured it with helper v29 (SIM 1): items as logged (identities in
      * MM's item zeroed).
      */
     @Test

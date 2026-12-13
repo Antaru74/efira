@@ -261,6 +261,15 @@ class NasNrTest {
     }
 
     @Test
+    fun anSmsOverNasReadsInsideItsTransport() {
+        val transport = nr("7e 00 67 02 00 1b  39 01 18  00 19 00 06 91 2143658709  0d 010f038188f8000004d4f29c0e")
+        assertEquals("2 (SMS)", transport.child("payloadContainerType").value)
+        val sms = transport.child("payloadContainer")
+        assertEquals("0x01 (CP-Data)", sms.child("messageType").value)
+        assertEquals("0 (RP-DATA, MS to network)", sms.child("cpUserData").child("rpMessageType").value)
+    }
+
+    @Test
     fun aRegistrationRequestsPolicyStateReads() {
         // The UE reports its UE policy sections (network 001-01, UPSC 1234) alongside a registration.
         val request = nr("7e 00 41 71 000b f200f11001004112345678 2e 04 f070f0f0 85 7b 000d 02 04 0007 0005 00f110 04d2 01 00")

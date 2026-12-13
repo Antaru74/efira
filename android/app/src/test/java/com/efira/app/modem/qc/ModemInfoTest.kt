@@ -98,4 +98,68 @@ class ModemInfoTest {
         assertEquals("0B:0020:0102000200020700076f04003fff7f03040000000000", ModemInfoReads.readUsim(1, ModemInfoReads.EF_IMSI))
         assertEquals("21:0033:10040001000000", ModemInfoReads.ims(1).first())
     }
+
+    @Test
+    fun theSuciFileIsDecoded() {
+        // Two P-256 keys (65 bytes each) make the key list longer than 127 bytes: a two-byte length (81 8C).
+        val key = "41 04" + " 11".repeat(64)
+        val file = hexToBytes(("A0 06 02 01 02 02 00 00 A1 81 8C 80 01 03 81 $key 80 01 07 81 $key FF FF").replace(" ", ""))
+        assertEquals(listOf(SuciScheme(2, 3), SuciScheme(2, 7), SuciScheme(0, null)), SimFiles.suciSchemes(file))
+        // Never written.
+        assertNull(SimFiles.suciSchemes(hexToBytes("FFFFFFFFFFFF")))
+    }
+
+    @Test
+    fun suciFollowsTheServicesAndTheSchemes() {
+        fun sim(services: Set<Int>, suci: String?, routing: String? = null): SimFiles {
+            val files = buildMap<Int, ByteArray?> {
+                put(ModemInfoReads.EF_IMSI, hexToBytes("082955302143658709"))
+                put(ModemInfoReads.EF_UST, ByteArray(16).also { ust -> for (n in services) ust[(n - 1) / 8] = (ust[(n - 1) / 8].toInt() or (1 shl ((n - 1) % 8))).toByte() })
+                suci?.let { put(ModemInfoReads.EF_SUCI_CALC_INFO, hexToBytes(it)) }
+                routing?.let { put(ModemInfoReads.EF_ROUTING_INDICATOR, hexToBytes(it)) }
+            }
+            return SimFiles.ofContents(null, emptyList(), null, files)!!
+        }
+        sim(setOf(85), null).let { assertEquals(Suci.OFF, it.suci); assertEquals(false, it.suciConcealed) }
+        // The phone calculates with Profile A, key 10; routing indicator "0" padded with F.
+        sim(setOf(124), "A0020101A10580010A8100", "F0FFFFFF").let {
+            assertEquals(Suci.BY_PHONE, it.suci)
+            assertEquals(true, it.suciConcealed)
+            assertEquals(listOf(SuciScheme(1, 10)), it.suciSchemes)
+            assertEquals("0", it.routingIndicator)
+        }
+        // SUCI on, but the card's first choice is the null scheme; an empty list is the same.
+        assertEquals(false, sim(setOf(124), "A0020000").suciConcealed)
+        assertEquals(false, sim(setOf(124), "A000").suciConcealed)
+        // The SIM calculates and keeps its file from the phone: who is known, the scheme isn't.
+        sim(setOf(124, 125), null, "2143").let {
+            assertEquals(Suci.BY_SIM, it.suci)
+            assertNull(it.suciConcealed)
+            assertEquals("1234", it.routingIndicator)
+        }
+    }
+
+    @Test
+    fun aFiveGsFileIsReadUnderItsDirectory() {
+        assertEquals(
+            "0B:0020:0102000000020900074f06003fff7fc05f03040000000000",
+            ModemInfoReads.readUsim(0, ModemInfoReads.EF_SUCI_CALC_INFO, listOf(ModemInfoReads.DF_5GS)),
+        )
+    }
+
+    @Test
+    fun theCardsOwnSuciIsRead() {
+        val sent = ArrayList<String>()
+        // 61 0D: the answer waits for GET RESPONSE; it holds the null scheme (key identifier 0, the number in clear).
+        val scheme = SimFiles.cardSuci { cla, ins, p1, p2, p3 ->
+            sent += "%02X %02X %02X %02X %02X".format(cla, ins, p1, p2, p3)
+            hexToBytes(if (ins == 0x78) "610D" else "A10C0162F230F0FF000021436587" + "9000")
+        }
+        assertEquals(SuciScheme(0, null), scheme)
+        assertEquals(listOf("80 78 00 01 00", "00 C0 00 00 0D"), sent)
+        // A card that calculates nothing itself refuses: conditions of use not satisfied.
+        assertNull(SimFiles.cardSuci { _, _, _, _, _ -> hexToBytes("6985") })
+        // Only the IMSI form is read (SUPI format 1, a network specific identifier, is not).
+        assertNull(SimFiles.identityScheme(hexToBytes("A10B1162F230F0FF0105AABBCC")))
+    }
 }

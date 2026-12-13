@@ -76,6 +76,7 @@ class ShellTextTest {
         )
         assertEquals(listOf("internet", "ims", "mms"), links.map { it.apn })
         assertEquals(listOf("9", "5", null), links.map { it.qci })
+        assertEquals(listOf(false, false, null), links.map { it.nrQos })
         assertEquals(listOf("default", "supl"), links[0].types)
         // The stacked link's own name and width aren't the connection's.
         assertEquals("rmnet1", links[0].iface)
@@ -444,9 +445,24 @@ class ShellTextTest {
                 "maxBitrateKbps=-1 guaranteedBitrateKbps=-1} uplink=Bandwidth { maxBitrateKbps=-1 guaranteedBitrateKbps=-1}}, fail cause: NONE(0x0), network validation status: UNSUPPORTED}",
         ).single()
         assertEquals(listOf("ims", "5", "LTE", "rmnet1", "2001:db8:736b:9038:7666:9628:d47d:255a"), listOf(link.apn, link.qci, link.network, link.iface, link.ipv6))
+        assertEquals(false, link.nrQos)
         assertEquals(listOf("ims"), link.types)
         assertEquals(listOf("2001:db8:400:524::1f", "2001:db8:400:567::1c"), link.pcscf)
         assertNull(link.failCause)
+    }
+
+    @Test
+    fun aPixelsInternetConnectionOnSaCarriesA5qi() {
+        // Android 17's QoS text in SA as the registry prints it; the APN and addresses are made up.
+        val apn = "[ApnSetting] Internet, 2101, 00101, internet, , null, , null, null, 0, default | supl, IPV4V6, IPV4V6, true, 0, false, 0, 0, 0, 0, 0, null, , false, LTE|NR, UNKNOWN, 0, -1, -1, false, 3, 961, false, UNEDITED"
+        val link = RegistryDump.links(
+            "{Pair{1 $apn}= state: CONNECTED, transport: WWAN, id: 1, netId: 273, network type: NR, APN Setting: $apn, link properties: {InterfaceName: rmnet0 " +
+                "LinkAddresses: [ 2001:db8:64d0:511c::1/64,192.0.2.15/32 ] DnsAddresses: [ /2001:db8:0:300::53 ] Domains: null MTU: 1500 Routes: [ ]}, " +
+                "default QoS: NrQos { fiveQi=9 downlink=Bandwidth { maxBitrateKbps=-1 guaranteedBitrateKbps=-1} uplink=Bandwidth { maxBitrateKbps=-1 guaranteedBitrateKbps=-1} " +
+                "qosFlowId=9 averagingWindowMs=0}, fail cause: NONE(0x0), network validation status: UNSUPPORTED}",
+        ).single()
+        assertEquals(listOf("internet", "9", "NR"), listOf(link.apn, link.qci, link.network))
+        assertEquals(true, link.nrQos)
     }
 
     @Test
@@ -472,9 +488,11 @@ class ShellTextTest {
         val calls = DataCallQos.parse("[$call] [convertToString]")
         assertEquals(listOf(18), calls.map { it.cid })
         assertEquals("5", calls.single().qci)
-        assertEquals(listOf(com.efira.app.modem.QosFlow(7, "1", 64, 41, 64, 41)), calls.single().flows)
+        assertEquals(false, calls.single().nrQos)
+        assertEquals(listOf(com.efira.app.modem.QosFlow(7, "1", 64, 41, 64, 41, nrQos = false)), calls.single().flows)
         val nr = DataCallQos.parse("[SetupDataCallResult{cause: NONE, cid: 3, defaultQos: Qos.nr(NrQos{fiveQi: 9, downlink: QosBandwidth{maxBitrateKbps: 0, guaranteedBitrateKbps: 0}}), qosSessions: []}]")
         assertEquals("9", nr.single().qci)
+        assertEquals(true, nr.single().nrQos)
         assertEquals(
             listOf("1 Data_Call_Setup: cid 18, rmnet17", "1 Data_Call_Setup_Failure: service option not subscribed"),
             events(
@@ -612,12 +630,14 @@ class ShellTextTest {
         )
         assertEquals(listOf(1, 2, 3), calls.map { it.cid })
         assertEquals(listOf("9", "5", "9"), calls.map { it.qci })
-        assertEquals(listOf(com.efira.app.modem.QosFlow(7, "1", 64, 41, 64, 41)), calls[1].flows)
+        assertEquals(listOf(false, false, true), calls.map { it.nrQos })
+        assertEquals(listOf(com.efira.app.modem.QosFlow(7, "1", 64, 41, 64, 41, nrQos = false)), calls[1].flows)
         assertEquals(emptyList<Any>(), calls[0].flows)
         // A radio HAL before 1.6 (the Snapdragon 750G's real line): the calls, without a QCI.
         val old = DataCallQos.parse("[DataCallResponse: { cause=0 retry=-1 cid=1 linkStatus=2 protocolType=1 ifname=rmnet_data1 mtu=1500 handoverFailureMode=legacy pduSessionId=0 defaultQos=null qosBearerSessions=[] sliceInfo=null}]")
         assertEquals(listOf(1), old.map { it.cid })
         assertNull(old.single().qci)
+        assertNull(old.single().nrQos)
         assertEquals(emptyList<Any>(), DataCallQos.parse("cid = 1 reason = 1"))
     }
 
@@ -632,6 +652,9 @@ class ShellTextTest {
         assertEquals(bare, (QcDecode.log(ShellLogs.stats(2, 5_000, 2, bare)) as com.efira.app.modem.qc.ShellStatsLog).stats)
         val link = com.efira.app.modem.DataLink(2, "CONNECTED", "ims", "IMS", qci = "5", flows = listOf(com.efira.app.modem.QosFlow(7, "1", 64, 41, 64, 41), com.efira.app.modem.QosFlow(8, "2")))
         assertEquals(listOf(link), (QcDecode.log(ShellLogs.links(3, 6_000, 1, listOf(link))) as ShellLinks).links)
+        // Whether a class is a 5QI goes through as well; unknown stays unknown.
+        val sa = link.copy(qci = "9", nrQos = true, flows = listOf(com.efira.app.modem.QosFlow(7, "1", 64, 41, 64, 41, nrQos = true), com.efira.app.modem.QosFlow(8, "2", nrQos = false)))
+        assertEquals(listOf(sa), (QcDecode.log(ShellLogs.links(4, 6_000, 1, listOf(sa))) as ShellLinks).links)
         // The processor keeps each SIM's newest and reports it once.
         val processor = com.efira.app.modem.ModemProcessor(com.efira.app.modem.asn1.MessageDecoder { throw java.io.IOException() })
         val changes = processor.onLogs(listOfNotNull(QcDecode.log(ShellLogs.stats(4, 7_000, 1, stats)), QcDecode.log(ShellLogs.stats(5, 7_000, 2, bare))))

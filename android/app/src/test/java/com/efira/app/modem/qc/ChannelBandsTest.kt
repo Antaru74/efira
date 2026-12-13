@@ -75,7 +75,7 @@ class ChannelBandsTest {
         assertEquals(5, wcdmaBandForUarfcn(4400))
         assertEquals(20, wcdmaBandForUarfcn(4550))
         assertNull(wcdmaBandForUarfcn(5000 + 10000))
-        // Downlink frequency to UARFCN: band 1 (lifecell, Kyiv), band 8, band 4 (its own offset).
+        // Downlink frequency to UARFCN: band 1, band 8, band 4 (its own offset).
         assertEquals(10564, wcdmaUarfcnForMhz(2112.8))
         assertEquals(3012, wcdmaUarfcnForMhz(942.4))
         assertEquals(2237, wcdmaUarfcnForMhz(2622.4))
@@ -84,7 +84,7 @@ class ChannelBandsTest {
         assertEquals(10562, wcdmaUarfcnForMhz(2112.4))
         assertEquals(2112.4, wcdmaDownlinkMhz(1537)!!, 1e-9)
         assertEquals(942.4, wcdmaDownlinkMhz(3012)!!, 1e-9)
-        // An uplink channel's downlink: band 1 (Kyivstar's 9787 in a call), band 8, band 2, off-band.
+        // An uplink channel's downlink: band 1 (9787 in a call), band 8, band 2, off-band.
         assertEquals(10737, wcdmaDownlinkForUplink(9787))
         assertEquals(3012, wcdmaDownlinkForUplink(2787))
         assertEquals(9800, wcdmaDownlinkForUplink(9400))

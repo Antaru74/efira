@@ -26,7 +26,7 @@
 
     <!-- How the DIAG helper reads a Qualcomm modem with root (QualcommSource). -->
     <string name="set_diag_mode">DIAG reading</string>
-    <string name="set_diag_mode_hint">Qualcomm with root. With DCI, other diagnostic apps can read the modem at the same time.</string>
+    <string name="set_diag_mode_hint">Qualcomm with root. With DCI, other diagnostic apps can read the modem at the same time, as long as Raw DIAG in logs is off.</string>
     <string name="set_diag_dci">DCI</string>
     <string name="set_diag_memory_device">Memory device</string>
     <!-- Raw modem diagnostics in modem logs (Settings.modemRawDiag); off by default. -->
@@ -39,7 +39,7 @@
     <string name="set_raw_diag_all">Everything</string>
     <!-- Notes per raw DIAG level (RawDiagAll.kt). -->
     <string name="set_raw_diag_off_note">Recommended. Small logs with everything the app shows. Enough for everyday use.</string>
-    <string name="set_raw_diag_standard_note">Adds the modem\'s diagnostic logs that drive-test apps record. Tens of MB an hour. For opening the logs in desktop log analyzers.</string>
+    <string name="set_raw_diag_standard_note">Adds the modem\'s diagnostic logs that drive-test apps record. Tens of MB an hour. For opening the logs in desktop log analyzers. It takes the modem\'s logging session: other diagnostic apps can\'t log the modem meanwhile.</string>
     <string name="set_raw_diag_standard_note_mtk">Adds the modem\'s records and messages that drive-test apps record. Tens of MB an hour.</string>
     <string name="set_raw_diag_all_note_mtk">All the modem sends, its L1 log too. About 7 GB an hour. Switch back once you have the capture.</string>
     <!-- The "Everything" level (RawDiagAll.kt). -->
@@ -48,6 +48,8 @@
     <string name="set_raw_diag_all_description_mtk">Standard already covers the usual analysis. Everything adds the modem\'s text traces and its L1 log, which only MediaTek\'s own tools read.</string>
     <string name="set_raw_diag_all_size_mtk">The modem sends about 6 MB a second: the log grows by about 2 MB a second, some 7 GB an hour.</string>
     <string name="set_raw_diag_all_size">On a connection the modem sends up to 8 MB a second: the log grows by about 2 MB a second, some 7 GB an hour.</string>
+    <string name="set_raw_diag_all_drops">At hundreds of Mbit/s the modem can\'t send it all and skips some logs: the pages then show less than the real speed.</string>
+    <string name="set_raw_diag_all_session">It takes the modem\'s logging session: while it records, other diagnostic apps and a computer over USB can\'t log the modem.</string>
     <string name="set_raw_diag_all_phone">The phone works harder, heats up and drains the battery faster.</string>
     <string name="set_raw_diag_all_short">For a short capture: turn it on, catch the problem, then back to Standard.</string>
     <string name="set_raw_diag_all_record">Record everything</string>

@@ -64,6 +64,8 @@ import com.efira.app.modem.qc.RfFrontEnd
 import com.efira.app.modem.qc.RffeDevice
 import com.efira.app.modem.qc.SimFiles
 import com.efira.app.modem.qc.SimPlmn
+import com.efira.app.modem.qc.Suci
+import com.efira.app.modem.qc.SuciScheme
 import com.efira.app.ui.components.ButtonKind
 import com.efira.app.ui.components.AppButton
 import com.efira.app.ui.theme.AppType
@@ -400,6 +402,7 @@ private fun SimCard(sim: SimFiles, names: PlmnNames?, scroll: ScrollState) {
     }
     home?.let { PlmnLine(stringResource(R.string.modem_caps_sim_home), it, names, "MCC ${it.mcc} · MNC ${it.mnc}") }
     sim.spn?.let { CapsLine("SPN", it) }
+    sim.suci?.let { SuciLine(sim, it) }
     if (sim.ehplmn.isNotEmpty()) {
         CapsHeading("EHPLMN")
         for (plmn in sim.ehplmn.byCountry(names)) PlmnLine(plmn.toString(), plmn, names)
@@ -477,6 +480,59 @@ private fun SimCard(sim: SimFiles, names: PlmnNames?, scroll: ScrollState) {
         }
     }
     Spacer(Modifier.height(16.dp))
+}
+
+/**
+ * Who conceals the subscriber number in 5G registration, amber when it goes out in the clear; below, the card's schemes
+ * in priority order and the routing indicator, when the card let them be read.
+ */
+@Composable
+private fun SuciLine(sim: SimFiles, suci: Suci) {
+    val colors = appColors
+    val concealed = sim.suciConcealed
+    val value = stringResource(
+        when {
+            suci == Suci.OFF -> R.string.modem_caps_sim_suci_off
+            concealed == false -> R.string.modem_caps_sim_suci_null
+            suci == Suci.BY_SIM -> R.string.modem_caps_sim_suci_sim
+            else -> R.string.modem_caps_sim_suci_phone
+        },
+    )
+    // With service 125 the operator has the card conceal it; its file is usually withheld from the phone then, and a card
+    // that answers no GET IDENTITY leaves the scheme unknown.
+    val ink = when {
+        concealed == false -> colors.amber
+        concealed == true || suci == Suci.BY_SIM -> LevelSteps.excellent
+        else -> colors.foreground
+    }
+    // The scheme the card used when asked, else its file: the phone takes the first scheme it supports, shown in full,
+    // the fallbacks by name.
+    val schemes = (sim.cardSuci?.let { listOf(it) } ?: sim.suciSchemes)?.takeIf { suci != Suci.OFF && it.isNotEmpty() }?.let { list ->
+        val first = list.first()
+        val head = when (first.scheme) {
+            SuciScheme.PROFILE_A -> "Profile A (X25519)"
+            SuciScheme.PROFILE_B -> "Profile B (P-256)"
+            else -> suciSchemeName(first.scheme)
+        } + (first.key?.let { ", key $it" } ?: "")
+        if (list.size == 1) head else head + " · then " + list.drop(1).joinToString(", ") { suciSchemeName(it.scheme) }
+    }
+    val detail = listOfNotNull(schemes, sim.routingIndicator?.takeIf { suci != Suci.OFF }?.let { "routing indicator $it" })
+        .joinToString(" · ").replaceFirstChar { it.uppercase() }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp)) {
+        Text("SUCI", style = AppType.smMedium, color = colors.foreground, modifier = Modifier.width(104.dp))
+        Column(Modifier.weight(1f)) {
+            Text(value, style = AppType.sm, color = ink)
+            if (detail.isNotEmpty()) Text(detail, style = AppType.xs, color = colors.mutedForeground)
+        }
+    }
+}
+
+private fun suciSchemeName(scheme: Int): String = when (scheme) {
+    SuciScheme.NULL -> "null scheme"
+    SuciScheme.PROFILE_A -> "Profile A"
+    SuciScheme.PROFILE_B -> "Profile B"
+    in 12..15 -> "operator scheme $scheme"
+    else -> "scheme $scheme"
 }
 
 /** "8949 22•• ••••": the first [head] and the last [tail] digits, the rest hidden. */

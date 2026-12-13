@@ -885,6 +885,13 @@ internal object NasGsm {
 
     private val transferPdu = Element("tpdu", Form.TLV)
 
+    /**
+     * An SMS carried by LTE or 5G NAS (TS 24.301 §9.9.3.22, TS 24.501 §9.11.3.39: CP-DATA, CP-ACK or CP-ERROR), decoded
+     * in place under [name]; null if the bytes are not an SMS message.
+     */
+    internal fun sms(name: String, b: ByteArray): AsnNode? =
+        if (b.size >= 2 && u8(b, 0) and 0x0F == 9) decode(b, null)?.let { AsnNode(name, null, it.children) } else null
+
     /** RP layer by type without the direction bit (§7.3): RP-DATA, RP-ACK, RP-ERROR, RP-SMMA. */
     private val RELAY = listOf(
         Message(listOf(Element("rpOriginatorAddress", Form.LV, show = ::bcdNumber), Element("rpDestinationAddress", Form.LV, show = ::bcdNumber), Element("tpdu", Form.LV))),

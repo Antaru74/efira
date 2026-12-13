@@ -33,7 +33,7 @@ class ShannonModemInfo(
 /**
  * Reads what a Shannon modem reports beyond its NV (root, read-only): firmware, the carrier configuration the modem
  * runs per SIM (`vendor.ril.modem.cfg.carrier_id<N>`, the SIM's match `vendor.ril.sim.carrier_id<N>`) from the pack in
- * `/vendor/firmware/carrierconfig/cfg.db` (the Qualcomm MBN counterpart; Ukrainian carriers have none and run
+ * `/vendor/firmware/carrierconfig/cfg.db` (the Qualcomm MBN counterpart; a carrier without one runs
  * "wildcard"), and temperatures of the modem chip (cp_on_chip_*) and radio (rf1/rf2, power amplifier). The RIL picks
  * the configuration by SIM; nothing here changes it.
  */

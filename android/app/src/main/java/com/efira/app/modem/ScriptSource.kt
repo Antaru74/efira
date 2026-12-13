@@ -19,8 +19,8 @@ import java.io.File
  * Synthetic readings for debug builds, since the emulator has no real network. Plays `modem_script.json` from the
  * app's files directory frame by frame, in a loop:
  *
- * `{"intervalMs": 1500, "frames": [{"sims": [{"slot": 0, "carrier": "Kyivstar", "mode": "LTE_CA", "cells": [
- *   {"rat": "LTE", "role": "PRIMARY", "mcc": "255", "mnc": "03", "cellId": 28595743, "pci": 97, "arfcn": 1500, "band": 3,
+ * `{"intervalMs": 1500, "frames": [{"sims": [{"slot": 0, "carrier": "Vodafone", "mode": "LTE_CA", "cells": [
+ *   {"rat": "LTE", "role": "PRIMARY", "mcc": "262", "mnc": "02", "cellId": 28595743, "pci": 97, "arfcn": 1500, "band": 3,
  *    "bandwidthKhz": 20000, "rsrp": -95, "rsrq": -11, "rssi": -67, "sinr": 12.5, "cqi": 11, "timingAdvance": 7}]}]}]}`
  *
  * A SIM may carry `"diag"` with the root helper's statistics as sent (DiagStats.parse). Diagnostics-fed data appears

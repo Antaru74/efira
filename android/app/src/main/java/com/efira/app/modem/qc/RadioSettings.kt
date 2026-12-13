@@ -25,7 +25,7 @@ enum class RadioCheck {
     WORKS,
     /** Written, but the modem kept advertising the same (X52). */
     NO_EFFECT_SEEN,
-    /** Not tried on a modem. */
+    /** Not confirmed on a modem. */
     UNCHECKED,
 }
 
@@ -210,7 +210,7 @@ object RadioSettings {
      * lte_feature_enable for on, in lte_feature_disable for off, in neither for the default. Other bits are kept.
      */
     private val lteUl256 = RadioSetting(
-        "lte_ul_256qam", "LTE UL 256-QAM", RadioCheck.NO_EFFECT_SEEN, listOf(RadioChoice.DEFAULT, RadioChoice.ON, RadioChoice.OFF),
+        "lte_ul_256qam", "LTE UL 256-QAM", RadioCheck.UNCHECKED, listOf(RadioChoice.DEFAULT, RadioChoice.ON, RadioChoice.OFF),
         files = { slot -> listOf(LTE_RRC + "lte_feature_enable" + sim(slot), LTE_RRC + "lte_feature_disable" + sim(slot)) },
         read = { items ->
             val (enable, disable) = items.values.toList().let { it.getOrNull(0) to it.getOrNull(1) }

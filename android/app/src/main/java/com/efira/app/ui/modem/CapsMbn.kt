@@ -1,14 +1,29 @@
 package com.efira.app.ui.modem
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextAlign
+import com.efira.app.ui.components.AppIcon
+import com.efira.app.ui.components.AppTextField
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -53,6 +68,7 @@ internal fun ColumnScope.MbnPart(modem: ModemMonitor, visible: Boolean, slot: In
     var confirm by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var done by remember { mutableStateOf<String?>(null) }
+    var query by rememberSaveable { mutableStateOf("") }
 
     fun read() {
         if (reading) return
@@ -65,93 +81,158 @@ internal fun ColumnScope.MbnPart(modem: ModemMonitor, visible: Boolean, slot: In
     }
     LaunchedEffect(visible) { if (visible && state == null) read() }
 
-    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(bottom = LocalCapsBottom.current)) {
-        CardNote(stringResource(R.string.modem_mbn_note))
-        error?.let { Problem(stringResource(R.string.modem_caps_read_failed, it)) }
-        done?.let { Text(it, style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) }
-        val now = state
-        if (now == null) {
-            Text(stringResource(if (reading) R.string.modem_caps_reading else R.string.modem_caps_no_answer), style = AppType.sm, color = colors.mutedForeground, modifier = Modifier.padding(16.dp))
-            return@Column
-        }
-        CapsHeading(stringResource(R.string.modem_mbn_in_use))
-        for (sim in 0..1) {
-            val active = now.byId(now.active[sim])
-            val pending = now.byId(now.pending[sim])
-            CapsLine(stringResource(R.string.modem_sim, sim + 1), active?.name ?: now.active[sim]?.let { stringResource(R.string.modem_mbn_unknown) } ?: (now.defaultName ?: "—"))
-            if (pending != null && pending.id != active?.id) CapsLine("", stringResource(R.string.modem_mbn_pending, pending.name ?: pending.id))
-        }
-        now.platform?.let { platform -> CapsLine(stringResource(R.string.modem_mbn_platform), platform.where ?: platform.path ?: platform.id) }
-        now.autoSelect[slot ?: 0]?.let { bits ->
-            val ways = listOfNotNull(
-                "ICCID".takeIf { bits and 0x01 != 0 },
-                stringResource(R.string.modem_mbn_auto_flex).takeIf { bits and 0x02 != 0 },
-                "IMSI".takeIf { bits and 0x04 != 0 },
-            )
-            CapsLine(
-                stringResource(R.string.modem_mbn_auto),
-                (if (ways.isEmpty()) stringResource(R.string.modem_mbn_auto_off) else stringResource(R.string.modem_mbn_auto_on, ways.joinToString(", "))) + "  (0x%02X)".format(bits),
-            )
-        }
+    val now = state
+    // A modem holds a few hundred: sort once per reading. PDC selects by id, so one row per id.
+    val sorted = remember(now) { now?.software.orEmpty().distinctBy { it.id }.sortedWith(compareBy({ it.name.orEmpty().lowercase() }, { it.where.orEmpty() })) }
+    val words = remember(query) { query.split(' ', '\t').filter(String::isNotEmpty) }
+    val found = remember(sorted, words) { if (words.isEmpty()) sorted else sorted.filter { config -> words.all { config.matches(it) } } }
+    val list = rememberLazyListState()
+    // Items before the pinned search: the note, the error and result lines, the configurations in use.
+    val searchAt = 1 + (if (error != null) 1 else 0) + (if (done != null) 1 else 0) + 1
+    // A narrower search from deep in the list starts its matches right under the pinned field.
+    LaunchedEffect(words) { if (list.firstVisibleItemIndex > searchAt) list.scrollToItem(searchAt) }
 
-        CapsHeading(stringResource(R.string.modem_mbn_loaded, now.software.size))
-        // A modem holds a few hundred: sort once per reading.
-        val sorted = remember(now) { now.software.sortedWith(compareBy({ it.name.orEmpty().lowercase() }, { it.where.orEmpty() })) }
-        for (config in sorted) {
-            Hairline(colors.border.copy(alpha = colors.border.alpha * 0.5f))
-            val users = (0..1).filter { now.active[it] == config.id }
-            MbnRow(config, users, now.pending.filterValues { it == config.id }.keys, opened = open == config.id) {
-                open = if (open == config.id) null else config.id
-                confirm = null
+    LazyColumn(Modifier.weight(1f, fill = false), state = list, contentPadding = PaddingValues(bottom = LocalCapsBottom.current)) {
+        item(key = "note") { CardNote(stringResource(R.string.modem_mbn_note)) }
+        error?.let { item(key = "error") { Problem(stringResource(R.string.modem_caps_read_failed, it)) } }
+        done?.let { item(key = "done") { Text(it, style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) } }
+        if (now == null) {
+            item(key = "reading") {
+                Text(stringResource(if (reading) R.string.modem_caps_reading else R.string.modem_caps_no_answer), style = AppType.sm, color = colors.mutedForeground, modifier = Modifier.padding(16.dp))
             }
-            AnimatedVisibility(open == config.id, enter = UNFOLD, exit = FOLD) {
-                Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp)) {
-                    config.path?.let { Text(it, style = AppType.xs, color = colors.mutedForeground) }
-                    val facts = listOfNotNull(config.versionText?.let { stringResource(R.string.modem_mbn_version, it) }, config.size?.let { "%.1f KiB".format(it / 1024.0) })
-                    if (facts.isNotEmpty()) Text(facts.joinToString(" · "), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(top = 2.dp))
-                    if (slot != null && slot !in users) {
-                        Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End) {
-                            val sure = confirm == config.id
-                            AppButton(
-                                stringResource(if (sure) R.string.modem_mbn_confirm else R.string.modem_mbn_use, slot + 1),
-                                {
-                                    if (!sure) {
-                                        confirm = config.id
-                                    } else if (!busy) {
-                                        busy = true
-                                        done = null
-                                        error = null
-                                        scope.launch {
-                                            val failure = modem.mbnSelect(slot, config.id, config.name)
-                                            busy = false
-                                            confirm = null
-                                            if (failure != null) {
-                                                error = failure
-                                            } else {
-                                                done = context.getString(R.string.modem_mbn_done, config.name ?: config.id)
-                                                // The modem reloads for a few seconds before the list is re-read.
-                                                kotlinx.coroutines.delay(RELOAD_MS)
-                                                open = null
-                                                read()
+            return@LazyColumn
+        }
+        item(key = "in-use") {
+            Column(Modifier.fillMaxWidth()) {
+                CapsHeading(stringResource(R.string.modem_mbn_in_use))
+                for (sim in 0..1) {
+                    val active = now.byId(now.active[sim])
+                    val pending = now.byId(now.pending[sim])
+                    CapsLine(stringResource(R.string.modem_sim, sim + 1), active?.name ?: now.active[sim]?.let { stringResource(R.string.modem_mbn_unknown) } ?: (now.defaultName ?: "—"))
+                    if (pending != null && pending.id != active?.id) CapsLine("", stringResource(R.string.modem_mbn_pending, pending.name ?: pending.id))
+                }
+                now.platform?.let { platform -> CapsLine(stringResource(R.string.modem_mbn_platform), platform.where ?: platform.path ?: platform.id) }
+                now.autoSelect[slot ?: 0]?.let { bits ->
+                    val ways = listOfNotNull(
+                        "ICCID".takeIf { bits and 0x01 != 0 },
+                        stringResource(R.string.modem_mbn_auto_flex).takeIf { bits and 0x02 != 0 },
+                        "IMSI".takeIf { bits and 0x04 != 0 },
+                    )
+                    CapsLine(
+                        stringResource(R.string.modem_mbn_auto),
+                        (if (ways.isEmpty()) stringResource(R.string.modem_mbn_auto_off) else stringResource(R.string.modem_mbn_auto_on, ways.joinToString(", "))) + "  (0x%02X)".format(bits),
+                    )
+                }
+            }
+        }
+        // Pinned once scrolled to: the search stays at hand anywhere in the list. Filled, so rows pass under it.
+        stickyHeader(key = "search") {
+            Column(Modifier.fillMaxWidth().background(colors.background)) {
+                CapsHeading(stringResource(R.string.modem_mbn_loaded, sorted.size))
+                MbnSearch(query, { query = it }, found.size.takeIf { words.isNotEmpty() })
+            }
+        }
+        if (found.isEmpty() && sorted.isNotEmpty()) {
+            item(key = "none") {
+                Text(stringResource(R.string.modem_mbn_no_match), style = AppType.xs, color = colors.mutedForeground, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 4.dp).animateItem(RowFade, RowMove, RowFade))
+            }
+        }
+        items(found, key = { it.id }) { config ->
+            Column(Modifier.fillMaxWidth().animateItem(RowFade, RowMove, RowFade)) {
+                Hairline(colors.border.copy(alpha = colors.border.alpha * 0.5f))
+                val users = (0..1).filter { now.active[it] == config.id }
+                MbnRow(config, users, now.pending.filterValues { it == config.id }.keys, opened = open == config.id) {
+                    open = if (open == config.id) null else config.id
+                    confirm = null
+                }
+                AnimatedVisibility(open == config.id, enter = UNFOLD, exit = FOLD) {
+                    Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp)) {
+                        config.path?.let { Text(it, style = AppType.xs, color = colors.mutedForeground) }
+                        val facts = listOfNotNull(config.versionText?.let { stringResource(R.string.modem_mbn_version, it) }, config.size?.let { "%.1f KiB".format(it / 1024.0) })
+                        if (facts.isNotEmpty()) Text(facts.joinToString(" · "), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(top = 2.dp))
+                        if (slot != null && slot !in users) {
+                            Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End) {
+                                val sure = confirm == config.id
+                                AppButton(
+                                    stringResource(if (sure) R.string.modem_mbn_confirm else R.string.modem_mbn_use, slot + 1),
+                                    {
+                                        if (!sure) {
+                                            confirm = config.id
+                                        } else if (!busy) {
+                                            busy = true
+                                            done = null
+                                            error = null
+                                            scope.launch {
+                                                val failure = modem.mbnSelect(slot, config.id, config.name)
+                                                busy = false
+                                                confirm = null
+                                                if (failure != null) {
+                                                    error = failure
+                                                } else {
+                                                    done = context.getString(R.string.modem_mbn_done, config.name ?: config.id)
+                                                    // The modem reloads for a few seconds before the list is re-read.
+                                                    kotlinx.coroutines.delay(RELOAD_MS)
+                                                    open = null
+                                                    read()
+                                                }
                                             }
                                         }
-                                    }
-                                },
-                                kind = if (sure) ButtonKind.PRIMARY else ButtonKind.OUTLINE, height = 34.dp, enabled = !busy, loading = busy,
-                            )
-                        }
-                        AnimatedVisibility(confirm == config.id, enter = UNFOLD, exit = FOLD) {
-                            Text(stringResource(R.string.modem_mbn_warning), style = AppType.xs, color = colors.amber, modifier = Modifier.padding(top = 6.dp))
+                                    },
+                                    kind = if (sure) ButtonKind.PRIMARY else ButtonKind.OUTLINE, height = 34.dp, enabled = !busy, loading = busy,
+                                )
+                            }
+                            AnimatedVisibility(confirm == config.id, enter = UNFOLD, exit = FOLD) {
+                                Text(stringResource(R.string.modem_mbn_warning), style = AppType.xs, color = colors.amber, modifier = Modifier.padding(top = 6.dp))
+                            }
                         }
                     }
                 }
             }
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), horizontalArrangement = Arrangement.End) {
-            AppButton(stringResource(R.string.modem_caps_reread), { read() }, kind = ButtonKind.OUTLINE, height = 34.dp, enabled = !reading && !busy)
+        item(key = "reread") {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), horizontalArrangement = Arrangement.End) {
+                AppButton(stringResource(R.string.modem_caps_reread), { read() }, kind = ButtonKind.OUTLINE, height = 34.dp, enabled = !reading && !busy)
+            }
         }
     }
 }
+
+/**
+ * A word of the search in the name or the carrier part of the path, case aside: "a1 austria", "eu volte". Not the id:
+ * short words would match its hex digits.
+ */
+private fun MbnConfig.matches(word: String): Boolean =
+    name?.contains(word, ignoreCase = true) == true || (where ?: path)?.contains(word, ignoreCase = true) == true
+
+/** The search field; [found] is the match count while a query is typed. */
+@Composable
+private fun MbnSearch(query: String, onQuery: (String) -> Unit, found: Int?) {
+    val colors = appColors
+    val focus = LocalFocusManager.current
+    AppTextField(
+        query, onQuery, stringResource(R.string.modem_mbn_search_hint),
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 8.dp),
+        icon = R.drawable.ic_search,
+        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+        textStyle = AppType.sm,
+        trailing = if (found == null) null else {
+            {
+                Text(
+                    found.toString(), style = AppType.xs.copy(fontFeatureSettings = "tnum"),
+                    color = if (found == 0) colors.destructive else colors.mutedForeground, modifier = Modifier.padding(start = 8.dp),
+                )
+                Box(Modifier.padding(start = 4.dp).size(32.dp).pressable({ onQuery("") }, shape = CircleShape, pressedScale = 0.9f), contentAlignment = Alignment.Center) {
+                    AppIcon(R.drawable.ic_close, tint = colors.mutedForeground, size = 16.dp, description = stringResource(R.string.modem_signalling_clear))
+                }
+            }
+        },
+    )
+}
+
+/** Rows coming and going with the search: 200 ms with the app's ease-out curve. */
+private val RowFade = androidx.compose.animation.core.tween<Float>(200, easing = androidx.compose.animation.core.CubicBezierEasing(0f, 0f, 0.2f, 1f))
+private val RowMove = androidx.compose.animation.core.tween<androidx.compose.ui.unit.IntOffset>(200, easing = androidx.compose.animation.core.CubicBezierEasing(0f, 0f, 0.2f, 1f))
 
 private const val FOLD_MS = 240
 private val UNFOLD = androidx.compose.animation.expandVertically(androidx.compose.animation.core.tween(FOLD_MS), expandFrom = Alignment.Top) +

@@ -45,6 +45,7 @@ import com.efira.app.R
 import com.efira.app.modem.qc.CaCombo
 import com.efira.app.modem.qc.ComboBand
 import com.efira.app.modem.qc.ComboRate
+import com.efira.app.modem.qc.Qam1024
 import com.efira.app.modem.qc.TddFrame
 import com.efira.app.modem.qc.TddFrames
 import com.efira.app.ui.components.GlassModalSheet
@@ -55,8 +56,11 @@ import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
 import kotlin.math.roundToInt
 
-/** Compose view of the TDD frames used for peak rates: loaded once, [version] bumped on each choice. */
-internal object TddState {
+/**
+ * Compose view of what peak rates are counted with — TDD frames and 1024-QAM ([Qam1024]): loaded once, [version]
+ * bumped on each choice.
+ */
+internal object PeakChoices {
     private var loaded = false
     val version = mutableIntStateOf(0)
 
@@ -66,6 +70,7 @@ internal object TddState {
         val context = LocalContext.current
         if (!loaded) {
             TddFrames.load(context.applicationContext)
+            Qam1024.load(context.applicationContext)
             loaded = true
         }
         return version.intValue
@@ -87,7 +92,7 @@ internal fun TddSheet(visible: Boolean, onDismiss: () -> Unit, bands: List<Combo
     val colors = appColors
     val context = LocalContext.current
     var open by remember { mutableStateOf<String?>(null) }
-    @Suppress("UNUSED_VARIABLE") val version = TddState.current()
+    @Suppress("UNUSED_VARIABLE") val version = PeakChoices.current()
     val most = stringResource(R.string.modem_caps_tdd_most)
     GlassModalSheet(visible, onDismiss, cornerRadius = 14.dp) {
         Text(
@@ -131,7 +136,7 @@ internal fun TddSheet(visible: Boolean, onDismiss: () -> Unit, bands: List<Combo
                             Row(
                                 Modifier.fillMaxWidth().pressable({
                                     TddFrames.choose(context.applicationContext, key, frame, default)
-                                    TddState.version.intValue++
+                                    PeakChoices.version.intValue++
                                 }, shape = RectangleShape, pressedScale = 1f).padding(start = 28.dp, end = 16.dp, top = 7.dp, bottom = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -157,7 +162,7 @@ internal fun TddSheet(visible: Boolean, onDismiss: () -> Unit, bands: List<Combo
                     stringResource(R.string.modem_caps_tdd_reset), style = AppType.smMedium, color = ModemInk.nr,
                     modifier = Modifier.fillMaxWidth().pressable({
                         TddFrames.reset(context.applicationContext)
-                        TddState.version.intValue++
+                        PeakChoices.version.intValue++
                     }, shape = RectangleShape, pressedScale = 1f).padding(horizontal = 16.dp, vertical = 12.dp),
                 )
             }

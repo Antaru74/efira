@@ -23,7 +23,7 @@ import org.junit.Test
 
 /**
  * Engineering messages from a Helio A22 (MT6761, MOLY.LR12A) as md_monitor sent them, with the md1_mdmlayout fields
- * these tests read (resources/mtk). SIM 1: lifecell roaming on Telekom.de (B3 1300 / 429, then B8 3749 / 140 after
+ * these tests read (resources/mtk). SIM 1: roaming on Telekom.de (B3 1300 / 429, then B8 3749 / 140 after
  * airplane mode); SIM 2: Vodafone.de (B7 2850 / 494). The random access is SIM 1's after airplane mode, with its
  * contention identity and Msg3 zeroed.
  */

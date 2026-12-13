@@ -31,9 +31,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.PathOperation
-import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -58,6 +56,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.offset
 import androidx.compose.ui.util.lerp
 import androidx.compose.ui.zIndex
 import com.efira.app.ui.glass.GlassState
@@ -497,6 +496,9 @@ private const val PANEL_OUT_MS = 150
 /**
  * Lets the page extend [UNDER_PANEL] up under the panel and clips it to the panel's rounded bottom corners, so
  * scrolling rows are not cut by a straight line beside the corners. No effect while [ModemHead.panelHeight] is 0.
+ *
+ * The clip is the layer's, not a drawn one: hit testing follows it, so the part under the panel takes no touches and
+ * they reach the panel, which lies below the sections.
  */
 internal fun Modifier.underPanel(head: ModemHead): Modifier = this
     .layout { measurable, constraints ->
@@ -505,22 +507,31 @@ internal fun Modifier.underPanel(head: ModemHead): Modifier = this
         val placeable = measurable.measure(constraints.copy(minHeight = constraints.minHeight + reach, maxHeight = tall))
         layout(placeable.width, (placeable.height - reach).coerceAtLeast(0)) { placeable.place(0, -reach) }
     }
-    .drawWithCache {
-        val reach = UNDER_PANEL.toPx()
-        val below = Path().apply { addRect(Rect(0f, reach, size.width, size.height)) }
-        val shown = if (head.panelHeight <= 0) below else {
-            val inset = CARD_INSET.toPx()
-            val corner = CornerRadius(PANEL_RADIUS.dp.toPx())
-            val strip = Path().apply { addRect(Rect(inset, 0f, size.width - inset, reach)) }
-            val panel = Path().apply {
-                addRoundRect(RoundRect(inset, -reach, size.width - inset, reach, CornerRadius.Zero, CornerRadius.Zero, corner, corner))
-            }
-            // The strip minus the panel: the two pockets beside its bottom corners.
-            val pockets = Path().apply { op(strip, panel, PathOperation.Difference) }
-            Path().apply { op(below, pockets, PathOperation.Union) }
-        }
-        onDrawWithContent { clipPath(shown) { this@onDrawWithContent.drawContent() } }
+    .graphicsLayer {
+        shape = if (head.panelHeight <= 0) BELOW_PANEL else BESIDE_PANEL
+        clip = true
     }
+
+/** The page below the panel's bottom edge, and with [pockets] also beside its rounded bottom corners. */
+private class UnderPanelShape(private val pockets: Boolean) : Shape {
+    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline = with(density) {
+        val reach = UNDER_PANEL.toPx()
+        val below = Rect(0f, reach, size.width, size.height)
+        if (!pockets) return Outline.Rectangle(below)
+        val inset = CARD_INSET.toPx()
+        val corner = CornerRadius(PANEL_RADIUS.dp.toPx())
+        val strip = Path().apply { addRect(Rect(inset, 0f, size.width - inset, reach)) }
+        val panel = Path().apply {
+            addRoundRect(RoundRect(inset, -reach, size.width - inset, reach, CornerRadius.Zero, CornerRadius.Zero, corner, corner))
+        }
+        // The strip minus the panel: the two pockets beside its bottom corners.
+        val beside = Path().apply { op(strip, panel, PathOperation.Difference) }
+        Outline.Generic(Path().apply { op(Path().apply { addRect(below) }, beside, PathOperation.Union) })
+    }
+}
+
+private val BELOW_PANEL = UnderPanelShape(pockets = false)
+private val BESIDE_PANEL = UnderPanelShape(pockets = true)
 
 /** How far [underPanel] reaches up under the panel: its bottom corner radius. */
 internal val UNDER_PANEL = PANEL_RADIUS.dp
@@ -529,4 +540,14 @@ internal val UNDER_PANEL = PANEL_RADIUS.dp
 internal fun Modifier.headRoom(height: () -> Int): Modifier = layout { measurable, constraints ->
     val placeable = measurable.measure(Constraints.fixed(constraints.maxWidth, height().coerceAtLeast(0)))
     layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+}
+
+/**
+ * Moves the content [height] px down, read during layout. Unlike a [headRoom] spacer inside it, what follows this
+ * modifier (a tap area) does not cover the room.
+ */
+internal fun Modifier.roomAbove(height: () -> Int): Modifier = layout { measurable, constraints ->
+    val room = height().coerceIn(0, if (constraints.hasBoundedHeight) constraints.maxHeight else Int.MAX_VALUE)
+    val placeable = measurable.measure(constraints.offset(vertical = -room))
+    layout(placeable.width, placeable.height + room) { placeable.place(0, room) }
 }

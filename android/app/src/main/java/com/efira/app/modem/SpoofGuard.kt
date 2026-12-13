@@ -48,8 +48,8 @@ class Station(val id: String, val lat: Double, val lon: Double, val nearM: Doubl
 data class Spoofing(val since: Long, val lat: Double, val lon: Double, val signs: Set<SpoofGuard.Sign>)
 
 /**
- * Detects GNSS spoofing. Over Ukraine GPS is spoofed during air-raid alerts (a phone in Kyiv is told it is in Lima), as
- * it is around the Baltic, in the Middle East and elsewhere. GNSS fixes are checked against non-satellite evidence: the
+ * Detects GNSS spoofing. GPS is spoofed around war zones, the Baltic, the Middle East and elsewhere (a phone in Europe
+ * may be told it is in Lima). GNSS fixes are checked against non-satellite evidence: the
  * country of the network on air ([NetworkReach]), the serving cell's station, where that cell was heard before, the
  * network location (Wi-Fi and cells), and plausible speed. Once spoofing is declared ([spoofing]) the network location
  * is used until GNSS fixes have agreed with the evidence for a while.

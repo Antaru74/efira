@@ -403,6 +403,8 @@ internal object NasLte {
         0x7A to Element("extendedEmergencyNumberList", Form.TLVE), 0x7C to Element("cipheringKeyData", Form.TLVE), 0x66 to Element("ueRadioCapabilityId", Form.TLV),
     )
 
+    private val smsContainer = Element("nasMessageContainer", Form.LV, show = { name, b -> NasGsm.sms(name, b) ?: raw(name, b) })
+
     private val EMM: Map<Int, Message> = mapOf(
         0x41 to Message(
             listOf(
@@ -470,8 +472,9 @@ internal object NasLte {
                 0x49 to Element("networkDaylightSavingTime", Form.TLV, show = ::daylightSaving),
             ),
         ),
-        0x62 to Message(listOf(Element("nasMessageContainer", Form.LV))),
-        0x63 to Message(listOf(Element("nasMessageContainer", Form.LV))),
+        // Downlink / Uplink NAS Transport: an SMS over SGs.
+        0x62 to Message(listOf(smsContainer)),
+        0x63 to Message(listOf(smsContainer)),
     )
 
     /** Detach differs by direction: the UE identifies itself, the network may give a cause. */

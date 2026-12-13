@@ -112,6 +112,8 @@ class MessageSummary(val inside: String?, val detail: String?) {
                 else -> L3.LTE_EMM[type] ?: "EMM message"
             }
             val nested = parts.firstOrNull { it.name == "esmMessageContainer" }?.takeIf { it.children.isNotEmpty() }?.let { lteNas(it.children) }
+                ?: parts.firstOrNull { it.name == "nasMessageContainer" }?.children?.firstOrNull { it.name == "messageType" }?.value
+                    ?.substringBefore(' ')?.removePrefix("0x")?.toIntOrNull(16)?.let { NasLine(L3.SMS_TYPES[it] ?: "SMS message", null, null) }
             val cause = (value("emmCause") ?: value("esmCause"))?.let(::causeText) ?: nested?.cause
             return NasLine(name, nested?.line, cause)
         }
@@ -150,10 +152,16 @@ class MessageSummary(val inside: String?, val detail: String?) {
                     val type = u8(2) ?: return null
                     val name = L3.NR_MM[type] ?: "5GMM message"
                     return when (type) {
-                        // Transport messages: payload type (1: session message), length, then the payload.
+                        // Transport messages: payload type (1: session message, 2: SMS), length, then the payload.
                         0x67, 0x68 -> {
                             val length = ((u8(4) ?: 0) shl 8) or (u8(5) ?: 0)
-                            val inner = if ((u8(3) ?: 0) and 0x0F == 1 && length > 0 && 6 + length <= message.size) nrNas(message.copyOfRange(6, 6 + length)) else null
+                            val whole = length > 0 && 6 + length <= message.size
+                            val inner = when ((u8(3) ?: 0) and 0x0F) {
+                                1 -> if (whole) nrNas(message.copyOfRange(6, 6 + length)) else null
+                                // SMS: discriminator 9 with the transaction ID, then the CP message type.
+                                2 -> if (whole && length >= 2 && (u8(6) ?: 0) and 0x0F == 9) NasLine(L3.SMS_TYPES[u8(7) ?: 0] ?: "SMS message", null, null) else null
+                                else -> null
+                            }
                             NasLine(name, inner?.line, inner?.cause)
                         }
                         // Rejects and status: the 5GMM cause comes first.

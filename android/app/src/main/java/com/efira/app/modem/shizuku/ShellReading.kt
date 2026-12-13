@@ -135,7 +135,7 @@ class ShellReading(
         val changed = synchronized(published) {
             phones.mapNotNull { (phone, state) ->
                 val named = qos[phone].orEmpty()
-                val links = (state.links ?: return@mapNotNull null).map { link -> named[link.id]?.let { link.copy(qci = link.qci ?: it.qci, flows = it.flows) } ?: link }
+                val links = (state.links ?: return@mapNotNull null).map { link -> named[link.id]?.let { link.copy(qci = link.qci ?: it.qci, nrQos = if (link.qci != null) link.nrQos else it.nrQos, flows = it.flows) } ?: link }
                 if (linksShown.put(phone, links) == links) null else ShellLogs.links(numbers.incrementAndGet(), at, phone + 1, links)
             }
         }

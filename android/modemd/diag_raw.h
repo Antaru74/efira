@@ -5,10 +5,11 @@
  * drive-test apps usually record, beside CODES and EVENT_IDS (412 codes, 452 events, including all 11 of EVENT_IDS
  * and 73 of CODES; not the second GSM stack's twins, nor some GPRS logs this helper asks for). Level 2: every log code
  * the modem says it has (0x73 operation 1, "retrieve ID ranges") and every event it has a bit for (0x81, the event
- * mask's size). Over DCI the extra codes are added to the client's subscription (and removed again); a modem read in
- * memory-device mode gets them in its log masks instead (diag_md.h, via stream_shared), and its DCI stays unchanged.
- * When the stream goes off (the app says so, or has not asked for STREAM_IDLE_MS), the subscription returns to CODES
- * and EVENT_IDS and the ring is freed.
+ * mask's size). Both levels' extra codes go into the log masks of a memory-device session (diag_md.h, via
+ * stream_shared): one the helper runs anyway, or one it takes for the stream (stream_md, below); the DCI subscription
+ * has level 1's only while no such session is on. When the stream goes off (the app says so, or has not asked for
+ * STREAM_IDLE_MS), the subscription returns to CODES and EVENT_IDS, a session taken for the stream ends and the ring
+ * is freed.
  *
  * The stream is a ring of entries (stream_ring.h, shared with the Shannon helper), little-endian: [u8 kind][u8 SIM]
  * [i64 wall-clock ms][u32 length][the bytes]; kind 0x10 a log from its length field, as DCI hands it ([u16 length]
@@ -97,7 +98,6 @@ static const int STANDARD_EVENTS[] = {
 
 #define STREAM_IDLE_MS 20000          /* the app has not asked this long: the stream goes off */
 #define STREAM_BATCH 512              /* most codes per subscription call */
-#define ALL_EVENTS_MOST 4096          /* most level 2 events (level 1's highest is 3339) */
 
 static int stream_level;              /* 0 off, 1 the lists above, 2 everything the modem has */
 static long stream_asked_ms;          /* the app's last "diag" */
@@ -114,6 +114,65 @@ static struct stream_shared *stream_shared;
 
 static int say(int fd, const char *text);
 
+/* The stream's extra codes stay off DCI where a memory-device session can be had. With every log code a Snapdragon
+ * 750G's modem has on its DCI subscription, the burst as a download starts on an NR leg (LTE and NR physical layer
+ * together, 25 000 to 35 000 logs a second) made the modem fail ("diagbuf.c:2346:Assertion 0 failed") and restart
+ * within seconds, its subscription forgotten; level 1's codes alone did the same at about 400 Mbit/s (NR, 80 MHz,
+ * 6 600 logs a second), CODES alone did not; through a memory-device session everything held at that speed. So where
+ * the modem is read over DCI, the stream takes a memory-device session of its own for as long as it is on
+ * (stream_md); until that is on, or while another program holds the session, the DCI subscription has level 1's codes
+ * (never level 2's) and the answer says level 1. A session that cannot be had at all leaves level 1 over DCI until the
+ * helper exits (md_never). */
+static int stream_md;                       /* the MD session runs for the stream */
+static int md_never;                        /* none can be had */
+static int dci_level;                       /* whose extra codes the DCI subscription has: 0 none, 1 level 1's */
+
+/* A modem that restarts under level 2 all the same gets level 1 until the helper exits: the restart is told by its
+ * crash count where the kernel keeps one, else by its silence (stream_silent). The answer says so ("most":1). The
+ * subscription is left alone for DOWN_WAIT_MS after the restart, or until the modem's silence brings the usual
+ * resubscription: masks sent while its DIAG came back kept a Snapdragon 750G's kernel from finishing the handshake
+ * ("unable to write feature mask"), and DCI stayed shut until the phone restarted. */
+#define DOWN_WAIT_MS 10000
+static int stream_most = 2;                 /* the highest level the app may have */
+static long down_ms;                        /* when the restart was seen */
+static int stream_crashes = -1;             /* the modem's crash count when level 2 began; -1 unknown */
+static char crash_file[96];                 /* where the kernel keeps it (crash_looked: searched) */
+static int crash_looked;
+
+/* The SoC modem's crash count (msm_subsys); -1 where the kernel has none. */
+static int modem_crashes(void) {
+    if (!crash_looked) {
+        crash_looked = 1;
+        for (int i = 0; i < 16 && !crash_file[0]; i++) {
+            char name[96], got[16] = "";
+            snprintf(name, sizeof name, "/sys/bus/msm_subsys/devices/subsys%d/name", i);
+            FILE *f = fopen(name, "r");
+            if (!f) continue;
+            if (fgets(got, sizeof got, f) && !strcmp(got, "modem\n"))
+                snprintf(crash_file, sizeof crash_file, "/sys/bus/msm_subsys/devices/subsys%d/crash_count", i);
+            fclose(f);
+        }
+    }
+    int n = -1;
+    FILE *f = crash_file[0] ? fopen(crash_file, "r") : NULL;
+    if (f) {
+        if (fscanf(f, "%d", &n) != 1) n = -1;
+        fclose(f);
+    }
+    return n;
+}
+
+/* Whether [code] is one of level 1's. */
+static int in_standard(uint16_t code) {
+    int lo = 0, hi = N_STANDARD_CODES - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (STANDARD_CODES[mid] == code) return 1;
+        if (STANDARD_CODES[mid] < code) lo = mid + 1; else hi = mid - 1;
+    }
+    return 0;
+}
+
 /* Maps the page the MD child reads its masks from (before its fork; called from diag_md.h). */
 static void stream_share(void) {
     if (stream_shared) return;
@@ -126,13 +185,7 @@ static void stream_share(void) {
 static int md_extra(uint16_t code) {
     if (!stream_shared || stream_shared->level <= 0) return 0;
     if (stream_shared->level == 2) return (code & 0xFFF) <= stream_shared->last[code >> 12] && stream_shared->last[code >> 12];
-    int lo = 0, hi = N_STANDARD_CODES - 1;
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2;
-        if (STANDARD_CODES[mid] == code) return 1;
-        if (STANDARD_CODES[mid] < code) lo = mid + 1; else hi = mid - 1;
-    }
-    return 0;
+    return in_standard(code);
 }
 
 /* The modem's own ranges, as reported to the MD session; they replace level 2's guess. */
@@ -189,55 +242,27 @@ static int md_events_last(void) {
     return last;
 }
 
-/* Level 2's lists: what the modem says it has, where it says so. It answers a logging session (0x73 operation 1 for
- * log codes, 0x81 for events; diag_md.h asks in memory-device mode), but over DCI neither is answered (seen on an
- * X52). So the whole range of each radio's equipment is requested instead: 0x1 (common: IMS, data), 0x4 (WCDMA), 0x5
- * (GSM, GPRS), 0x7 (UMTS NAS), 0xB (LTE, NR), 0xD (D0xx); a code the modem lacks costs nothing. Events likewise, 0 to
- * ALL_EVENTS_MOST - 1. */
-static void everything(uint32_t last[16], int *events) {
-    static const unsigned char ranges[8] = { 0x73, 0, 0, 0, 1, 0, 0, 0 };
-    int n = efs_cmd(ranges, sizeof ranges);
-    if (n >= 12 + 16 * 4 && efs_rsp[0] == 0x73 && efs_i32(8) == 0) {
-        for (int e = 0; e < 16; e++) {
-            uint32_t v = (uint32_t)efs_i32(12 + 4 * e);
-            last[e] = v > 0xFFF ? 0xFFF : v;
-        }
-    } else {
-        static const int RADIO[] = { 0x1, 0x4, 0x5, 0x7, 0xB, 0xD };
-        for (int e = 0; e < 16; e++) last[e] = 0;
-        for (size_t i = 0; i < sizeof RADIO / sizeof RADIO[0]; i++) last[RADIO[i]] = 0xFFF;
-    }
-    static const unsigned char mask[1] = { 0x81 };
-    n = efs_cmd(mask, sizeof mask);
-    *events = n >= 6 && efs_rsp[0] == 0x81 && efs_rsp[1] == 0 ? (int)(efs_rsp[4] | efs_rsp[5] << 8) : ALL_EVENTS_MOST;
-    if (*events > ALL_EVENTS_MOST || *events <= 0) *events = ALL_EVENTS_MOST;
+/* Level 2's code ranges for the MD child's masks until it has the modem's own (stream_ranges; a modem answers 0x73
+ * operation 1 to a logging session only): the whole range of each radio's equipment, 0x1 (common: IMS, data), 0x4
+ * (WCDMA), 0x5 (GSM, GPRS), 0x7 (UMTS NAS), 0xB (LTE, NR), 0xD (D0xx); a code the modem lacks costs nothing. */
+static void radio_ranges(uint32_t last[16]) {
+    static const int RADIO[] = { 0x1, 0x4, 0x5, 0x7, 0xB, 0xD };
+    for (int e = 0; e < 16; e++) last[e] = 0;
+    for (size_t i = 0; i < sizeof RADIO / sizeof RADIO[0]; i++) last[RADIO[i]] = 0xFFF;
 }
 
-/* Sets the extra codes and events for [level] (none for 0); [last]: the modem's ranges for level 2. */
-static void extras_for(int level, const uint32_t last[16], int all_events) {
+/* Sets the DCI subscription's extra codes and events: level 1's beyond CODES and EVENT_IDS, or none. */
+static void extras_for(int level) {
     free(extra_codes);
     free(extra_events);
     extra_codes = NULL;
     extra_events = NULL;
     n_extra_codes = n_extra_events = 0;
     if (level <= 0) return;
-    int room = level == 2 ? 16 * 4096 : N_STANDARD_CODES;
-    extra_codes = malloc(sizeof *extra_codes * (size_t)room);
-    if (level == 2) {
-        for (int e = 0; e < 16 && extra_codes; e++)
-            for (uint32_t item = 0; item <= last[e] && last[e]; item++) {
-                uint16_t code = (uint16_t)(e << 12 | item);
-                if (in_codes(code) < 0) extra_codes[n_extra_codes++] = code;
-            }
-    } else {
-        for (int i = 0; i < N_STANDARD_CODES && extra_codes; i++) if (in_codes(STANDARD_CODES[i]) < 0) extra_codes[n_extra_codes++] = STANDARD_CODES[i];
-    }
-    room = level == 2 && all_events > 0 ? all_events : N_STANDARD_EVENTS;
-    extra_events = malloc(sizeof *extra_events * (size_t)room);
-    for (int i = 0; i < room && extra_events; i++) {
-        int id = level == 2 && all_events > 0 ? i : STANDARD_EVENTS[i];
-        if (!in_events(id)) extra_events[n_extra_events++] = id;
-    }
+    extra_codes = malloc(sizeof *extra_codes * (size_t)N_STANDARD_CODES);
+    for (int i = 0; i < N_STANDARD_CODES && extra_codes; i++) if (in_codes(STANDARD_CODES[i]) < 0) extra_codes[n_extra_codes++] = STANDARD_CODES[i];
+    extra_events = malloc(sizeof *extra_events * (size_t)N_STANDARD_EVENTS);
+    for (int i = 0; i < N_STANDARD_EVENTS && extra_events; i++) if (!in_events(STANDARD_EVENTS[i])) extra_events[n_extra_events++] = STANDARD_EVENTS[i];
 }
 
 /* Turns the extra codes and events on or off for a DCI source, a batch at a time. */
@@ -254,38 +279,125 @@ static void extras_asked(const struct source *s, int on) {
     }
 }
 
-/* Whether the extra subscription goes over DCI: not while a modem is read in memory-device mode (its masks get it). */
-static int extras_by_dci(void) { return md_want < 0; }
+/* The level the stream has now: level 2 only while a session brings it. */
+static int stream_has(void) {
+    if (stream_level < 2) return stream_level;
+    if (stream_md) return md_session_on() ? 2 : 1;
+    return md_want >= 0 ? 2 : 1;
+}
 
-/* Sets the stream to [level] (0 off): the ring, the modem's subscription and the MD child's masks. Not with the lock
- * held (library calls may wait for its callbacks). */
-static void stream_set(int level) {
-    uint32_t last[16] = { 0 };
-    int all_events = 0;
-    if (level == stream_level) return;
-    if (level == 2) everything(last, &all_events);
-    if (stream_level > 0 && extras_by_dci())
+/* Sets the DCI subscription's extras for the stream's state: level 1's while the stream is on without a session (none to
+ * be had, or its own not on yet or taken by another program); none otherwise. Not with the lock held. */
+static void dci_route(void) {
+    int want = stream_level > 0 && (md_want < 0 || (stream_md && !md_session_on()));
+    if (want == dci_level) return;
+    if (dci_level)
         for (const struct source *s = sources; s < sources + SOURCES; s++) extras_asked(s, 0);
-    extras_for(level, last, all_events);
-    if (level > 0 && extras_by_dci())
+    extras_for(want);
+    dci_level = want;
+    if (want)
         for (const struct source *s = sources; s < sources + SOURCES; s++) extras_asked(s, 1);
+}
+
+/* Sets the stream to [level] (0 off): the ring, the MD child's masks (taking a session for the stream, or ending it)
+ * and the DCI subscription. Not with the lock held (library calls may wait for its callbacks). */
+static void stream_set(int level) {
+    if (level == 2 && md_never) level = 1;
+    if (level == stream_level) return;
+    int start = 0;
+    if (level > 0 && md_want < 0 && !md_only && !md_never) {
+        char path[160];
+        if (md_find(path, sizeof path) == MD_NOWHERE) {
+            md_never = 1;
+            if (level == 2) level = 1;
+        } else {
+            md_want = commanded()->processor;
+            stream_md = start = 1;
+            stream_share();
+        }
+        if (level == stream_level) return;
+    }
+    uint32_t last[16];
+    radio_ranges(last);
     pthread_mutex_lock(&lock);
     if (!ring_on(level > 0)) level = 0;
     stream_level = level;
     if (stream_shared) {
-        for (int e = 0; e < 16; e++) stream_shared->last[e] = last[e];
+        if (level == 2)
+            for (int e = 0; e < 16; e++) stream_shared->last[e] = last[e];
         stream_shared->level = level;
     }
     pid_t child = md_pid;
     pthread_mutex_unlock(&lock);
-    if (child > 0) kill(child, SIGUSR2);
+    if (level > 0 && start) md_start(md_want);
+    else if (child > 0) kill(child, SIGUSR2);
+    if (level == 0 && stream_md) {
+        md_finish();
+        md_want = -1;
+        stream_md = 0;
+    }
+    dci_route();
+    if (level == 2) stream_crashes = modem_crashes();
+}
+
+/* The modem restarted under level 2: level 1 until the helper exits, the subscription changed later. */
+static void stream_down(long now) {
+    if (stream_most < 2) return;
+    stream_most = 1;
+    down_ms = now;
+}
+
+/* Every main-loop turn: a modem restart under level 2 brings level 1 (DOWN_WAIT_MS later); a session for the stream
+ * that can be had nowhere is given up (level 1 over DCI); the DCI subscription follows the session (dci_route). */
+static void stream_tick(long now) {
+    static long checked;
+    if (stream_level == 2) {
+        if (stream_most < 2) {
+            if (now - down_ms < DOWN_WAIT_MS) return;
+            stream_set(1);
+            subscribe_again();
+            return;
+        }
+        if (now - checked >= 500) {
+            checked = now;
+            int crashes = modem_crashes();
+            if (crashes >= 0 && stream_crashes >= 0 && crashes != stream_crashes) {
+                stream_down(now);
+                return;
+            }
+        }
+    }
+    if (stream_md) {
+        pthread_mutex_lock(&lock);
+        int refused = md_refused;
+        pthread_mutex_unlock(&lock);
+        if (refused) {
+            md_never = 1;
+            md_finish();
+            md_want = -1;
+            stream_md = 0;
+            if (stream_level == 2) stream_set(1);
+        }
+    }
+    dci_route();
+}
+
+/* Before the resubscription after QUIET_MS of silence at level 2: silence where the kernel keeps no crash count, or with
+ * a count that went up, is taken for a restart, and level 1 is subscribed. A modem whose count stands still is just
+ * quiet (no service) and keeps level 2. */
+static void stream_silent(long now) {
+    if (stream_level != 2) return;
+    int crashes = modem_crashes();
+    if (crashes < 0 || stream_crashes < 0 || crashes != stream_crashes) stream_down(now);
+    if (stream_most < 2) stream_set(1);
 }
 
 /* {"cmd":"diag","since":N[,"all":true][,"on":false]} → {"ok":true,"level":L,"last":M,"more":bool,"lost":K,
- * "dropped":D,"bytes":B}, a newline, then B bytes: the entries after number N, oldest first, about STREAM_REPLY of
- * them. "last" is where to ask from next time; "lost" counts entries after N the ring no longer had; "dropped" the
- * logs the kernel dropped before they reached the helper (dci_dropped; -1 when unknown).
- * "on":false turns the stream off and answers {"ok":true,"level":0}. */
+ * "dropped":D,"bytes":B[,"md":"<the session's state>"][,"most":1]}, a newline, then B bytes: the entries after number N,
+ * oldest first, about STREAM_REPLY of them. "level" is the level the stream has now (1 while level 2 waits for its
+ * session, whose state "md" then gives); "last" is where to ask from next time; "lost" counts entries after N the ring
+ * no longer had; "dropped" the logs the kernel dropped before they reached the helper (dci_dropped; -1 when unknown);
+ * "most":1 after a modem restart under level 2. "on":false turns the stream off and answers {"ok":true,"level":0}. */
 static int write_stream(int fd, const char *in) {
     stream_asked_ms = now_ms();
     if (strstr(in, "\"on\":false")) {
@@ -293,18 +405,33 @@ static int write_stream(int fd, const char *in) {
         return say(fd, "{\"ok\":true,\"level\":0}\n");
     }
     if (qrtr.on) return say(fd, "{\"ok\":false,\"error\":\"no logs are read\"}\n");
-    stream_set(strstr(in, "\"all\":true") ? 2 : 1);
+    int wanted = strstr(in, "\"all\":true") ? 2 : 1, level = wanted < stream_most ? wanted : stream_most;
+    /* After a restart under level 2, stream_tick or stream_silent changes the subscription when it is safe. */
+    if (stream_level == 2 && stream_most < 2) level = 2;
+    stream_set(level);
     const char *number = strstr(in, "\"since\":");
     uint32_t since = number ? (uint32_t)strtoul(number + 8, NULL, 10) : 0;
-    int dropped = dci_dropped();
-    char head[256];
+    int dropped = dci_dropped(), has = stream_has();
+    char head[512];
     int hn = 0;
     uint8_t *out = NULL;
     size_t bytes = 0;
     pthread_mutex_lock(&lock);
-    int got = stream_answer(since, stream_level, dropped, head, sizeof head, &hn, &out, &bytes);
+    int got = stream_answer(since, has, dropped, head, sizeof head, &hn, &out, &bytes);
+    char state[sizeof md_state];
+    snprintf(state, sizeof state, "%s", md_never ? "none to be had" : md_state);
     pthread_mutex_unlock(&lock);
     if (got < 0) return say(fd, "{\"ok\":false,\"error\":\"no memory for the stream\"}\n");
+    int md = wanted == 2 && has < 2 && (stream_md || md_never);
+    if (hn >= 2 && (md || stream_most < 2)) {
+        hn -= 2;
+        if (md) {
+            for (char *c = state; *c; c++) if (*c == '"' || *c == '\\' || (unsigned char)*c < 0x20) *c = '\'';
+            hn += snprintf(head + hn, sizeof head - (size_t)hn, ",\"md\":\"%.120s\"", state);
+        }
+        if (stream_most < 2) hn += snprintf(head + hn, sizeof head - (size_t)hn, ",\"most\":%d", stream_most);
+        hn += snprintf(head + hn, sizeof head - (size_t)hn, "}\n");
+    }
     int r = write_all(fd, head, (size_t)hn);
     if (r == 0 && bytes) r = write_all(fd, (const char *)out, bytes);
     free(out);
@@ -313,7 +440,7 @@ static int write_stream(int fd, const char *in) {
 
 /* After a modem restart the subscription is resent (subscribe_again), the extra part with it. */
 static void stream_resubscribe(const struct source *s, int on) {
-    if (stream_level > 0 && extras_by_dci()) extras_asked(s, on);
+    if (dci_level > 0) extras_asked(s, on);
 }
 
 /* Turns the stream off when the app has not asked for a while (it died, or its setting went off silently). */

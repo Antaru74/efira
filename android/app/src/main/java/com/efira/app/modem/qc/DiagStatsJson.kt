@@ -39,6 +39,7 @@ internal fun DiagStats.toJson(code: (Rat, Int) -> Int = { _, pci -> pci }): JSON
     speech?.let { out.put("speech", JSONArray().put(it.down ?: JSONObject.NULL).put(it.up ?: JSONObject.NULL)) }
     callLink?.let { link ->
         link.roundTripMs?.let { out.put("rtt", it) }
+        com.efira.app.modem.CallLink.ratOf(link.access)?.let { out.put("rtp_rat", it) }
         if (link.rohcDown != null || link.rohcUp != null) out.put("rohc", JSONArray().put(link.rohcDown?.let(::round) ?: JSONObject.NULL).put(link.rohcUp?.let(::round) ?: JSONObject.NULL))
     }
     out.text("nr_rrc", nrRrcState)

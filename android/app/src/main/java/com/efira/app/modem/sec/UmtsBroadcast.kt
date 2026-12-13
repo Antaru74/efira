@@ -4,8 +4,8 @@ package com.efira.app.modem.sec
  * A 3G cell's self-description from its BCH blocks (BCCH-BCH, SystemInformation-BCH of TS 25.331): network (the MIB's
  * PLMN), location area (SIB 1: the CN common GSM-MAP NAS information, whose first two octets are the LAC, TS 24.008
  * §10.5.1.12.1) and cell identity (SIB 3: 28 bits, RNC 12 and CID 16). The PER encoding is read by hand for these few
- * fields, segmented blocks joined. Matches the app's own decoder on 2310 blocks from a Tensor G5 (Kyivstar,
- * lifecell): every MIB, SIB 3 and complete SIB 1.
+ * fields, segmented blocks joined. Matches the app's own decoder on 2310 blocks from a Tensor G5 on two
+ * networks: every MIB, SIB 3 and complete SIB 1.
  */
 object UmtsBch {
     enum class Kind { COMPLETE, FIRST, SUBSEQUENT, LAST }
@@ -119,7 +119,7 @@ object UmtsBch {
  * identity) and to tell camping from searching. It is passed to the round as an app-defined item
  * ([SdmDecode.umtsHeardKey]), so a log read back resolves it the same way.
  *
- * Seen on a Tensor G5 (lifecell, Kyivstar):
+ * Seen on a Tensor G5:
  * - While searching, the modem reports 3G in its basic information with the carrier changing every second (bands 1,
  *   8, 2) and passes on the blocks of every cell it reads, other operators' too. So only the SIM's own network counts,
  *   a SIB 1 or 3 belongs to the MIB heard before it on the same radio, and the MIB must have come since the SIM moved
@@ -183,7 +183,7 @@ class UmtsBroadcast {
 
     /**
      * The item for [radio]'s cell on [carrier] (downlink UARFCN, where the SIM has been since [since]) of [network]
-     * (MCC+MNC of the network the phone is on, "25506"; null or empty: the network of the last MIB); null while no MIB
+     * (MCC+MNC of the network the phone is on, "26202"; null or empty: the network of the last MIB); null while no MIB
      * of that network has come since, i.e. the SIM isn't camping there. What it names is kept for the carrier unless
      * [keep] is false (in a connection the carrier may change under the cell it started on). Layout: flags (1 PLMN,
      * 2 LAC, 4 cell), the PLMN in BCD as TS 24.008 writes it, the LAC big-endian, the cell identity as u32 LE.

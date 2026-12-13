@@ -1,5 +1,6 @@
 package com.efira.app.modem.asn1
 
+import com.efira.app.modem.ImsVoice
 import com.efira.app.modem.Rat
 import com.efira.app.modem.bwpBlocks
 import com.efira.app.modem.singlePanelPorts
@@ -119,6 +120,10 @@ class MessageFact(val kind: FactKind, vararg val args: String) {
     override fun hashCode(): Int = 31 * kind.hashCode() + args.contentHashCode()
     override fun toString(): String = if (args.isEmpty()) kind.name else "${kind.name}(${args.joinToString()})"
 }
+
+/** Layers named in the ciphering and integrity facts. */
+private const val RRC = "RRC"
+private const val NAS = "NAS"
 
 /** The carrier of a measurement object. */
 private class Carrier(val label: String, val nr: Boolean)
@@ -304,7 +309,7 @@ class MessageFacts {
             "UE Assistance Information" -> assistance(tree, out)
             "Failure Information" -> (tree.find("failureType-r15") ?: tree.find("failureType-r16"))?.value?.let { out += MessageFact(FactKind.LINK_LOST, failureToken(it)) }
             "RRC Connection Reestablishment Request" -> tree.find("reestablishmentCause")?.value?.let { drop(it, out) }
-            "Security Mode Command" -> security(tree.find("cipheringAlgorithm")?.value, tree.find("integrityProtAlgorithm")?.value, out)
+            "Security Mode Command" -> security(RRC, tree.find("cipheringAlgorithm")?.value, tree.find("integrityProtAlgorithm")?.value, out)
             "RRC Connection Release" -> lteRelease(tree, out)
             "RRC Connection Reconfiguration" -> lteReconfiguration(message, tree, out)
             "Mobility From EUTRA Command" -> {
@@ -793,7 +798,8 @@ class MessageFacts {
 
     /**
      * One-line summary of UE Capability Information per RAT: LTE with DL/UL category (highest across release fields),
-     * NR with its release and high-power bands (power class 2, 1.5), EN-DC by name.
+     * NR with its release and high-power bands (power class 2, 1.5), EN-DC by name; "↓1024QAM" after LTE or NR where
+     * some band has it (LTE dl-1024QAM-r15, NR pdsch-1024QAM-FR1-r17 or its two-layer form).
      */
     private fun capabilitySent(tree: AsnNode, out: MutableList<MessageFact>) {
         val parts = ArrayList<String>()
@@ -804,11 +810,13 @@ class MessageFacts {
                     fun most(names: List<String>) = names.mapNotNull { body?.find(it)?.value?.filter(Char::isDigit)?.toIntOrNull() }.maxOrNull()
                     val down = most(CATEGORY_DOWN)
                     val up = most(CATEGORY_UP)
-                    parts += if (down != null) "LTE Cat $down" + (up?.let { "/$it" } ?: "") else "LTE"
+                    val qam = if (body?.find("dl-1024QAM-r15") != null) " ↓1024QAM" else ""
+                    parts += (if (down != null) "LTE Cat $down" + (up?.let { "/$it" } ?: "") else "LTE") + qam
                 }
                 "nr" -> {
-                    parts += "5G" + (body?.find("accessStratumRelease")?.value?.removePrefix("rel")?.toIntOrNull()?.let { " Rel-$it" } ?: "")
                     val bands = body?.find("supportedBandListNR")?.children.orEmpty()
+                    val qam = if (bands.any { it.child("pdsch-1024QAM-FR1-r17") != null || it.child("pdsch-1024QAM-2MIMO-FR1-r17") != null }) " ↓1024QAM" else ""
+                    parts += "5G" + (body?.find("accessStratumRelease")?.value?.removePrefix("rel")?.toIntOrNull()?.let { " Rel-$it" } ?: "") + qam
                     fun powered(field: String, value: String) = bands.filter { it.child(field)?.value == value }.mapNotNull { it.child("bandNR")?.value }.distinct()
                     powered("ue-PowerClass", "pc2").takeIf { it.isNotEmpty() }?.let { list -> parts += "PC2 " + list.joinToString("/") { "n$it" } }
                     powered("ue-PowerClass-v1610", "pc1dot5").takeIf { it.isNotEmpty() }?.let { list -> parts += "PC1.5 " + list.joinToString("/") { "n$it" } }
@@ -933,7 +941,7 @@ class MessageFacts {
             "RRC Resume Request", "RRC Resume Request 1" -> tree.find("resumeCause")?.value?.let { cause(it, out) }
             "RRC Reject" -> out += tree.find("waitTime")?.value?.let { MessageFact(FactKind.REJECTED_WAIT, it) } ?: MessageFact(FactKind.REJECTED)
             "RRC Reestablishment Request" -> tree.find("reestablishmentCause")?.value?.let { drop(it, out) }
-            "Security Mode Command" -> security(tree.find("cipheringAlgorithm")?.value, tree.find("integrityProtAlgorithm")?.value, out)
+            "Security Mode Command" -> security(RRC, tree.find("cipheringAlgorithm")?.value, tree.find("integrityProtAlgorithm")?.value, out)
             "RRC Release" -> nrRelease(tree, out)
             // SA's initial cell configuration: the link as the connection starts.
             "RRC Setup" -> {
@@ -1185,9 +1193,16 @@ class MessageFacts {
                 nrOffered(body, out)
             }
             "Security Mode Command" -> body.child("selectedNasSecurityAlgorithms")?.let { algorithms ->
-                security(algorithms.child("ciphering")?.value?.lowercase(), algorithms.child("integrity")?.value?.lowercase(), out)
+                security(NAS, algorithms.child("ciphering")?.value?.lowercase(), algorithms.child("integrity")?.value?.lowercase(), out)
             }
+            "Uplink NAS Transport", "Downlink NAS Transport" -> body.child("nasMessageContainer")?.let { nestedSms(it, uplink, out) }
         }
+    }
+
+    /** An SMS carried by LTE or 5G NAS (over SGs, over NAS): the facts of its CP message, as on 2G/3G. */
+    private fun nestedSms(container: AsnNode, uplink: Boolean?, out: MutableList<MessageFact>) {
+        if (container.child("protocolDiscriminator")?.value != "short message service") return
+        if (container.child("messageType")?.value?.endsWith("(CP-Data)") == true) gsmNas("CP-Data", container, uplink, out)
     }
 
     /** A default bearer set up by the network: APN, PDN type, AMBR, and any refused address family. */
@@ -1295,13 +1310,14 @@ class MessageFacts {
             0x5B -> identityAsked(value("identityType")?.replace("SUCI", "IMSI"), out)
             0x5D -> body.child("selectedNasSecurityAlgorithms")?.let { algorithms ->
                 cipherByNumber(algorithms.child("ciphering")?.value?.lastOrNull()?.digitToIntOrNull(), out)
-                if (algorithms.child("integrity")?.value?.endsWith("IA0") == true) out += MessageFact(FactKind.NO_INTEGRITY)
+                if (algorithms.child("integrity")?.value?.endsWith("IA0") == true) out += MessageFact(FactKind.NO_INTEGRITY, NAS)
             }
             0x67, 0x68 -> {
                 // Nested session message: its facts, then the transport's DNN and slice.
                 body.child("payloadContainer")?.takeIf { it.children.isNotEmpty() && code(value("payloadContainerType")) == 1 }?.let { inner ->
                     inner.child("messageType")?.value?.removePrefix("0x")?.toIntOrNull(16)?.let { nrSession(it, inner, out) }
                 }
+                body.child("payloadContainer")?.takeIf { code(value("payloadContainerType")) == 2 }?.let { nestedSms(it, type == 0x67, out) }
                 value("dnn")?.let { out += MessageFact(FactKind.DNN, shortApn(it)) }
                 value("sNssai")?.let { out += MessageFact(FactKind.SLICES, it) }
                 // URSP: rules mapping app traffic to slice and DNN.
@@ -1423,13 +1439,13 @@ class MessageFacts {
         if (list.isNotEmpty()) out += MessageFact(FactKind.SLICES, list.joinToString(", "))
     }
 
-    /** 5G-EA0…3, as in LTE: none, SNOW 3G, AES, ZUC. */
+    /** 5G NAS's 5G-EA0…3, as in LTE: none, SNOW 3G, AES, ZUC. */
     private fun cipherByNumber(number: Int?, out: MutableList<MessageFact>) {
         when (number) {
-            0 -> out += MessageFact(FactKind.NO_CIPHERING)
-            1 -> out += MessageFact(FactKind.CIPHERING, "SNOW 3G")
-            2 -> out += MessageFact(FactKind.CIPHERING, "AES")
-            3 -> out += MessageFact(FactKind.CIPHERING, "ZUC")
+            0 -> out += MessageFact(FactKind.NO_CIPHERING, NAS)
+            1 -> out += MessageFact(FactKind.CIPHERING, NAS, "SNOW 3G")
+            2 -> out += MessageFact(FactKind.CIPHERING, NAS, "AES")
+            3 -> out += MessageFact(FactKind.CIPHERING, NAS, "ZUC")
         }
     }
 
@@ -1492,7 +1508,7 @@ class MessageFacts {
                 }
             }
             "Ciphering Mode Command" -> value("cipherModeSetting")?.let { setting ->
-                out += if (setting == "no ciphering") MessageFact(FactKind.NO_CIPHERING) else MessageFact(FactKind.CIPHERING, setting.substringAfterLast(", "))
+                out += if (setting == "no ciphering") MessageFact(FactKind.NO_CIPHERING, "RR") else MessageFact(FactKind.CIPHERING, "RR", setting.substringAfterLast(", "))
             }
             "Assignment Command", "Channel Mode Modify" -> value("channelMode")?.let { gsmCodec(it, out) }
             "Handover Command" -> {
@@ -1611,7 +1627,8 @@ class MessageFacts {
             "Routing Area Update Request" -> out += MessageFact(if (code(value("updateType")) == 3) FactKind.TAU_PERIODIC else FactKind.TAU_NEW_AREA)
             "Detach Request" -> out += MessageFact(if (uplink == false) FactKind.DEREGISTERED_BY_NETWORK else FactKind.DEREGISTER)
             "Authentication and Ciphering Request" -> value("cipheringAlgorithm")?.let { algorithm ->
-                out += if (code(algorithm) == 0) MessageFact(FactKind.NO_CIPHERING) else MessageFact(FactKind.CIPHERING, words(algorithm))
+                // GEA ciphers LLC, below GMM.
+                out += if (code(algorithm) == 0) MessageFact(FactKind.NO_CIPHERING, "GPRS") else MessageFact(FactKind.CIPHERING, "GPRS", words(algorithm))
             }
             "Activate PDP Context Request" -> value("accessPointName")?.let { out += MessageFact(FactKind.APN, shortApn(it)) }
             "Activate PDP Context Accept" -> {
@@ -1655,9 +1672,9 @@ class MessageFacts {
             "Security Mode Command" -> {
                 // CipheringModeCommand's startRestart: the algorithm ciphering (re)starts with.
                 when (tree.find("cipheringModeCommand")?.find("startRestart")?.value) {
-                    "uea0" -> out += MessageFact(FactKind.NO_CIPHERING)
-                    "uea1" -> out += MessageFact(FactKind.CIPHERING, "KASUMI")
-                    "uea2" -> out += MessageFact(FactKind.CIPHERING, "SNOW 3G")
+                    "uea0" -> out += MessageFact(FactKind.NO_CIPHERING, RRC)
+                    "uea1" -> out += MessageFact(FactKind.CIPHERING, RRC, "KASUMI")
+                    "uea2" -> out += MessageFact(FactKind.CIPHERING, RRC, "SNOW 3G")
                 }
             }
             "Cell Update" -> when (value("cellUpdateCause")) {
@@ -1894,14 +1911,11 @@ class MessageFacts {
         Regex("<ussd-string>([^<]*)</ussd-string>").find(text)?.groupValues?.get(1)?.trim()?.replace(Regex("\\s+"), " ")?.take(60)?.ifEmpty { null }
 
     /** The phone's access network as reported to IMS (P-Access-Network-Info, TS 24.229). */
-    private fun access(sip: SipText): MessageFact? {
-        val info = sip.header("P-Access-Network-Info")?.uppercase() ?: return null
-        return when {
-            info.startsWith("3GPP-NR") -> MessageFact(FactKind.VIA_NR)
-            info.startsWith("3GPP-E-UTRAN") -> MessageFact(FactKind.VIA_LTE)
-            info.startsWith("IEEE-802.11") -> MessageFact(FactKind.VIA_WIFI)
-            else -> null
-        }
+    private fun access(sip: SipText): MessageFact? = when (sip.access) {
+        ImsVoice.NR -> MessageFact(FactKind.VIA_NR)
+        ImsVoice.LTE -> MessageFact(FactKind.VIA_LTE)
+        ImsVoice.WIFI -> MessageFact(FactKind.VIA_WIFI)
+        else -> null
     }
 
     /**
@@ -2060,15 +2074,18 @@ class MessageFacts {
         )
     }
 
-    /** eea0…eea3 / nea0…nea3 and eia0…eia3 / nia0…nia3 as RRC and NAS name them (NAS "EEA2" lowercased). */
-    private fun security(ciphering: String?, integrity: String?, out: MutableList<MessageFact>) {
+    /**
+     * eea0…eea3 / nea0…nea3 and eia0…eia3 / nia0…nia3 as RRC and NAS name them (NAS "EEA2" lowercased). [layer] goes
+     * into the fact: an attach shows both commands with the same algorithm, RRC's for the radio link, NAS's end to end.
+     */
+    private fun security(layer: String, ciphering: String?, integrity: String?, out: MutableList<MessageFact>) {
         when (ciphering?.take(4)?.lastOrNull()) {
-            '0' -> out += MessageFact(FactKind.NO_CIPHERING)
-            '1' -> out += MessageFact(FactKind.CIPHERING, "SNOW 3G")
-            '2' -> out += MessageFact(FactKind.CIPHERING, "AES")
-            '3' -> out += MessageFact(FactKind.CIPHERING, "ZUC")
+            '0' -> out += MessageFact(FactKind.NO_CIPHERING, layer)
+            '1' -> out += MessageFact(FactKind.CIPHERING, layer, "SNOW 3G")
+            '2' -> out += MessageFact(FactKind.CIPHERING, layer, "AES")
+            '3' -> out += MessageFact(FactKind.CIPHERING, layer, "ZUC")
         }
-        if (integrity?.take(4)?.lastOrNull() == '0') out += MessageFact(FactKind.NO_INTEGRITY)
+        if (integrity?.take(4)?.lastOrNull() == '0') out += MessageFact(FactKind.NO_INTEGRITY, layer)
     }
 
     private fun scgFailure(value: String, out: MutableList<MessageFact>) {
@@ -2397,7 +2414,7 @@ class MessageFacts {
             "Detach Request", "PDN Connectivity Reject", "PDN Disconnect Reject", "Bearer Resource Allocation Reject",
             "Bearer Resource Modification Reject", "Activate Default EPS Bearer Context Reject", "Activate Dedicated EPS Bearer Context Reject",
             "Modify EPS Bearer Context Reject", "Deactivate EPS Bearer Context Request", "Modify EPS Bearer Context Request",
-            "PDN Connectivity Request", "ESM Information Response",
+            "PDN Connectivity Request", "ESM Information Response", "Uplink NAS Transport", "Downlink NAS Transport",
         )
         private val GSM_RR = setOf(
             "System Information Type 3", "System Information Type 6", "Channel Request", "Immediate Assignment Reject", "Channel Release",

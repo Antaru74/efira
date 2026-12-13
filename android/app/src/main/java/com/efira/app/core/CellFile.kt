@@ -143,7 +143,7 @@ object CellFileParser {
         return if (isClf(first)) parseClf(lines, network) else parseCsv(lines, network)
     }
 
-    /** UTF-8 if valid, else Windows-1251 (Excel CSV on a Ukrainian Windows). */
+    /** UTF-8 if valid, else Windows-1251 (Excel CSV on a Cyrillic Windows). */
     fun decode(bytes: ByteArray): String = try {
         Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
             .decode(ByteBuffer.wrap(bytes)).toString()
