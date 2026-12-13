@@ -366,17 +366,15 @@ object MtkSignal {
         val at = SIP_LINE.find(text)?.range?.first ?: return null
         val told = if (at >= 2) u16(body, at - 2) else 0
         val end = if (told in 16..(body.size - at)) at + told else body.size
-        var last = end
-        while (last > at && body[last - 1].toInt() == 0) last--
-        return byteArrayOf(1, body[1]) + body.copyOfRange(at, last)
+        return byteArrayOf(1, body[1]) + com.efira.app.modem.SipText.exact(body.copyOfRange(at, end))
     }
 
     private fun sip(raw: QcLogRaw): L3Message? {
         if (raw.payload.size < 18 || u8(raw.payload, 0) != 1) return null
-        val text = String(raw.payload, 2, raw.payload.size - 2, Charsets.UTF_8)
-        val sip = com.efira.app.modem.SipText(text)
+        val bytes = com.efira.app.modem.SipText.exact(raw.payload.copyOfRange(2, raw.payload.size))
+        val sip = com.efira.app.modem.SipText(String(bytes, Charsets.UTF_8))
         val detail = if (sip.method == null) sip.cseqMethod else null
-        return L3Message(raw.number, raw.at, raw.sim, L3Layer.SIP, u8(raw.payload, 1) == 0, null, sip.name, detail, null, null, text.toByteArray(Charsets.UTF_8))
+        return L3Message(raw.number, raw.at, raw.sim, L3Layer.SIP, u8(raw.payload, 1) == 0, null, sip.name, detail, null, null, bytes)
     }
 
     /** Bytes a log keeps before the message itself (the OTA header). */

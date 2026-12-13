@@ -222,7 +222,7 @@ class NasNrTest {
     @Test
     fun aMappedBearersQosTftAndExtendedAmbrRead() {
         // A voice bearer mapped to LTE (made-up addresses and ports): QCI 1 at 53 kbps each way, one UDP filter for
-        // the call, APN-AMBR above 65280 Mbps, RQ timer off.
+        // the call, an extended APN-AMBR, RQ timer off.
         val command = nr(
             "2e 05 08 cb 56 e0 75 0033 70 0030 43 01 05 01 35353535 03 1e" +
                 " 21 31 01 1a 3011 21 20010db8000000000000000000000001 80 501f90 40c35a" +

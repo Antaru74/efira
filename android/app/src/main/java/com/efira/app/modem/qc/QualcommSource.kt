@@ -998,7 +998,7 @@ class QualcommSource(
 
     private companion object {
         /** modemd/efira-diagd.c HELPER_VERSION, bumped on every change; a running helper with another is replaced. */
-        const val DIAG_HELPER_VERSION = "efira-83"
+        const val DIAG_HELPER_VERSION = "efira-84"
 
         /** Max bytes the helper reads from a file in one reply, and takes in one request (modemd/diag_efs.h). */
         const val READ_PIECE = 65_536

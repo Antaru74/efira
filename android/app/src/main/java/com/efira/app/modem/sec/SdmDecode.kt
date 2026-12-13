@@ -431,12 +431,13 @@ object SdmDecode {
      */
     private fun sip(raw: QcLogRaw, uplink: Boolean): ModemLog? {
         if (raw.payload.size < 8) return null
-        val text = String(raw.payload, 7, raw.payload.size - 7, Charsets.UTF_8).trimEnd('\u0000')
+        val bytes = com.efira.app.modem.SipText.exact(raw.payload.copyOfRange(7, raw.payload.size))
+        val text = String(bytes, Charsets.UTF_8)
         if (text.isBlank()) return null
         val sip = com.efira.app.modem.SipText(text)
         if (!sip.firstLine.startsWith("SIP/") && !sip.firstLine.endsWith(" SIP/2.0")) return null
         val detail = if (sip.method == null) sip.cseqMethod else null
-        return L3Message(raw.number, raw.at, raw.sim, L3Layer.SIP, uplink, null, sip.name, detail, null, null, text.toByteArray(Charsets.UTF_8))
+        return L3Message(raw.number, raw.at, raw.sim, L3Layer.SIP, uplink, null, sip.name, detail, null, null, bytes)
     }
 
     // ── NR random access cell ─────────────────────────────────────────────

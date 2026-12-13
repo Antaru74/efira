@@ -56,10 +56,9 @@ internal fun RawDiagAllDialog(onRecord: () -> Unit, onDismiss: () -> Unit, media
             val lines = if (mediatek) {
                 listOf(R.string.set_raw_diag_all_size_mtk, R.string.set_raw_diag_all_phone, R.string.set_raw_diag_all_short)
             } else {
-                // Qualcomm's everything goes through the modem's memory-device session (modemd/diag_raw.h), which one
-                // reader holds at a time.
+                // Over DCI, Qualcomm's everything can restart a modem (modemd/diag_raw.h); memory-device mode avoids it.
                 listOf(
-                    R.string.set_raw_diag_all_size, R.string.set_raw_diag_all_drops, R.string.set_raw_diag_all_session,
+                    R.string.set_raw_diag_all_size, R.string.set_raw_diag_all_drops, R.string.set_raw_diag_all_dci,
                     R.string.set_raw_diag_all_phone, R.string.set_raw_diag_all_short,
                 )
             }

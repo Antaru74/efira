@@ -206,15 +206,12 @@ internal object Nas5g {
 
     /**
      * Formats a session AMBR like the LTE sessions: "4000 Mbps", "1.024 Mbps", "384 Kbps". The unit (TS 24.501
-     * 9.11.4.14) is 1 Kbps × 4ⁿ in five steps per scale (Kbps, Mbps, Gbps, Tbps, Pbps); 1000 Kbps and above is
-     * written in Mbps.
+     * 9.11.4.14) is 1 Kbps × 4ⁿ in five steps per scale (Kbps, Mbps, Gbps, Tbps, Pbps).
      */
     fun rate(unit: Int, value: Int): String? {
         if (unit !in 1..25 || value <= 0) return null
-        val scale = (unit - 1) / 5
-        var amount = value.toLong() * (1L shl (2 * ((unit - 1) % 5)))
-        if (scale == 0) return if (amount >= 1000) "${amount / 1000.0} Mbps".replace(".0 ", " ") else "$amount Kbps"
-        repeat(scale - 1) { amount *= 1000 }
-        return "$amount Mbps"
+        var kbps = value.toDouble() * (1L shl (2 * ((unit - 1) % 5)))
+        repeat((unit - 1) / 5) { kbps *= 1000 }
+        return com.efira.app.modem.asn1.NasLte.rate(kbps)
     }
 }

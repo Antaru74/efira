@@ -71,6 +71,7 @@ class NrSessionsTest {
         assertEquals("1 Mbps", Nas5g.rate(1, 1000))
         assertEquals("1.024 Mbps", Nas5g.rate(5, 4))
         assertEquals("4000 Mbps", Nas5g.rate(12, 1))
+        assertEquals("4.295 Tbps", Nas5g.rate(10, 16777))
         assertEquals("10 Mbps", Nas5g.rate(6, 10))
         assertNull(Nas5g.rate(0, 5))
     }

@@ -17,8 +17,8 @@ import com.efira.app.modem.qc.L3
 
 /**
  * 2G/3G NAS (TS 24.008) decoder using NasLte's tables, walker and values: GMM, SM, MM and CC, each message's mandatory
- * IEs in spec order, then optional IEs by IEI. For SMS (TS 24.011) the CP and RP headers are decoded and the TPDU left
- * as bytes; for supplementary services (TS 24.080) only the header. Unknown messages or IEs are shown as bytes and
+ * IEs in spec order, then optional IEs by IEI. For SMS (TS 24.011) the CP and RP headers and the TPDU (TS 23.040) are
+ * decoded; for supplementary services (TS 24.080) only the header. Unknown messages or IEs are shown as bytes and
  * never stop the rest.
  */
 internal object NasGsm {
@@ -392,7 +392,7 @@ internal object NasGsm {
 
     /**
      * The RP message inside CP-DATA (TS 24.011 §7.3): type (which also gives the direction), message reference, then
-     * its IEs. The TPDU is not decoded.
+     * its IEs, the TPDU decoded for that direction ([SmsTpdu]).
      */
     private fun relayMessage(name: String, b: ByteArray): AsnNode = relay(name, b, null)
 
@@ -400,7 +400,7 @@ internal object NasGsm {
         if (b.size < 2) return raw(name, b)
         val type = u8(b, 0) and 0x07
         val parts = arrayListOf(leaf("rpMessageType", half(RELAY_TYPES)(type)), leaf("rpMessageReference", u8(b, 1).toString()))
-        body(parts, b, 2, RELAY.getOrNull(type shr 1), trace)
+        body(parts, b, 2, (if (type and 1 == 0) RELAY_FROM_PHONE else RELAY_TO_PHONE).getOrNull(type shr 1), trace)
         return AsnNode(name, null, parts)
     }
 
@@ -883,7 +883,6 @@ internal object NasGsm {
         0x10 to Message(listOf(Element("cpCause", Form.V, 1, cause(CP_CAUSES)))),
     )
 
-    private val transferPdu = Element("tpdu", Form.TLV)
 
     /**
      * An SMS carried by LTE or 5G NAS (TS 24.301 §9.9.3.22, TS 24.501 §9.11.3.39: CP-DATA, CP-ACK or CP-ERROR), decoded
@@ -892,13 +891,22 @@ internal object NasGsm {
     internal fun sms(name: String, b: ByteArray): AsnNode? =
         if (b.size >= 2 && u8(b, 0) and 0x0F == 9) decode(b, null)?.let { AsnNode(name, null, it.children) } else null
 
-    /** RP layer by type without the direction bit (§7.3): RP-DATA, RP-ACK, RP-ERROR, RP-SMMA. */
-    private val RELAY = listOf(
-        Message(listOf(Element("rpOriginatorAddress", Form.LV, show = ::bcdNumber), Element("rpDestinationAddress", Form.LV, show = ::bcdNumber), Element("tpdu", Form.LV))),
-        Message(emptyList(), mapOf(0x41 to transferPdu)),
-        Message(listOf(Element("rpCause", Form.LV, show = { name, b -> leaf(name, named(RP_CAUSES, u8(b, 0) and 0x7F)) })), mapOf(0x41 to transferPdu)),
-        NOTHING,
-    )
+    /**
+     * RP layer by type without the direction bit (§7.3): RP-DATA, RP-ACK, RP-ERROR, RP-SMMA. The TPDU's type bits
+     * depend on the direction, and a report carries a failure cause only in RP-ERROR (TS 23.040 §9.2.2.1a, §9.2.2.2a).
+     */
+    private fun relayLayouts(fromPhone: Boolean): List<Message> {
+        fun unit(form: Form, error: Boolean) = Element("tpdu", form, show = { name, b -> SmsTpdu.decode(name, b, fromPhone, error) })
+        return listOf(
+            Message(listOf(Element("rpOriginatorAddress", Form.LV, show = ::bcdNumber), Element("rpDestinationAddress", Form.LV, show = ::bcdNumber), unit(Form.LV, error = false))),
+            Message(emptyList(), mapOf(0x41 to unit(Form.TLV, error = false))),
+            Message(listOf(Element("rpCause", Form.LV, show = { name, b -> leaf(name, named(RP_CAUSES, u8(b, 0) and 0x7F)) })), mapOf(0x41 to unit(Form.TLV, error = true))),
+            NOTHING,
+        )
+    }
+
+    private val RELAY_FROM_PHONE = relayLayouts(fromPhone = true)
+    private val RELAY_TO_PHONE = relayLayouts(fromPhone = false)
 
     // ── Message ───────────────────────────────────────────────────────────
 

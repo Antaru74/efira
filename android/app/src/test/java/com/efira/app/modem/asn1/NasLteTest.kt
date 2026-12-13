@@ -42,7 +42,7 @@ class NasLteTest {
         assertEquals("0x01 (CP-Data)", submit.find("messageType")!!.value)
         assertEquals("0 (RP-DATA, MS to network)", submit.find("rpMessageType")!!.value)
         assertEquals("1234567890", submit.find("rpDestinationAddress")!!.find("digits")!!.value)
-        assertEquals("010f038188f8000004d4f29c0e", submit.find("tpdu")!!.value)
+        assertEquals("Test", submit.find("tpdu")!!.find("text")!!.value)
         val error = Nas.lte(bytes("07 62 07  b9 01 04 05 19 01 15"), uplink = false)!!.find("nasMessageContainer")!!
         assertEquals("5 (RP-ERROR, network to MS)", error.find("rpMessageType")!!.value)
         assertEquals("21 (short message transfer rejected)", error.find("rpCause")!!.value)

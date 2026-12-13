@@ -2,6 +2,7 @@ package com.efira.app.modem
 
 import com.efira.app.modem.asn1.AsnNode
 import com.efira.app.modem.asn1.Nas
+import com.efira.app.modem.asn1.NasLte
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
 
@@ -188,14 +189,14 @@ class SessionTracker {
         fun part(name: String) = tree.children.firstOrNull { it.name == name }
         val identity = part("epsBearerIdentity")?.value?.toIntOrNull() ?: return false
         val known = state.bearers[identity]
-        val ambr = part("apnAmbr")
+        val ambr = NasLte.apnAmbr(tree)
         when (part("messageType")?.value) {
             "0xc1" -> {
                 val address = part("pdnAddress")
                 state.bearers[identity] = Bearer(
                     identity, default = true, linked = null, qci = part("epsQos")?.find("qci")?.value, apn = part("accessPointName")?.value,
                     ipv4 = address?.find("ipv4")?.value, ipv6 = address?.find("ipv6InterfaceIdentifier")?.value,
-                    ambrDown = ambr?.find("downlink")?.value, ambrUp = ambr?.find("uplink")?.value,
+                    ambrDown = ambr?.first, ambrUp = ambr?.second,
                     pcscf = (Pco.pcscf(part("protocolConfigurationOptions")) + Pco.pcscf(part("extendedProtocolConfigurationOptions"))).distinct(),
                 )
             }
@@ -207,7 +208,7 @@ class SessionTracker {
                 if (known == null) return false
                 state.bearers[identity] = Bearer(
                     identity, known.default, known.linked, part("newEpsQos")?.find("qci")?.value ?: known.qci, known.apn, known.ipv4, known.ipv6,
-                    ambr?.find("downlink")?.value ?: known.ambrDown, ambr?.find("uplink")?.value ?: known.ambrUp, known.pcscf,
+                    ambr?.first ?: known.ambrDown, ambr?.second ?: known.ambrUp, known.pcscf,
                 )
             }
             "0xcd" -> if (state.bearers.remove(identity) == null) return false

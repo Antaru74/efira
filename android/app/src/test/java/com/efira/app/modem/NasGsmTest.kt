@@ -462,7 +462,7 @@ class NasGsmTest {
         assertEquals("1 (international)", centre.at("typeOfNumber"))
         assertEquals("1 (ISDN/telephony)", centre.at("numberingPlan"))
         assertEquals("0123456789", centre.at("digits"))
-        assertEquals("0102030405", relay.at("tpdu"))
+        assertEquals("1 (SMS-SUBMIT)", relay.find("tpdu")!!.at("tpMessageType"))
 
         val acknowledged = decode("89 01  02  03 2a", uplink = false)
         assertEquals("3 (RP-ACK, network to MS)", acknowledged.at("rpMessageType"))

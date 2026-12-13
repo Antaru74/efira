@@ -17,7 +17,6 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.unit.Density
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -399,24 +398,16 @@ internal fun Spinner(color: Color, size: Dp = 14.dp) {
 
 // ───────────────────────────── Segmented control ─────────────────────────────
 
-internal class Segment<T>(
-    val value: T,
-    val label: String,
-    @DrawableRes val icon: Int? = null,
-    val mark: (@Composable (Color) -> Unit)? = null,
-    val enabled: Boolean = true,
-)
+internal class Segment<T>(val value: T, val label: String, @DrawableRes val icon: Int? = null, val mark: (@Composable (Color) -> Unit)? = null)
 
 /**
  * Segmented control at full width: each segment gets its label's
- * width plus an equal share of the rest. The selection pill slides to the picked segment ([SEGMENT_SLIDE]). A segment
- * that isn't [Segment.enabled] fades and takes no picks; so does the whole control without [enabled].
+ * width plus an equal share of the rest. The selection pill slides to the picked segment ([SEGMENT_SLIDE]).
  */
 @Composable
 internal fun <T> Segmented(options: List<Segment<T>>, value: T, onChange: (T) -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
     val colors = appColors
     val shape = RoundedCornerShape(9.dp)
-    val whole by animateFloatAsState(if (enabled) 1f else 0.5f, tween(SEGMENT_MS), label = "segmented-enabled")
     // Segment positions (x, width). The pill isn't drawn before the first layout, snaps there, then slides on changes.
     val placed = remember { mutableStateMapOf<Int, Pair<Int, Int>>() }
     // A pick moves the pill at once and reaches [onChange] only after the slide: what it changes (the theme, the page
@@ -461,16 +452,15 @@ internal fun <T> Segmented(options: List<Segment<T>>, value: T, onChange: (T) ->
             for ((index, option) in options.withIndex()) {
                 val selected = index == chosen
                 val tint by animateColorAsState(if (selected) colors.foreground else colors.mutedForeground, tween(SEGMENT_MS), label = "segment")
-                val shown by animateFloatAsState(if (option.enabled) 1f else 0.4f, tween(SEGMENT_MS), label = "segment-enabled")
                 Box(
                     Modifier
                         .fillMaxHeight()
                         .onPlaced { placed[index] = it.positionInParent().x.roundToInt() to it.size.width }
-                        .pressable({ if (!selected) leading = Pick(option.value) }, enabled && option.enabled, shape, pressedScale = 0.97f)
+                        .pressable({ if (!selected) leading = Pick(option.value) }, enabled, shape, pressedScale = 0.97f)
                         .padding(horizontal = 10.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Row(Modifier.graphicsLayer { alpha = shown }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (option.icon != null) AppIcon(option.icon, tint = tint, size = 14.dp) else option.mark?.invoke(tint)
                         Text(
                             option.label,
@@ -487,7 +477,7 @@ internal fun <T> Segmented(options: List<Segment<T>>, value: T, onChange: (T) ->
         modifier = modifier
             .fillMaxWidth()
             .height(36.dp)
-            .graphicsLayer { alpha = whole }
+            .graphicsLayer { alpha = if (enabled) 1f else 0.5f }
             .background(colors.muted, RoundedCornerShape(12.dp))
             .padding(3.dp),
     ) { measurables, constraints ->

@@ -118,20 +118,17 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
 
                 // Qualcomm with root: DIAG over DCI (coexists with other diagnostic apps) or memory-device mode; a
                 // change restarts the helper. Raw diagnostics in logs are off by default: logs grow many times larger.
-                // While they are on, the helper reads through a memory-device session whatever is chosen
-                // (modemd/diag_raw.h): the choice shows that and DCI takes no pick; the stored choice stays.
                 if (qualcomm || shannon || mediatek) {
                     SettingsGroup(stringResource(R.string.nav_section_modem)) {
                         if (qualcomm) {
                             StackedRow(stringResource(R.string.set_diag_mode), plain(stringResource(R.string.set_diag_mode_hint))) {
-                                val rawOn = rawDiag != com.efira.app.core.RawDiag.OFF
                                 Segmented(
                                     listOf(
-                                        Segment(false, stringResource(R.string.set_diag_dci), enabled = !rawOn),
+                                        Segment(false, stringResource(R.string.set_diag_dci)),
                                         Segment(true, stringResource(R.string.set_diag_memory_device)),
                                     ),
-                                    diagMemoryDevice || rawOn,
-                                    { if (!rawOn) settings.modemDiagMemoryDevice.set(it) },
+                                    diagMemoryDevice,
+                                    { settings.modemDiagMemoryDevice.set(it) },
                                 )
                             }
                         }

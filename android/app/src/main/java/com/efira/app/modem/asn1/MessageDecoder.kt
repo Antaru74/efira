@@ -1,5 +1,6 @@
 package com.efira.app.modem.asn1
 
+import com.efira.app.modem.SipText
 import com.efira.app.modem.qc.L3
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
@@ -49,10 +50,7 @@ class MessageDecoder(private val open: (String) -> InputStream) {
             L3Layer.NR_RRC -> (message.asnType?.let { nr.decode(it, message.pdu) } ?: nrPiece(message.pdu))?.let { expand(it, nrSide = true) }
             L3Layer.LTE_EMM, L3Layer.LTE_ESM -> Nas.lte(message.pdu, message.uplink)
             L3Layer.NR_MM, L3Layer.NR_SM -> Nas.nr(message.pdu)
-            // SIP is text: start line, headers and SDP, one node per line.
-            L3Layer.SIP -> String(message.pdu, Charsets.UTF_8).split("\r\n", "\n").filter { it.isNotBlank() }.let { lines ->
-                AsnNode(lines.firstOrNull() ?: "SIP", null, lines.drop(1).map { AsnNode(it, null, emptyList()) })
-            }
+            L3Layer.SIP -> sip(message.pdu)
             // 2G: RR and packet-channel RLC/MAC control messages, by octets and CSN.1 bits.
             L3Layer.GSM_RR -> GsmRrTree.decode(message.pdu, message.channel, message.uplink)
             L3Layer.GSM_RMAC -> RlcMacTree.decode(message.pdu, message.uplink == true)
@@ -64,6 +62,24 @@ class MessageDecoder(private val open: (String) -> InputStream) {
         }
     } catch (_: AsnFailure) {
         null
+    }
+
+    /**
+     * SIP is text: start line, headers and a text body (SDP, XML), one node per line. An SMS body (TS 24.341, binary)
+     * is its RP message, decoded as in CP-DATA.
+     */
+    private fun sip(pdu: ByteArray): AsnNode {
+        fun lines(text: String) = text.split("\r\n", "\n").filter { it.isNotBlank() }.map { AsnNode(it, null, emptyList()) }
+        val at = SipText.bodyAt(pdu)
+        val head = String(pdu, 0, if (at >= 0) at else pdu.size, Charsets.UTF_8)
+        val sms = at in 0 until pdu.size && SipText.carriesSms(head)
+        val body = when {
+            at < 0 || at >= pdu.size -> emptyList()
+            sms -> listOf(NasGsm.relay("rpMessage", pdu.copyOfRange(at, pdu.size), null))
+            else -> lines(String(pdu, at, pdu.size - at, Charsets.UTF_8))
+        }
+        val all = lines(head) + body
+        return AsnNode(all.firstOrNull()?.name ?: "SIP", null, all.drop(1))
     }
 
     /** The 25.331 type of a 3G RRC message: its channel's message, or the block the modem named ("SysInfoType 3"). */

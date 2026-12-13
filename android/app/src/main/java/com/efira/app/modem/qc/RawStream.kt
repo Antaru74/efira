@@ -10,8 +10,8 @@ import org.json.JSONObject
  * whole ring, or [ROUND_MS] per round); each reply becomes a [DiagRecord] as is. When turned off, the helper is told
  * once (it re-subscribes to the modem's usual logs); without polls it would also stop by itself after a while. Losses
  * in the helper's ring or the kernel go into the log's journal, so the log records its gaps, and so does the level the
- * helper actually gives: a Qualcomm helper records everything only through the modem's logging session, and gives the
- * standard set while it can't have one ("md") or after the modem restarted under everything ("most").
+ * helper actually gives: the Qualcomm helper gives the standard set after the modem restarted under everything
+ * ("most").
  */
 internal class RawStream(private val source: Int) {
     private var since = 0L
@@ -41,9 +41,7 @@ internal class RawStream(private val source: Int) {
             }
             val now = line.optInt("level")
             if (now != level) {
-                val md = line.optString("md")
-                val why = if (md.isEmpty() || md == "starting") "" else " (everything needs the modem's logging session: $md)"
-                ModemJournal.add((if (on) "Raw DIAG: level $now" else "Raw DIAG: on, level $now") + why)
+                ModemJournal.add(if (on) "Raw DIAG: level $now" else "Raw DIAG: on, level $now")
                 level = now
             }
             on = true

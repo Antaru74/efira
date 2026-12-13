@@ -459,11 +459,12 @@ object L3 {
         val length = (p[6].toInt() and 0xFF) or ((p[7].toInt() and 0xFF) shl 8)
         val start = 16 + callIdLength
         if (start >= p.size) return null
-        val text = String(p, start, minOf(length, p.size - start), Charsets.UTF_8).trimEnd('\u0000')
+        val bytes = com.efira.app.modem.SipText.exact(p.copyOfRange(start, start + minOf(length, p.size - start)))
+        val text = String(bytes, Charsets.UTF_8)
         if (text.isBlank()) return null
         val sip = com.efira.app.modem.SipText(text)
         val detail = if (sip.method == null) sip.cseqMethod else null
-        return L3Message(number, at, sim, L3Layer.SIP, p[1].toInt() == 1, null, sip.name, detail, null, null, text.toByteArray(Charsets.UTF_8))
+        return L3Message(number, at, sim, L3Layer.SIP, p[1].toInt() == 1, null, sip.name, detail, null, null, bytes)
     }
 
     // ── LTE RRC (0xB0C0) and NR RRC (0xB821): the logs' headers ───────────

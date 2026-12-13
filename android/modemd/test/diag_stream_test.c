@@ -1,7 +1,6 @@
 /*
- * diag_stream_test.c: the DIAG helper's raw stream (diag_raw.h): the ring, its "diag" answers, level 1's extra
- * subscription over DCI, both levels in memory-device masks (level 2 never over DCI: test/stream_level_test.c), and
- * switching off when the app stops asking. Runs on the computer:
+ * diag_stream_test.c: the DIAG helper's raw stream (diag_raw.h): the ring, its "diag" answers, each level's extra
+ * subscription over DCI and in memory-device masks, and switching off when the app stops asking. Runs on the computer:
  *   cc -w -I android/modemd/test/host -o /tmp/diag_stream_test android/modemd/test/diag_stream_test.c -lm && /tmp/diag_stream_test
  */
 #include <sys/socket.h>
@@ -35,6 +34,31 @@ static int events_cfg(int client, int on, int *ids, int n) {
     (void)client; (void)ids;
     if (on) events_on += n; else events_off += n;
     return DCI_NO_ERROR;
+}
+
+/* Answers 0x73 operation 1 (last log item per equipment id) and 0x81 (event count). */
+static int dci_answer(int client, unsigned char *req, int n, unsigned char *buf, int size, void (*done)(unsigned char *, int, void *), void *data) {
+    (void)client; (void)n; (void)buf; (void)size;
+    unsigned char rsp[12 + 64];
+    memset(rsp, 0, sizeof rsp);
+    if (req[0] == 0x73) {
+        rsp[0] = 0x73;
+        rsp[4] = 1;
+        uint32_t last[16] = { [0xB] = 0x9FF, [0x5] = 0x2FF, [0x1] = 0xA00 };
+        memcpy(rsp + 12, last, sizeof last);
+        done(rsp, sizeof rsp, data);
+    } else if (req[0] == 0x81) {
+        rsp[0] = 0x81;
+        rsp[4] = 0x10; rsp[5] = 0x0D;        /* 3344 events */
+        done(rsp, 6, data);
+    }
+    return DCI_NO_ERROR;
+}
+
+/* A modem that answers no command (over DCI the kernel keeps the masks). */
+static int dci_silent(int client, unsigned char *req, int n, unsigned char *buf, int size, void (*done)(unsigned char *, int, void *), void *data) {
+    (void)client; (void)req; (void)n; (void)buf; (void)size; (void)done; (void)data;
+    return 1000;
 }
 
 /* Sends one "diag" request; keeps the answer's JSON line and its bytes. */
@@ -83,17 +107,18 @@ int main(void) {
     for (int i = 1; i < N_STANDARD_EVENTS; i++) if (STANDARD_EVENTS[i] <= STANDARD_EVENTS[i - 1]) sorted = 0;
     check(sorted && N_STANDARD_CODES == 412 && N_STANDARD_EVENTS == 452, "level 1's lists: 412 codes, 452 events, ascending");
 
-    diag.logs = logs_cfg; diag.events = events_cfg;
+    diag.logs = logs_cfg; diag.events = events_cfg; dci_send = dci_answer;
     sources[SOC].client = 5; sources[SOC].open = 1; sources[SOC].events = 1;
 
     a_log(0xB193, 40, 1, 1);
     check(stream_ring == NULL && stream_seq == 0, "off: nothing kept, no ring");
 
     /* Level 1: its fixed codes and events on top of the helper's own. */
-    int own = 0, own_events = 0;
+    int own = 0, own_events = 0, own_below = 0;
     for (int i = 0; i < N_STANDARD_CODES; i++) if (in_codes(STANDARD_CODES[i]) >= 0) own++;
-    /* The helper's own events within level 1 (3475 is not). */
+    /* The helper's own events within level 1 (3475 is not) and below the fake modem's 3344. */
     for (int i = 0; i < N_STANDARD_EVENTS; i++) if (in_events(STANDARD_EVENTS[i])) own_events++;
+    for (int i = 0; i < NEVENTS; i++) if (EVENT_IDS[i] < 3344) own_below++;
     ask("{\"cmd\":\"diag\",\"since\":0}");
     check(key("level") == 1 && key("bytes") == 0 && key("last") == 0, "the first ask: level 1, nothing yet");
     check(codes_on == N_STANDARD_CODES - own && events_on == N_STANDARD_EVENTS - own_events && calls_most <= STREAM_BATCH,
@@ -149,30 +174,26 @@ int main(void) {
     stream_shared->level = stream_level;
     check(md_extra(0xB0E0) && !md_extra(0xB0E8) && md_extra_last(0xD) == 0x11D, "MD masks: level 1's codes");
 
-    /* Level 2 asked where the modem is read over DCI and no memory-device session can be had (none here): level 1. */
+    /* Level 2: everything the modem says it has. */
     codes_on = codes_off = events_on = events_off = 0;
     ask("{\"cmd\":\"diag\",\"since\":0,\"all\":true}");
-    check(key("level") == 1 && strstr(line, "\"md\":") && codes_on == 0 && codes_off == 0 && stream_shared->level == 1,
-          "level 2 without a session: level 1, level 1's extras left as they are");
+    check(key("level") == 2, "level 2 when asked");
+    int ranged = 0;
+    for (int i = 0; i < NCODES; i++) {
+        int e = CODES[i] >> 12, item = CODES[i] & 0xFFF;
+        if ((e == 0xB && item <= 0x9FF) || (e == 0x5 && item <= 0x2FF) || (e == 0x1 && item <= 0xA00)) ranged++;
+    }
+    check(codes_off == N_STANDARD_CODES - own && codes_on == 0xA00 + 0x300 + 0xA01 - ranged, "level 2: level 1's extras out, the modem's whole ranges in");
+    check(n_extra_events == 3344 - own_below && events_on == n_extra_events, "level 2: every event it has a bit for");
+    check(md_extra(0x52F0) && md_extra(0x1A00) && !md_extra(0x1A01) && !md_extra(0xC000) && md_extra_last(0xB) == 0x9FF, "MD masks: the modem's ranges");
 
-    /* Level 2 in a modem read in memory-device mode: its masks, DCI left with the helper's own codes. */
+    /* No answer to either query over DCI (as on an X52): each radio's whole range, every event. */
     ask("{\"cmd\":\"diag\",\"on\":false}");
-    md_never = 0;
-    md_want = 0;
-    codes_on = codes_off = 0;
-    ask("{\"cmd\":\"diag\",\"since\":0}");
-    check(key("level") == 1 && codes_on == 0 && md_extra(0xB0E0) && !md_extra(0xB0E8), "level 1 in memory-device mode: its masks, nothing over DCI");
+    dci_send = dci_silent;
     ask("{\"cmd\":\"diag\",\"since\":0,\"all\":true}");
-    check(key("level") == 2 && codes_on == 0 && codes_off == 0 && n_extra_codes == 0, "level 2 there: nothing over DCI");
-    check(md_extra(0xD7FF) && md_extra(0x4000) && !md_extra(0x2000) && !md_extra(0xC123) && md_extra_last(0xB) == 0xFFF,
-          "MD masks: 0x1, 0x4, 0x5, 0x7, 0xB and 0xD whole");
-    uint32_t ranges[16] = { [0xB] = 0x9FF, [0x5] = 0x2FF, [0x1] = 0xA00 };
-    stream_ranges(ranges);
-    check(md_extra(0x52F0) && md_extra(0x1A00) && !md_extra(0x1A01) && !md_extra(0xD000) && md_extra_last(0xB) == 0x9FF,
-          "...the modem's own ranges once its session has them");
-    ask("{\"cmd\":\"diag\",\"on\":false}");
-    md_want = -1;
-    ask("{\"cmd\":\"diag\",\"since\":0}");
+    check(key("level") == 2 && n_extra_codes == 6 * 4096 - NCODES && n_extra_events == ALL_EVENTS_MOST - NEVENTS,
+          "no answer: 0x1, 0x4, 0x5, 0x7, 0xB and 0xD whole, all events");
+    check(md_extra(0xD7FF) && md_extra(0x4000) && !md_extra(0x2000) && !md_extra(0xC123), "MD masks: the whole ranges");
 
     /* Off on the app's request, and when it stops asking. */
     codes_off = 0;

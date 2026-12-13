@@ -1,5 +1,11 @@
 # What's new in Efira for Android
 
+## v1.41-beta (1022) · 2026-12-13
+
+- Signalling: SMS shows its text, sender and time; SMS over IMS is no longer garbled.
+- Sessions: AMBR from Extended APN-AMBR too, up to Tbps.
+- Qualcomm: Raw DIAG follows «DIAG reading» again.
+
 ## v1.4-beta (1011) · 2026-12-13
 
 - Signalling: SMS inside LTE and 5G NAS is decoded; ciphering chips name the layer — «RRC ciphering AES», «NAS ciphering AES».

@@ -544,24 +544,23 @@ internal object NasNr {
         return AsnNode(name, null, listOf(leaf("uplink", way(u8(b, 0))), leaf("downlink", way(u8(b, 1)))))
     }
 
-    /** Session-AMBR (§9.11.4.14): unit and value per direction, as Kbps / Mbps / Gbps. */
+    /** Session-AMBR (§9.11.4.14): unit and value per direction, as Kbps / Mbps / Tbps. */
     internal fun ambr(name: String, b: ByteArray): AsnNode {
         if (b.size < 6) return leaf(name, AsnSchema.hex(b))
         return AsnNode(name, null, listOf(leaf("downlink", rate(u8(b, 0), (u8(b, 1) shl 8) or u8(b, 2))), leaf("uplink", rate(u8(b, 3), (u8(b, 4) shl 8) or u8(b, 5)))))
     }
 
     /**
-     * A rate in §9.11.4.14 units (1, 4, 16, 64, 256 Kbps, then the same in Mbps, Gbps…), formatted as for LTE: Kbps
-     * below 1 Mbit/s, else Mbps ("2200 Mbps" for 34375 × 64 Kbps).
+     * A rate in §9.11.4.14 units (1, 4, 16, 64, 256 Kbps, then the same in Mbps, Gbps…), formatted as for LTE
+     * ("2200 Mbps" for 34375 × 64 Kbps).
      */
     private fun rate(unit: Int, value: Int): String {
         if (unit == 0) return "$value (unit not used)"
-        val step = (unit - 1) % 5
-        var kbps = value.toLong() * (1L shl (2 * step))
-        repeat((unit - 1) / 5) { kbps *= 1000 }
-        if (kbps < 1000) return "$kbps Kbps"
-        val mbps = kbps / 1000.0
-        return (if (mbps % 1.0 == 0.0) mbps.toLong().toString() else String.format(java.util.Locale.US, "%.3f", mbps).trimEnd('0').trimEnd('.')) + " Mbps"
+        // Units above 256 Pbps (25) count as 256 Pbps.
+        val known = minOf(unit, 25)
+        var kbps = value.toDouble() * (1L shl (2 * ((known - 1) % 5)))
+        repeat((known - 1) / 5) { kbps *= 1000 }
+        return NasLte.rate(kbps)
     }
 
     /**

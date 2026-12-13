@@ -263,7 +263,7 @@ internal object NasLte {
             unit >= (if (qos) 2 else 3) -> 1000.0 * Math.pow(4.0, (minOf(unit, 0x15) - 2).toDouble())
             else -> return "$value (unit not used)"
         } * value
-        return if (kbps < 1e15) rate(kbps.toLong()) else "$value × ${(kbps / value / 1e12).toLong()} Pbps"
+        return rate(kbps)
     }
 
     /** One direction of the AMBR in kbit/s, from its three octets of increasing range. */
@@ -280,8 +280,46 @@ internal object NasLte {
         return low + extended2 * 256_000L
     }
 
-    /** Formats a rate, also for 5G sessions: "50 Mbps", "384 Kbps". */
-    internal fun rate(kbps: Long): String = if (kbps >= 1000) "${kbps / 1000.0} Mbps".replace(".0 ", " ") else "$kbps Kbps"
+    /** kbit/s per unit of [rate]. */
+    private val RATE_UNITS = mapOf("Kbps" to 1.0, "Mbps" to 1e3, "Tbps" to 1e9)
+
+    /**
+     * Formats a rate, also for 5G sessions, to three decimals at most: Kbps below 1 Mbit/s, Tbps from 1 Tbit/s, Mbps
+     * between ("384 Kbps", "1.024 Mbps", "4000 Mbps", "4.295 Tbps").
+     */
+    internal fun rate(kbps: Long): String = rate(kbps.toDouble())
+
+    internal fun rate(kbps: Double): String {
+        val unit = when {
+            Math.round(kbps * 1000) < 1_000_000 -> "Kbps"
+            Math.round(kbps) < 1_000_000_000 -> "Mbps"
+            else -> "Tbps"
+        }
+        return String.format(java.util.Locale.US, "%.3f", kbps / RATE_UNITS.getValue(unit)).trimEnd('0').trimEnd('.') + " " + unit
+    }
+
+    /** The kbit/s of a [rate] text; null for any other text. */
+    private fun kbpsOf(text: String): Double? {
+        val scale = RATE_UNITS[text.substringAfter(' ', "")] ?: return null
+        return text.substringBefore(' ').toDoubleOrNull()?.let { it * scale }
+    }
+
+    /**
+     * The APN-AMBR of an ESM message, down and up: the Extended APN-AMBR where it is above 65280 Mbit/s (§9.9.4.29:
+     * lower values in it are ignored), else the APN-AMBR. The network may send only the extended IE; null without
+     * either.
+     */
+    internal fun apnAmbr(message: AsnNode): Pair<String?, String?>? {
+        val plain = message.children.firstOrNull { it.name == "apnAmbr" }
+        val extended = message.children.firstOrNull { it.name == "extendedApnAmbr" }
+        if (plain == null && extended == null) return null
+        fun way(name: String): String? {
+            val given = plain?.children?.firstOrNull { it.name == name }?.value
+            val wide = extended?.children?.firstOrNull { it.name == name }?.value
+            return wide?.takeIf { (kbpsOf(it) ?: 0.0) > 65_280_000.0 } ?: given
+        }
+        return way("downlink") to way("uplink")
+    }
 
     internal fun ambr(name: String, b: ByteArray) = AsnNode(
         name, null,

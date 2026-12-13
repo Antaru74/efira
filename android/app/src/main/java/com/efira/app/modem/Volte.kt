@@ -159,6 +159,39 @@ class SipText(text: String) {
 
     /** Display name: the method, or the status code and text. */
     val name: String get() = method ?: statusText ?: "SIP"
+
+    companion object {
+        private val CONTENT_LENGTH = Regex("(?im)^(?:content-length|l)\\s*:\\s*(\\d+)")
+        private val SMS_BODY = Regex("(?im)^(?:content-type|c)\\s*:\\s*application/vnd\\.3gpp\\.sms")
+
+        /** Whether the headers announce an SMS body (TS 24.341 §7.3.1: an RP message, binary). */
+        fun carriesSms(head: String): Boolean = SMS_BODY.containsMatchIn(head)
+
+        /**
+         * A logged SIP message as bytes, its trailing NUL padding cut. An SMS body keeps every octet of its
+         * Content-Length, zeros included; its octets above 0x7F do not survive a trip through a String. A text body
+         * loses trailing NULs even inside its Content-Length (some phones count the string's end in it).
+         */
+        fun exact(bytes: ByteArray): ByteArray {
+            val blank = bodyAt(bytes)
+            val head = if (blank >= 0) String(bytes, 0, blank, Charsets.ISO_8859_1) else ""
+            val declared = if (carriesSms(head)) CONTENT_LENGTH.find(head)?.groupValues?.get(1)?.toIntOrNull() else null
+            val kept = if (declared != null) minOf(bytes.size, blank + declared) else 0
+            var end = bytes.size
+            while (end > kept && bytes[end - 1].toInt() == 0) end--
+            return if (end == bytes.size) bytes else bytes.copyOf(end)
+        }
+
+        /** Where the body starts (after the blank line); −1 without one. */
+        fun bodyAt(bytes: ByteArray): Int {
+            for (index in 0..bytes.size - 2) {
+                if (bytes[index] == '\n'.code.toByte() && bytes[index + 1] == '\n'.code.toByte()) return index + 2
+                if (index + 3 < bytes.size && bytes[index] == '\r'.code.toByte() && bytes[index + 1] == '\n'.code.toByte() &&
+                    bytes[index + 2] == '\r'.code.toByte() && bytes[index + 3] == '\n'.code.toByte()) return index + 4
+            }
+            return -1
+        }
+    }
 }
 
 /**

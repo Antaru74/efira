@@ -174,6 +174,9 @@ class MessageFactsTest {
             node("pdnAddress", leaf("type", "IPv4v6")), node("apnAmbr", leaf("downlink", "50 Mbps"), leaf("uplink", "32 Mbps")),
         )
         assertEquals(listOf(fact(FactKind.APN, "internet · IPv4v6"), fact(FactKind.AMBR, "50 Mbps", "32 Mbps")), facts(L3Layer.LTE_ESM, "Activate Default EPS Bearer Context Request", bearer))
+        // Only the extended APN-AMBR, above the APN-AMBR's range.
+        val wide = node("ESM", leaf("accessPointName", "internet"), node("extendedApnAmbr", leaf("downlink", "4.295 Tbps"), leaf("uplink", "4.295 Tbps")))
+        assertEquals(listOf(fact(FactKind.APN, "internet"), fact(FactKind.AMBR, "4.295 Tbps", "4.295 Tbps")), facts(L3Layer.LTE_ESM, "Activate Default EPS Bearer Context Request", wide))
         assertEquals(listOf(fact(FactKind.VOICE_BEARER)), facts(L3Layer.LTE_ESM, "Activate Dedicated EPS Bearer Context Request", node("ESM", node("epsQos", leaf("qci", "1")))))
         val ims = node("ESM", node("epsQos", leaf("qci", "5")), leaf("accessPointName", "ims.mnc001.mcc262.gprs"), node("pdnAddress", leaf("type", "IPv6")))
         assertEquals(listOf(fact(FactKind.APN, "ims · IPv6"), fact(FactKind.IMS_BEARER)), facts(L3Layer.LTE_ESM, "Activate Default EPS Bearer Context Request", ims))
@@ -882,7 +885,9 @@ class MessageFactsTest {
 
     @Test
     fun aShortMessageSaysWhomItIsForAndFrom() {
-        fun sms(relay: String, unit: String) = facts(L3Layer.SMS, "CP-Data", node("SMS", node("cpUserData", leaf("rpMessageType", relay), leaf("tpdu", unit))))
+        fun bytes(hex: String) = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        fun sms(relay: String, unit: String) =
+            facts(L3Layer.SMS, "CP-Data", node("SMS", node("cpUserData", leaf("rpMessageType", relay), SmsTpdu.decode("tpdu", bytes(unit), relay.startsWith("0"), error = false))))
         // A Pixel's voicemail activation as logged: submitted to the short number 73240.
         assertEquals(listOf(fact(FactKind.SMS_TO, "73240")), sms("0 (RP-DATA, MS to network)", "410105813742f00004380605040a33000041637469766174653a70763d31"))
         // Delivered: from a number, from an alphanumeric name; a delivery report.

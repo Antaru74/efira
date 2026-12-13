@@ -38,7 +38,8 @@ class NasMaskTest {
         val looking = Looking(out, known)
         assertTrue(NasMask.walk(out, kind, uplink, looking))
         assertNull(looking.found)
-        fun names(node: AsnNode): String = node.name + node.children.map(::names)
+        // The mask keeps only a TPDU's type, so its fields are not compared.
+        fun names(node: AsnNode): String = node.name + if (node.name == "tpdu") "" else node.children.map(::names).toString()
         return decode(out, kind, uplink).also { assertEquals(names(decode(message, kind, uplink)), names(it)) }
     }
 
@@ -131,7 +132,9 @@ class NasMaskTest {
         val tree = masked("09 01 19 01 2a 07 91 947101670000 00 0d 04 0b 91 9471016700f0 0000 0000", Kind.GSM)
         assertEquals("1 (RP-DATA, network to MS)", tree.find("rpMessageType")!!.value)
         assertEquals(setOf('0'), tree.find("rpOriginatorAddress")!!.find("digits")!!.value!!.toSet())
-        assertEquals(setOf('0'), tree.find("tpdu")!!.value!!.toSet())
+        val unit = tree.find("tpdu")!!
+        assertEquals("0 (SMS-DELIVER)", unit.find("tpMessageType")!!.value)
+        assertEquals("", unit.find("tpOriginatingAddress")!!.find("digits")!!.value)
         // The service centre's and the sender's numbers, learned before zeroing.
         assertEquals(setOf("491710760000", "49171076000"), known.digits)
         // The same inside LTE's NAS transport.

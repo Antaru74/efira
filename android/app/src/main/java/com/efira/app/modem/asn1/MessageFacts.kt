@@ -1163,7 +1163,7 @@ class MessageFacts {
             }
             "Activate Default EPS Bearer Context Request" -> defaultBearer(body, out)
             "Modify EPS Bearer Context Request" -> {
-                limit(body.child("apnAmbr"), out)
+                apnLimit(body, out)
                 body.child("newEpsQos")?.child("qci")?.value?.let { out += MessageFact(FactKind.BEARER_QCI, it) }
             }
             "PDN Connectivity Request" -> {
@@ -1210,16 +1210,22 @@ class MessageFacts {
         body.child("accessPointName")?.value?.let { apn ->
             out += MessageFact(FactKind.APN, listOfNotNull(shortApn(apn), body.child("pdnAddress")?.child("type")?.value).joinToString(" · "))
         }
-        limit(body.child("apnAmbr"), out)
+        apnLimit(body, out)
         if (body.child("epsQos")?.child("qci")?.value == "5") out += MessageFact(FactKind.IMS_BEARER)
         addressFamily(body.child("esmCause")?.value, out)
     }
 
-    /** An aggregate rate limit (APN-AMBR, session AMBR), both directions. */
+    /** An aggregate rate limit (session AMBR), both directions. */
     private fun limit(ambr: AsnNode?, out: MutableList<MessageFact>) {
         val down = ambr?.child("downlink")?.value ?: return
         val up = ambr.child("uplink")?.value ?: return
         out += MessageFact(FactKind.AMBR, down, up)
+    }
+
+    /** An ESM message's APN-AMBR, the extended one where it applies. */
+    private fun apnLimit(body: AsnNode, out: MutableList<MessageFact>) {
+        val (down, up) = NasLte.apnAmbr(body) ?: return
+        out += MessageFact(FactKind.AMBR, down ?: return, up ?: return)
     }
 
     /** Causes 50 and 51 on an accepted session (24.301, 24.501): dual-stack requested, one family granted. */
@@ -1640,15 +1646,7 @@ class MessageFacts {
             "Activate PDP Context Reject" -> value("smCause")?.let { out += MessageFact(FactKind.REJECTED_BECAUSE, words(it)) }
             "Deactivate PDP Context Request" -> value("smCause")?.let { out += MessageFact(FactKind.SESSION_RELEASED, words(it)) }
             // SMS: the RP message gives the direction and any failure.
-            "CP-Data" -> value("rpMessageType")?.let { relay ->
-                val unit = value("tpdu")?.let(::hexBytes)
-                when (code(relay)) {
-                    0 -> out += unit?.let { shortMessage(it, fromPhone = true) } ?: MessageFact(FactKind.SMS_OUT)
-                    1 -> out += unit?.let { shortMessage(it, fromPhone = false) } ?: MessageFact(FactKind.SMS_IN)
-                    2, 3 -> out += MessageFact(FactKind.SMS_ACK)
-                    4, 5 -> out += MessageFact(FactKind.SMS_FAILED, value("rpCause")?.let(::words) ?: "RP-ERROR")
-                }
-            }
+            "CP-Data" -> root.find("cpUserData")?.let(::relay)?.let { out += it }
         }
     }
 
@@ -1932,62 +1930,40 @@ class MessageFacts {
     private fun parameter(mechanism: String, name: String): String? =
         mechanism.split(';').map { it.trim() }.firstOrNull { it.startsWith("$name=", ignoreCase = true) }?.substringAfter('=')?.trim()
 
-    /** SMS in a SIP MESSAGE (body is an RP message, TS 24.011): direction, acknowledgement, error. */
+    /** SMS in a SIP MESSAGE: the body is an RP message (TS 24.341 §7.3.1). */
     private fun relayed(pdu: ByteArray): MessageFact? {
-        var at = -1
-        for (index in 0..pdu.size - 4) {
-            if (pdu[index] == '\r'.code.toByte() && pdu[index + 1] == '\n'.code.toByte() && pdu[index + 2] == '\r'.code.toByte() && pdu[index + 3] == '\n'.code.toByte()) {
-                at = index + 4
-                break
-            }
-        }
+        val at = SipText.bodyAt(pdu)
         if (at < 0 || at >= pdu.size) return null
-        // RP-DATA: type, reference, two length-prefixed addresses, then the length-prefixed TPDU. A log that stored SIP
-        // as text has lost every octet above 0x7F (now U+FFFD), so then only the type is read.
-        val unit = if (lossy(pdu, at)) null else run {
-            var next = at + 2
-            repeat(2) { next += 1 + (pdu.getOrNull(next)?.toInt()?.and(0xFF) ?: return@run null) }
-            val length = pdu.getOrNull(next)?.toInt()?.and(0xFF) ?: return@run null
-            if (next + 1 + length > pdu.size) null else pdu.copyOfRange(next + 1, next + 1 + length)
-        }
-        return when (pdu[at].toInt() and 0x07) {
-            0 -> unit?.let { shortMessage(it, fromPhone = true) } ?: MessageFact(FactKind.SMS_OUT)
-            1 -> unit?.let { shortMessage(it, fromPhone = false) } ?: MessageFact(FactKind.SMS_IN)
+        // A log that kept SIP only as text has lost every octet above 0x7F (now U+FFFD): then only the type is read.
+        val body = pdu.copyOfRange(at, pdu.size)
+        return relay(NasGsm.relay("", if (lossy(pdu, at)) body.copyOf(minOf(2, body.size)) else body, null))
+    }
+
+    /** An RP message (TS 24.011 §7.3) with its TPDU: direction, recipient or sender, acknowledgement, error. */
+    private fun relay(rp: AsnNode): MessageFact? {
+        val unit = rp.child("tpdu")
+        return when (code(rp.child("rpMessageType")?.value)) {
+            0 -> shortMessage(unit) ?: MessageFact(FactKind.SMS_OUT)
+            1 -> shortMessage(unit) ?: MessageFact(FactKind.SMS_IN)
             2, 3 -> MessageFact(FactKind.SMS_ACK)
-            4, 5 -> MessageFact(FactKind.SMS_FAILED, "RP-ERROR")
+            4, 5 -> MessageFact(FactKind.SMS_FAILED, rp.child("rpCause")?.value?.let(::words) ?: "RP-ERROR")
             else -> null
         }
     }
 
-    /**
-     * An SMS by its TPDU (TS 23.040 §9.2): SMS-SUBMIT gives the recipient, SMS-DELIVER the sender (number or
-     * alphanumeric name), and a status report is identified. Null otherwise.
-     */
-    private fun shortMessage(unit: ByteArray, fromPhone: Boolean): MessageFact? {
-        fun octet(at: Int) = unit.getOrNull(at)?.toInt()?.and(0xFF)
-        val type = (octet(0) ?: return null) and 0x03
-        return when {
-            fromPhone && type == 1 -> address(unit, 2)?.let { MessageFact(FactKind.SMS_TO, it) }
-            !fromPhone && type == 0 -> address(unit, 1)?.let { MessageFact(FactKind.SMS_FROM, it) }
-            !fromPhone && type == 2 -> MessageFact(FactKind.SMS_REPORT)
-            else -> null
-        }
+    /** An SMS by its TPDU (TS 23.040 §9.2): SMS-SUBMIT gives the recipient, SMS-DELIVER the sender; a status report is named. */
+    private fun shortMessage(unit: AsnNode?): MessageFact? = when (unit?.child("tpMessageType")?.value?.substringAfter('(')?.substringBefore(')')) {
+        "SMS-SUBMIT" -> party(unit.child("tpDestinationAddress"))?.let { MessageFact(FactKind.SMS_TO, it) }
+        "SMS-DELIVER" -> party(unit.child("tpOriginatingAddress"))?.let { MessageFact(FactKind.SMS_FROM, it) }
+        "SMS-STATUS-REPORT" -> MessageFact(FactKind.SMS_REPORT)
+        else -> null
     }
 
-    /** An SMS address at [at]: digit count (or nibble count for letters), type, then two digits per octet. */
-    private fun address(unit: ByteArray, at: Int): String? {
-        val count = unit.getOrNull(at)?.toInt()?.and(0xFF) ?: return null
-        val kind = ((unit.getOrNull(at + 1)?.toInt() ?: return null) shr 4) and 0x07
-        val octets = (count + 1) / 2
-        if (count == 0 || at + 2 + octets > unit.size) return null
-        val value = unit.copyOfRange(at + 2, at + 2 + octets)
-        // Alphanumeric sender names are packed GSM 7-bit, like network names.
-        if (kind == 5) return NasLte.networkName("", byteArrayOf(0x80.toByte()) + value).value?.take(count * 4 / 7)?.trim()?.ifEmpty { null }
-        val digits = StringBuilder()
-        for (octet in value) {
-            for (half in intArrayOf(octet.toInt() and 0x0F, (octet.toInt() shr 4) and 0x0F)) if (half < 10 && digits.length < count) digits.append(half)
-        }
-        return if (digits.isEmpty()) null else (if (kind == 1) "+" else "") + digits
+    /** A TPDU address as shown: an alphanumeric sender's name, else its digits, an international number with "+". */
+    private fun party(address: AsnNode?): String? {
+        address?.child("name")?.value?.ifEmpty { null }?.let { return it }
+        val digits = address?.child("digits")?.value?.filter(Char::isDigit)?.ifEmpty { null } ?: return null
+        return if (code(address.child("typeOfNumber")?.value) == 1) "+$digits" else digits
     }
 
     /** Whether bytes from [from] contain U+FFFD (EF BF BD), the sign of a binary body that passed through a string. */
@@ -1996,11 +1972,6 @@ class MessageFacts {
             if (bytes[index] == 0xEF.toByte() && bytes[index + 1] == 0xBF.toByte() && bytes[index + 2] == 0xBD.toByte()) return true
         }
         return false
-    }
-
-    private fun hexBytes(hex: String): ByteArray? {
-        if (hex.isEmpty() || hex.length % 2 != 0 || !hex.all { it in '0'..'9' || it in 'a'..'f' }) return null
-        return ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
     }
 
     /** The first voice codec in an SDP; in an answer, the one the call uses. */
