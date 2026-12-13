@@ -461,6 +461,8 @@ final class Export {
         if (side != null) {
             put(out, "network", Dump.of(side.getNetwork()));
             put(out, "rates", Dump.of(side.getRates()));
+            // What IMS voice is registered over as Android says (ImsVoice name), for a call's technology.
+            put(out, "ims", Dump.of(side.getIms()));
         }
         put(out, "shell", Dump.of(view.getShell().get(slot)));
         put(out, "gsm", Dump.of(view.getGsm().get(slot)));

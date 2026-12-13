@@ -82,8 +82,13 @@
   // Each change worth knowing of gets a version and its lines here. The pill in the window (and the link under the
   // page before a log) opens the list; a browser that had seen an older version gets a dot on the pill until the list
   // is opened. Nothing opens by itself.
-  const VIEWER = '0.1.11-alpha';
+  const VIEWER = '0.2-alpha';
   const NEWS = [
+    ['0.2-alpha', '13 Dec 2026', [
+      'Signalling: a phone’s UE Capability Information says «↓1024QAM» after LTE or 5G where it has DL 1024-QAM.',
+      'Calls: the technology as in the app — VoWiFi when the call’s media, SIP or Android’s IMS registration goes over Wi-Fi; «VoNR Analysis» only for VoNR calls.',
+      'Sessions on logs without root: «5QI» instead of «QCI» for 5G connections.',
+    ]],
     ['0.1.11-alpha', '12 Dec 2026', [
       'Pwr Headr.: from the phone’s maximum on the band and the network’s limit, coloured as in the app; its scale in Levels.',
       'NR-DC: the second group on MediaTek and Pixel logs too; with one carrier in each group the title is just «NR-DC».',
@@ -6415,9 +6420,12 @@
       const types = link.types || [];
       const use = MAIN_USES.find((u) => types.includes(u)) || types[0] || null;
       const rate = (guaranteed, most) => (guaranteed ?? most) != null ? (guaranteed ?? most) + ' kbps' : null;
-      const parts = [titleChip('Session #' + (index + 1), 'second'), facts('Type', use, 'QCI', link.qci, 'RAT', ratNow(link, dataRat) ? ratNow(link, dataRat).replace('_', ' ') : null, 'State', state)];
+      // NrQos carries a 5QI, EpsQos a QCI; where the log doesn't say (older logs), the connection's RAT decides.
+      const nr = link.nrQos ?? link.network === 'NR';
+      const qosClass = (nrQos) => nrQos ? '5QI' : 'QCI';
+      const parts = [titleChip('Session #' + (index + 1), 'second'), facts('Type', use, qosClass(nr), link.qci, 'RAT', ratNow(link, dataRat) ? ratNow(link, dataRat).replace('_', ' ') : null, 'State', state)];
       if (link.apn != null) parts.push(facts('APN', link.apn));
-      for (const flow of link.flows || []) parts.push(facts('Dedicated', '#' + flow.id, 'QCI', flow.qci, 'DL', rate(flow.guaranteedDownKbps, flow.maxDownKbps), 'UL', rate(flow.guaranteedUpKbps, flow.maxUpKbps)));
+      for (const flow of link.flows || []) parts.push(facts('Dedicated', '#' + flow.id, qosClass(flow.nrQos ?? nr), flow.qci, 'DL', rate(flow.guaranteedDownKbps, flow.maxDownKbps), 'UL', rate(flow.guaranteedUpKbps, flow.maxUpKbps)));
       if (link.ipv4 != null || link.ipv6 != null) parts.push(namedLines('IP Addresses', [['IPv4', link.ipv4], ['IPv6', link.ipv6]]));
       if ((link.dns || []).length) parts.push(namedLines('DNS', link.dns.slice(0, 2).map((a, n) => ['#' + (n + 1), a])));
       parts.push(proxyFacts(link.pcscf || []));
@@ -6473,8 +6481,11 @@
     const down = ours ? diag.rtpDown : null;
     const up = ours ? diag.rtpUp : null;
     const speech = ours ? diag.speech : null;
-    // Its RTCP's round trip and the headers' compression (Qualcomm, helper efira-71 on): the app's CallLink.
+    // Its RTCP's round trip, the headers' compression and the RAT of its RTP (Qualcomm, helper efira-71 / 81 on): the
+    // app's CallLink.
     const link = ours ? diag.callLink || null : null;
+    // Android's IMS registration (ImsVoice name), where the log has it.
+    const registered = p.ims || null;
     const mine = p.rach || [];
     if (mode === 'SA' || mode === 'NSA') {
       // NR alone: «SA Access Channel», the NR accesses only; beside an LTE anchor «NSA Access Channel», the NR leg's.
@@ -6490,9 +6501,9 @@
       const other = to != null && pcell != null && to !== pcell.pci;
       const cell = other ? (diag.nr || []).find((c) => c.pci === to) : pcell;
       const cellBand = cell && cell.band != null ? cell.band : (!other ? band : null);
-      return saAccessPage(accessed, diag.nrRrcState, cellBand, cell ? cell.scsKhz : null, call, down, up, standalone, speech, diag.nrPrachPower ?? null, link);
+      return saAccessPage(accessed, diag.nrRrcState, cellBand, cell ? cell.scsKhz : null, call, down, up, standalone, speech, diag.nrPrachPower ?? null, link, registered);
     }
-    return lteRachPage(mine.filter((a) => a.nr == null), call, down, up, speech, link);
+    return lteRachPage(mine.filter((a) => a.nr == null), call, down, up, speech, link, registered);
   }
 
   function radioTick(t) {
@@ -6544,9 +6555,9 @@
   }
 
   /** «LTE RACH Analysis»: the SIM's last random access, its four messages, the cell's settings, the accesses before. */
-  function lteRachPage(accesses, call, down, up, speech, link) {
+  function lteRachPage(accesses, call, down, up, speech, link, registered) {
     const out = [];
-    if (call || down || up) out.push(...volteSection(call, down, up, speech, link, false));
+    if (call || down || up) out.push(...volteSection(call, down, up, speech, link, false, registered));
     out.push(heading('LTE RACH Analysis'));
     const access = accesses[accesses.length - 1];
     if (!access) return out.concat(hint(NO_RACH));
@@ -6628,10 +6639,10 @@
   }
 
   /** «SA Access Channel» (beside an LTE anchor «NSA Access Channel»): the SIM's last NR random access. */
-  function saAccessPage(accesses, rrcState, band, scsKhz, call, down, up, standalone, speech, prachPower, link) {
+  function saAccessPage(accesses, rrcState, band, scsKhz, call, down, up, standalone, speech, prachPower, link, registered) {
     const out = [];
     // Beside an LTE anchor the call is LTE's.
-    if (call || down || up) out.push(...volteSection(call, down, up, speech, link, standalone));
+    if (call || down || up) out.push(...volteSection(call, down, up, speech, link, standalone, registered));
     out.push(heading(standalone ? 'SA Access Channel' : 'NSA Access Channel'));
     const access = accesses[accesses.length - 1];
     if (!access) {
@@ -6674,8 +6685,21 @@
     return out;
   }
 
-  /** «VxLTE Analysis» («VoNR Analysis» on NR alone): the call's SIP dialog and its RTP each way over the last second. */
-  function volteSection(call, down, up, speech, link, nr) {
+  /** The app's names of what IMS voice runs over (ImsVoice). */
+  const VOICE_OVER = { LTE: 'VoLTE', WIFI: 'VoWiFi', CROSS_SIM: 'Cross-SIM', NR: 'VoNR' };
+
+  /**
+   * What a call runs over, as callTechnology (Volte.kt): the modem's tag on its RTP ([rtp]: Qualcomm), the access its
+   * SIP last named ([sip]), Android's IMS registration where that is over Wi-Fi or the other SIM ([registered]); else
+   * the serving cell, NR alone ([nr]) for VoNR. ImsVoice names.
+   */
+  function callTechnology(rtp, sip, registered, nr) {
+    return rtp || sip || (registered === 'WIFI' || registered === 'CROSS_SIM' ? registered : null) || (nr ? 'NR' : 'LTE');
+  }
+
+  /** «VxLTE Analysis» («VoNR Analysis» for VoNR): the call's SIP dialog and its RTP each way over the last second. */
+  function volteSection(call, down, up, speech, link, nr, registered) {
+    const technology = callTechnology(link && link.access, call && call.access, registered, nr);
     const codec = (stream) => {
       if (!stream || stream.payloadType < 0) return null;
       const named = call && call.codecs ? call.codecs[String(stream.payloadType)] : null;
@@ -6693,7 +6717,7 @@
       facts('SIP Call ID', id),
       facts('SIP Request', call ? call.request : null, 'SIP Response', call ? call.response : null),
       // Technology, Call Type, Latency (half the round trip RTCP told); then the call's state, the app's own.
-      facts('Technology', nr ? 'VoNR' : 'VoLTE', 'Call Type', call ? (call.video ? 'Video' : 'Voice') : null,
+      facts('Technology', VOICE_OVER[technology], 'Call Type', call ? (call.video ? 'Video' : 'Voice') : null,
         'Latency', link && link.latencyMs != null ? link.latencyMs + ' ms' : null, 'State', call ? call.stateLabel : null),
       facts('Jitter', down && down.jitterMs != null ? trim(down.jitterMs) + ' ms' : null, 'Payload', down && down.payloadBytes > 0 ? String(down.payloadBytes) : null, 'Loss Rate', down && down.lossPercent != null ? trim(down.lossPercent) + ' %' : null),
       partLine(),
@@ -6707,7 +6731,7 @@
     ];
     // The modem's own count of what it received (Shannon): dropped and late.
     if (down && down.modemDropped != null) parts.push(matrixLine('Dropped / Late', [down.modemDropped + ' / ' + (down.modemLate ?? 0), null]));
-    return [heading(nr ? 'VoNR Analysis' : 'VxLTE Analysis'), card(parts)];
+    return [heading(technology === 'NR' ? 'VoNR Analysis' : 'VxLTE Analysis'), card(parts)];
   }
 
   // ── Cell Configurations: what the serving cell is, in the identities and numbers the app lists (ConfigPage) ──
