@@ -380,9 +380,9 @@ private fun ComboCheckRow(combo: CaCombo, checked: Boolean, onToggle: () -> Unit
             ) { if (checked) AppIcon(R.drawable.ic_check, tint = colors.background, size = 12.dp) }
         }
         Column(Modifier.weight(1f)) {
-            Text(downlink(combo, if (checked) colors.foreground else colors.mutedForeground, ModemInk.nr, colors.mutedForeground), style = AppType.sm, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(downlink(combo, if (checked) colors.foreground else colors.mutedForeground, ModemInk.nr, colors.mutedForeground, LocalHighlights.current), style = AppType.sm, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
-        Text(uplink(combo, colors.mutedForeground, colors.mutedForeground), style = AppType.xs, maxLines = 1)
+        Text(uplink(combo, colors.mutedForeground, colors.mutedForeground, LocalHighlights.current), style = AppType.xs, maxLines = 1)
     }
 }
 
@@ -390,9 +390,9 @@ private fun ComboCheckRow(combo: CaCombo, checked: Boolean, onToggle: () -> Unit
 private fun ComboLine(combo: CaCombo, modifier: Modifier) {
     val colors = appColors
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(downlink(combo, colors.foreground, ModemInk.nr, colors.mutedForeground), style = AppType.sm, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        Text(downlink(combo, colors.foreground, ModemInk.nr, colors.mutedForeground, LocalHighlights.current), style = AppType.sm, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
         Spacer(Modifier.width(8.dp))
-        Text(uplink(combo, colors.mutedForeground, colors.mutedForeground), style = AppType.xs, maxLines = 1)
+        Text(uplink(combo, colors.mutedForeground, colors.mutedForeground, LocalHighlights.current), style = AppType.xs, maxLines = 1)
     }
 }
 

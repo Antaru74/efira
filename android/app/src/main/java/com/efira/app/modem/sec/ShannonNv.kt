@@ -259,6 +259,13 @@ class ShannonNv(private val context: Context) {
          */
         val pixel: Boolean get() = Build.MANUFACTURER.equals("Google", ignoreCase = true)
 
+        @Volatile
+        private var shared: ShannonNv? = null
+
+        /** The app's one instance: its reads and writes take turns on the AT channel and share the journal. */
+        fun of(context: Context): ShannonNv =
+            shared ?: synchronized(this) { shared ?: ShannonNv(context.applicationContext).also { shared = it } }
+
         /**
          * The AT channel in one shell: opens `/dev/umts_router` once for both directions, sends each command of the
          * file with a carriage return and reads its answer line by line up to OK or ERROR; prints `#n` before answer n.

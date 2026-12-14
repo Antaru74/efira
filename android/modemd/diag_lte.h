@@ -183,6 +183,12 @@ static void b126(const uint8_t *p, int n) {
  * Versions 162-165 of the periodic log and 162-164 of the aperiodic one keep every field used here at the same bits;
  * other versions are skipped. */
 
+/* A codeword's CQI into its window: 1 to 15 into the mean, 0 counted apart; -1 (none) changes nothing. */
+static void csf_cqi(struct lte_win *w, int codeword, int cqi) {
+    if (cqi > 0) mean_add(&w->cqi[codeword], cqi);
+    else if (cqi == 0) w->cqi_out[codeword]++;
+}
+
 /* Adds a carrier's report to its window and keeps it as the carrier's last report. */
 static void csf_report(int carrier, struct csf r) {
     if (carrier < 0 || carrier >= SLOTS) return;
@@ -190,11 +196,11 @@ static void csf_report(int carrier, struct csf r) {
     if (!c->csf_at) c->csf = (struct csf){ { -1, -1 }, -1, -1 };
     c->csf_at = now_ms();
     if (r.cqi[0] >= 0) {
-        mean_add(&c->win.cqi[0], r.cqi[0]);
+        csf_cqi(&c->win, 0, r.cqi[0]);
         c->csf.cqi[0] = r.cqi[0];
         c->csf.cqi[1] = r.cqi[1];
     }
-    if (r.cqi[1] >= 0) mean_add(&c->win.cqi[1], r.cqi[1]);
+    csf_cqi(&c->win, 1, r.cqi[1]);
     if (r.pmi >= 0) {
         c->win.has_pmi = 1;
         c->win.pmi = c->csf.pmi = r.pmi;

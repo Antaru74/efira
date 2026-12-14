@@ -4,6 +4,7 @@ import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.qc.QcLogRaw
 import com.efira.app.modem.sec.SdmDecode
 import com.efira.app.modem.sec.SdmRaw
+import com.efira.app.modem.sec.SdmState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -11,12 +12,15 @@ import org.junit.Test
 
 /** 5G registration and PDU sessions from NAS logged by a Pixel 9 (Shannon) on Vodafone.de SA. */
 class NrSessionsTest {
+    /** What the Shannon decoder keeps between readings and packets: each test its own. */
+    private val sdm = SdmState()
+
     private fun hex(text: String) = text.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
     private var number = 0L
 
     private fun nas(payload: String): L3Message =
-        SdmDecode.log(QcLogRaw(++number, 1_000L + number, 1, SdmRaw.signalCode(0x01, 0x09), hex(payload))) as L3Message
+        SdmDecode.log(QcLogRaw(++number, 1_000L + number, 1, SdmRaw.signalCode(0x01, 0x09), hex(payload)), sdm) as L3Message
 
     private val registrationRequest = "01350000417e004129000bf262f220c3881ae6d8f1cc100207402e04f070f0f02f0201015262f22000c0f91707f0f0c040198030180100530101"
     private val registrationAccept = "00380000427e0042010177000bf262f220c3881ae6d8f1d154070062f22000c0f915020101210111500200005e010516012c3408030111f0030411f2a3"
@@ -63,6 +67,20 @@ class NrSessionsTest {
         tracker.on(nas(registrationRequest))
         assertTrue(tracker.of(0)!!.pduSessions.isEmpty())
         assertEquals("E6D8F1D1", tracker.of(0)!!.nrGuti!!.tmsiHex)
+    }
+
+    @Test
+    fun aSessionSetUpBeforeListeningComesFromItsModification() {
+        val tracker = SessionTracker()
+        // PDU Session Modification Command for session 7, never seen set up: Session-AMBR 10 / 20 Mbit/s.
+        val command = L3Message(1, 0, 1, com.efira.app.modem.qc.L3Layer.NR_SM, false, null, "5GSM", null, null, null, hex("2e0700cb2a0606000a060014"))
+        assertTrue(tracker.on(command))
+        val session = tracker.of(0)!!.pduSessions.single()
+        assertEquals(7, session.identity)
+        assertNull(session.dnn)
+        assertNull(session.fiveQi)
+        assertEquals("10 Mbps", session.ambrDown)
+        assertEquals("20 Mbps", session.ambrUp)
     }
 
     @Test

@@ -38,6 +38,9 @@ class LegendsTest {
         assertEquals(LegendKey.GSM_RXLEV, LegendKey.of(Level.RXLEV, Rat.GSM))
         // Headroom is shown for NR only.
         assertEquals(LegendKey.NR_HEADROOM, LegendKey.of(Level.HEADROOM, Rat.LTE))
+        // The map track's rates are not per RAT: one legend each.
+        assertEquals(LegendKey.DOWN_RATE, LegendKey.of(Level.DOWN, Rat.NR))
+        assertEquals(LegendKey.UP_RATE, LegendKey.of(Level.UP, Rat.LTE))
         assertEquals(Legend(listOf(40.0, 20.0, 10.0, 5.0, 0.0, -10.0), LevelSteps.all), LegendKey.NR_HEADROOM.default)
         val red = Color(0xFFFF0000)
         val legends = Legends.DEFAULT.with(LegendKey.NR_RSRP, LegendKey.NR_RSRP.default.withColor(0, red))

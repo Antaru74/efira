@@ -105,7 +105,7 @@ internal fun UpdateBar(services: EfiraApp.Services, stash: PopupStash, shown: Bo
     val now = offered(status, restart, waiting)
     val last = remember { arrayOfNulls<Release>(1) }
     if (now != null) last[0] = now
-    AnimatedVisibility(shown, enter = POPUP_ENTER, exit = POPUP_EXIT) {
+    AnimatedVisibility(shown, com.efira.app.ui.shot.shotPopup(com.efira.app.ui.shot.ShotPopup.NEVER), enter = POPUP_ENTER, exit = POPUP_EXIT) {
         StashedPopup(
             stash, shown, place, stringResource(R.string.popup_back, stringResource(R.string.update_title)), R.drawable.ic_download,
         ) {

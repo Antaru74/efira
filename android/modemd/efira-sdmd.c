@@ -20,14 +20,25 @@
  *   {"cmd":"l3","since":N}      → {"ok":true,"last":M,"msgs":[{"n":…,"t":<ms>,"k":<tick>,"r":1,"g":2,"c":82,"hex":"…"},…]}
  *                                 (k, from v34: the modem's own packet time, the u32 of its SDM header in 1/32768 s;
  *                                 a fragmented RRC message has the last fragment's)
- *                                 (also the random access items and IMS SIP messages, common 0x03; each NR random
- *                                 access metric as it came, g 1, c 0xF1 / 0xF2, numbered as above)
+ *                                 (from v39 also "clock":{"t":<ms>,"k":<tick>}: the packet that arrived least after
+ *                                 its tick, any kind, by which the app times messages the modem kept from before)
+ *                                 (also the random access items and IMS SIP messages, common 0x03, those in parts
+ *                                 (common 0x06, from v36) joined into one 0x03; each NR random access metric as it
+ *                                 came, g 1, c 0xF1 / 0xF2, numbered as above)
  *   {"cmd":"diag","since":N}    → {"ok":true,"level":1,"last":M,"more":…,"lost":K,"dropped":-1,"bytes":B}, a newline and
  *                                 B bytes: the raw stream (stream_ring.h), every frame the modem sent, as it came,
  *                                 while the app requests it (off by default). Meanwhile the modem is asked for every
  *                                 item of every group (0xFF, as the common group always is);
  *                                 {"cmd":"diag","on":false}, or no "diag" for STREAM_IDLE_MS, restores the usual
  *                                 selection.
+ *
+ * From v38 also the modem's own service menu (band lists, NR mode, frequency locks), for phones without the vendor's
+ * engineering interface (efira-engd's HAL); its screens come in efira-engd's shape, after the modem has drawn them
+ * (each waits up to "wait" ms, default MENU_WAIT_MS; "quiet", "until" and "until_ms" as there):
+ *
+ *   {"cmd":"menu_open","part":1}  → the first screen (part 0 the main menu, 1 "Network Setting")
+ *   {"cmd":"menu_select","line":N} / {"cmd":"menu_back"} / {"cmd":"menu_text","text":"1300"} → the next screen
+ *   {"cmd":"menu_screen"}         → the last screen at once;   {"cmd":"menu_close"} → {"ok":true}
  *
  * Trailing zero bytes of a periodic item are dropped (the modem pads to a fixed size); a reader treats missing bytes
  * as zeros. The modem's start answer also names the phone's IMEIs: only the firmware name is kept. With nobody asking
@@ -49,7 +60,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "35"
+#define VERSION "39"
 #define DM_PORT "/dev/umts_dm0"
 #define DMD_SERVICE "DM-daemon"
 #define IDLE_MS 20000
@@ -60,6 +71,8 @@
 
 #include "stream_ring.h"
 #define STREAM_IDLE_MS 20000
+#define MENU_WAIT_MS 4000
+#define MENU_QUIET_MS 40
 
 static int dm = -1;
 static int stream_level;            /* the raw stream: 0 off, 1 on (every item selected) */
@@ -83,8 +96,9 @@ static int64_t mono_ms(void) {
 
 /* ── Talking to the modem ─────────────────────────────────────────────── */
 
-static void send_control(uint8_t command, const uint8_t *payload, int n) {
+static void send_frame(uint8_t group, uint8_t command, const uint8_t *payload, int n) {
     uint8_t b[128];
+    if (n < 0 || n > (int)sizeof b - 16) return;
     int inner = 2 + 3 + 4 + n + 2, i = 0;
     b[i++] = 0x7f;
     b[i++] = (inner + 3) & 0xff; b[i++] = (inner + 3) >> 8;
@@ -92,7 +106,7 @@ static void send_control(uint8_t command, const uint8_t *payload, int n) {
     b[i++] = inner & 0xff; b[i++] = inner >> 8;
     b[i++] = 0; b[i++] = 0;              /* stamp */
     b[i++] = 0xa0;                       /* to the modem */
-    b[i++] = 0x00;                       /* control group */
+    b[i++] = group;
     b[i++] = command;
     b[i++] = 0; b[i++] = 0; b[i++] = 0; b[i++] = 0;
     if (n > 0) memcpy(b + i, payload, n);
@@ -105,6 +119,8 @@ static void send_control(uint8_t command, const uint8_t *payload, int n) {
     }
     usleep(5000);
 }
+
+static void send_control(uint8_t command, const uint8_t *payload, int n) { send_frame(0x00, command, payload, n); }
 
 /* The start key of Shannon modems from the Exynos 5123 on. */
 static const uint8_t KEY[8] = {0x34, 0xdc, 0x12, 0xfe, 0x00, 0x00, 0x00, 0xc0};
@@ -256,9 +272,35 @@ static int64_t next_number = 1;
 /* SDM header time of the packet being parsed (v34), stamped on messages kept from it. */
 static uint32_t packet_tick;
 
+/*
+ * The modem clock against ours: the packet that arrived least after its tick says (the tick counts 32768 a second and
+ * wraps every 36.4 h). At a session's start the modem hands over what it kept, minutes or hours of it at once, and
+ * answers with its state, which is live; that answer then holds the least lag. A reading older than CLOCK_FRESH_MS
+ * gives way to a packet on time within CLOCK_LIVE_MS, so the clock follows drift; a lag past CLOCK_RESTART_MS means the
+ * modem restarted. Handed to the app with the signalling, which times what was kept by it.
+ */
+#define CLOCK_FRESH_MS 10000
+#define CLOCK_LIVE_MS 500
+#define CLOCK_RESTART_MS (12LL * 3600 * 1000)
+static int64_t clock_at;
+static uint32_t clock_tick;
+static int clock_set;
+
+static void clock_seen(uint32_t tick) {
+    if (tick == 0) return;
+    int64_t now = now_ms();
+    if (clock_set) {
+        int64_t lag = now - clock_at - (int64_t)(int32_t)(tick - clock_tick) * 1000 / 32768;
+        if (lag > 0 && lag < CLOCK_RESTART_MS && !(now - clock_at > CLOCK_FRESH_MS && lag < CLOCK_LIVE_MS)) return;
+    }
+    clock_at = now;
+    clock_tick = tick;
+    clock_set = 1;
+}
+
 /* RRC fragments being joined, by radio and message id: NR's (common 0x08) and LTE's long messages (LTE 0x54). */
 typedef struct { int radio, id, total, have; int len; uint8_t data[MAX_MSG]; } Frag;
-static Frag nr_frag = {.id = -1}, lte_frag = {.id = -1};
+static Frag nr_frag = {.id = -1}, lte_frag = {.id = -1}, sip_frag = {.id = -1};
 
 static void keep_item(int key, const uint8_t *p, int n) {
     while (n > 1 && p[n - 1] == 0) n--;      /* the modem's padding */
@@ -321,6 +363,36 @@ static void rrc_fragment(Frag *frag, int key, int radio, const uint8_t *p, int n
     }
 }
 
+/*
+ * A common signalling item in parts (common 0x06; an Exynos 5123 sends a SIP INVITE with its SDP so, in frames of at
+ * most 2000 bytes): total parts, this one's number (from 1), message id, then the item as common 0x03 has it (kind, a
+ * byte, direction, length u16, bytes), every part with its own header and the length of its own bytes. Kept joined,
+ * as one 0x03 item.
+ */
+static void common_parts(Frag *frag, int radio, const uint8_t *p, int n) {
+    if (n < 8) return;
+    int total = p[0], index = p[1], id = p[2];
+    int key = (radio << 16) | (0x01 << 8) | 0x03;
+    int add = p[6] | (p[7] << 8);
+    if (add > n - 8) add = n - 8;
+    if (total <= 1) { keep_msg(key, p + 3, 5 + add); return; }
+    if (index == 1 || frag->radio != radio || frag->id != id) {
+        frag->radio = radio; frag->id = id; frag->total = total; frag->have = 0; frag->len = 5;
+        memcpy(frag->data, p + 3, 5);
+    }
+    if (index != frag->have + 1) return;
+    if (frag->len + add > MAX_MSG) add = MAX_MSG - frag->len;
+    memcpy(frag->data + frag->len, p + 8, add);
+    frag->len += add;
+    frag->have = index;
+    if (frag->have == frag->total) {
+        int length = frag->len - 5;
+        frag->data[3] = length & 0xff; frag->data[4] = (length >> 8) & 0xff;
+        keep_msg(key, frag->data, frag->len);
+        frag->id = -1;
+    }
+}
+
 /* ── VoLTE: the RTP packets, a second at a time ────────────────────────── */
 
 /*
@@ -370,29 +442,41 @@ static void rtp_record(int sent, const uint8_t *p, const uint8_t *b, int len) {
 /* ── LTE downlink modulation, a second at a time ─────────────────────── */
 
 /*
- * LTE 0x12 reports every 200 ms, per carrier, how many transport blocks came and each codeword's modulation order
- * (layout in the app's SdmDecode.lteDownlink). Blocks are counted here by order per carrier and reported once a
- * second as group 0x83, 5: the span, then for each of 8 carriers the blocks by QPSK, 16QAM, 64QAM, 256QAM, 1024QAM
- * (u32). A record whose carrier was not scheduled (all 0xFF) adds nothing.
+ * LTE 0x12 reports every 200 ms or every second (the modem's choice), per carrier, how many transport blocks came
+ * and each codeword's modulation order (layout in the app's SdmDecode.lteDownlink). Blocks are counted here by order
+ * per carrier and reported once a second as group 0x83, 5: the span, then for each of 8 carriers the blocks by QPSK,
+ * 16QAM, 64QAM, 256QAM, 1024QAM (u32). A record whose carrier was not scheduled (all 0xFF) adds nothing.
  *
  * The same records are summed for the carrier's resource blocks, MCS and errors over the second (group 0x83, 7), since
- * one 200 ms record can say "not scheduled" in a second the carrier still got data in, and the app reports per
- * second. The span, then for each of 8 carriers 18 words: the records it was scheduled in, their resource blocks
- * summed, blocks received and failed, then for codewords 0 and 1 the MCS (0…28) summed and its count, then for
- * codewords 0 and 1 how many of those records used QPSK, 16QAM, 64QAM, 256QAM, 1024QAM.
+ * one record can say "not scheduled" in a second the carrier still got data in, and the app reports per second. The
+ * span, then for each of 8 carriers 18 words: the records it was scheduled in, their resource blocks summed, blocks
+ * received and failed, then for codewords 0 and 1 the MCS (0…28) summed and its count, then for codewords 0 and 1 how
+ * many of those records used QPSK, 16QAM, 64QAM, 256QAM, 1024QAM. After the 8 carriers (v37), a word per carrier: the
+ * ms its records' block counts cover, 0 if unknown. A record's counts cover the time since the radio's previous
+ * record; its MCS and modulation are of one TTI. The time is the modem's packet clock (32768 Hz): arrival times bunch
+ * up when packets are read in batches.
  */
 #define LTE_DOWN_WORDS 18
-typedef struct { int seen; uint32_t mods[8][5]; uint32_t down[8][LTE_DOWN_WORDS]; } LteMods;
+typedef struct {
+    int seen; uint32_t mods[8][5]; uint32_t down[8][LTE_DOWN_WORDS];
+    int ticking; uint32_t last_tick; uint32_t covered[8]; int unknown[8];
+} LteMods;
 static LteMods lte_mods[3];
 
 static void lte_dl_record(int radio, const uint8_t *b, int len) {
     if (radio < 1 || radio > 2) return;
     LteMods *m = &lte_mods[radio];
+    /* The first record, or one after a gap over 10 s (the reader stopped), covers an unknown time. */
+    uint32_t gap = m->ticking ? (uint32_t)((uint64_t)(uint32_t)(packet_tick - m->last_tick) * 1000 / 32768) : 0;
+    m->ticking = 1;
+    m->last_tick = packet_tick;
     for (int index = 0; index < 8; index++) {
         int at = index == 0 ? 0 : 47 + (index - 1) * 43;
         if (at + 18 > len) break;
         uint32_t taken = b[at + 15] | (b[at + 16] << 8), failed = b[at + 17], rbs = b[at + 8];
         if (taken + failed == 0 || rbs < 1 || rbs > 110 || taken == 0xffff) continue;
+        if (gap > 0 && gap <= 10000) m->covered[index] += gap;
+        else m->unknown[index] = 1;
         uint32_t *d = m->down[index];
         d[0]++;
         d[1] += rbs;
@@ -824,11 +908,14 @@ static void sched_turn(int64_t mono) {
         for (int c = 0; c < 8; c++) for (int k = 0; k < 5; k++) wr32(out + 4 + 4 * (c * 5 + k), m->mods[c][k]);
         keep_item((radio << 16) | (0x83 << 8) | 5, out, sizeof out);
         memset(m->mods, 0, sizeof m->mods);
-        uint8_t down[4 + 4 * 8 * LTE_DOWN_WORDS];
+        uint8_t down[4 + 4 * 8 * LTE_DOWN_WORDS + 4 * 8];
         wr32(down, span);
         for (int c = 0; c < 8; c++) for (int k = 0; k < LTE_DOWN_WORDS; k++) wr32(down + 4 + 4 * (c * LTE_DOWN_WORDS + k), m->down[c][k]);
+        for (int c = 0; c < 8; c++) wr32(down + 4 + 4 * (8 * LTE_DOWN_WORDS + c), m->unknown[c] ? 0 : m->covered[c]);
         keep_item((radio << 16) | (0x83 << 8) | 7, down, sizeof down);
         memset(m->down, 0, sizeof m->down);
+        memset(m->covered, 0, sizeof m->covered);
+        memset(m->unknown, 0, sizeof m->unknown);
     }
     for (int radio = 1; radio <= 2; radio++) {
         LteUp *u = &lte_up[radio];
@@ -841,13 +928,43 @@ static void sched_turn(int64_t mono) {
     }
 }
 
+/* ── The modem's service menu: its screens ────────────────────────────── */
+
+/*
+ * The modem draws its service menu over the DM port once it is opened: control 0x9A with 01 01 <part> 10 (part 0x16
+ * "Network Setting", 0x23 the main menu; 00 00 00 10 closes it). A key goes as group 0x08, command 0x09, one byte:
+ * the character a line shows in brackets ("[A]LTE Cell Forbid"), '\\' back. The modem echoes each key (command 0x0A)
+ * and draws the screen that follows as command 0x08: a line count, then per line its number (u16) and 32 characters,
+ * NUL-padded. A line without a key ("LTE 20 [ ]" in a lock form's band list) cannot be chosen this way, and typed
+ * digits change no field (Exynos 5400): numbers are entered only through the vendor's engineering interface.
+ */
+
+/* The last screen the modem drew, as it came; counted and timed for the waits below. */
+static uint8_t *menu_page;
+static int menu_page_len;
+static uint64_t menu_pages;
+static int64_t menu_page_at;
+
+static void menu_drawn(const uint8_t *body, int len) {
+    uint8_t *copy = malloc(len > 0 ? len : 1);
+    if (!copy) return;
+    if (len > 0) memcpy(copy, body, len);
+    free(menu_page);
+    menu_page = copy;
+    menu_page_len = len;
+    menu_pages++;
+    menu_page_at = mono_ms();
+}
+
 static void packet(const uint8_t *p, int n) {
     /* p: from 0x7F to 0x7E. Header: 0x7F, len1 (2), 0, len2 (2), stamp (2), direction, group, command, time (4). */
     if (n < 16 || p[8] != 0xa1) return;
     packet_tick = p[11] | (p[12] << 8) | (p[13] << 16) | ((uint32_t)p[14] << 24);
+    clock_seen(packet_tick);
     int radio = p[9] >> 5, group = p[9] & 0x1f, command = p[10];
     const uint8_t *body = p + 15;
     int len = n - 16;
+    if (group == 0x08 && command == 0x08) { menu_drawn(body, len); return; }
     if (group == 0) {
         if (command == 0x01 && len > 57 && icd_major == 0) {
             /* The start answer: the firmware's name is the first field of its extra string (the rest names the IMEIs). */
@@ -907,6 +1024,7 @@ static void packet(const uint8_t *p, int n) {
     int key = (radio << 16) | (group << 8) | command;
     if (group == 0x01 && command == 0x08) { rrc_fragment(&nr_frag, key, radio, body, len); return; }
     if (group == 0x02 && command == 0x54) { rrc_fragment(&lte_frag, key, radio, body, len); return; }
+    if (group == 0x01 && command == 0x06) { common_parts(&sip_frag, radio, body, len); return; }
     if (group == 0x02 && command == 0x12) lte_dl_record(radio, body, len);
     if (group == 0x02 && command == 0x13) lte_ul_record(radio, body, len);
     /* SIP (common 0x03): IMS messages as text, sent and received. */
@@ -1024,9 +1142,203 @@ static int write_stream(int fd, const char *line) {
     return r;
 }
 
+/* ── The modem's service menu: the app's requests ─────────────────────── */
+
+/* A string field of a request line ("name":"value", no escapes); 0 if absent. */
+static int json_text(const char *line, const char *name, char *out, int n) {
+    char key[40];
+    snprintf(key, sizeof key, "\"%s\"", name);
+    const char *at = strstr(line, key);
+    if (!at) return 0;
+    at += strlen(key);
+    while (*at == ' ' || *at == ':') at++;
+    if (*at != '"') return 0;
+    at++;
+    int k = 0;
+    while (*at && *at != '"' && k < n - 1) out[k++] = *at++;
+    out[k] = 0;
+    return 1;
+}
+
+static long json_number(const char *line, const char *name, long otherwise) {
+    char key[40];
+    snprintf(key, sizeof key, "\"%s\"", name);
+    const char *at = strstr(line, key);
+    if (!at) return otherwise;
+    at += strlen(key);
+    while (*at == ' ' || *at == ':') at++;
+    if (*at != '-' && (*at < '0' || *at > '9')) return otherwise;
+    return strtol(at, NULL, 10);
+}
+
+static int menu_is_open = 0;
+
+/* One request waiting for the modem's next screen; its client gets the answer when it comes (or the wait ends). */
+typedef struct {
+    int fd;                      /* -1: none */
+    uint64_t before;             /* screens counted when the request went out */
+    int64_t deadline;            /* no screen by then: the last one, marked stale */
+    int64_t until_ms;            /* how long after the first screen to wait for one containing `until` */
+    int64_t quiet;               /* a burst of screens ends after this long without one */
+    char until[64];
+} MenuWait;
+static MenuWait menu_wait = {.fd = -1};
+
+/* Line `index` (from 0) of the last screen: its number, and its text up to 32 characters; 0 if there is none. */
+static int menu_line(int index, int *number, char text[33]) {
+    const uint8_t *b = menu_page;
+    int at = 1 + 34 * index;
+    if (!b || menu_page_len < 1 || index < 0 || index >= b[0] || at + 34 > menu_page_len) return 0;
+    *number = b[at] | (b[at + 1] << 8);
+    memcpy(text, b + at + 2, 32);
+    text[32] = 0;
+    return 1;
+}
+
+static void out_json_text(Out *o, const char *p) {
+    char c[8];
+    for (; *p; p++) {
+        unsigned char u = (unsigned char)*p;
+        if (u == '"' || u == '\\') { c[0] = '\\'; c[1] = (char)u; out_add(o, c, 2); }
+        else if (u >= 0x20 && u < 0x7f) out_add(o, p, 1);
+        else { snprintf(c, sizeof c, "\\u%04x", u); out_str(o, c); }
+    }
+}
+
+/* The last screen: {"ok":true,"n":<screens so far>,"lines":[[number,"text"],…]}, as efira-engd answers. */
+static void menu_render(Out *o, int stale) {
+    char tmp[96], text[33];
+    snprintf(tmp, sizeof tmp, "{\"ok\":true,\"n\":%llu", (unsigned long long)menu_pages);
+    out_str(o, tmp);
+    if (stale) out_str(o, ",\"stale\":true");
+    if (menu_pages == 0) out_str(o, ",\"why\":\"the modem drew no menu on its diagnostic port\"");
+    out_str(o, ",\"lines\":[");
+    int number;
+    for (int i = 0; menu_line(i, &number, text); i++) {
+        snprintf(tmp, sizeof tmp, "%s[%d,\"", i ? "," : "", number);
+        out_str(o, tmp);
+        out_json_text(o, text);
+        out_str(o, "\"]");
+    }
+    out_str(o, "]}\n");
+}
+
+/* Whether a line of the last screen contains `text`, case ignored. */
+static int menu_showing(const char *text) {
+    char line[33];
+    int number;
+    for (int i = 0; menu_line(i, &number, line); i++) {
+        for (int k = 0; line[k]; k++) {
+            int m = 0;
+            while (text[m] && line[k + m] && (line[k + m] | 0x20) == (text[m] | 0x20)) m++;
+            if (!text[m]) return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Answers the waiting request once its screen is complete: the first screen, the one containing `until` if asked (at
+ * most until_ms after the first), and the rest of the burst (quiet ms without a new one). Returns the ms until it is
+ * to be looked at again.
+ */
+static int menu_poll(int64_t mono) {
+    MenuWait *w = &menu_wait;
+    if (w->fd < 0) return 500;
+    int ready = 0, stale = 0;
+    int64_t next = w->deadline;
+    if (menu_pages == w->before) {
+        if (mono >= w->deadline) ready = stale = 1;
+    } else if (w->until[0] && !menu_showing(w->until) && mono < w->deadline && mono < menu_page_at + w->until_ms) {
+        next = menu_page_at + w->until_ms < w->deadline ? menu_page_at + w->until_ms : w->deadline;
+    } else if (mono < menu_page_at + w->quiet && mono < w->deadline + w->quiet) {
+        next = menu_page_at + w->quiet;
+    } else {
+        ready = 1;
+    }
+    if (!ready) return next > mono ? (int)(next - mono) : 1;
+    Out o = {0};
+    menu_render(&o, stale);
+    if (o.p) write_all(w->fd, o.p, o.len);
+    free(o.p);
+    w->fd = -1;
+    return 500;
+}
+
+static void menu_key(uint8_t key) { send_frame(0x08, 0x09, &key, 1); }
+
+static int menu_refuse(int fd, const char *why) {
+    char tmp[200];
+    snprintf(tmp, sizeof tmp, "{\"ok\":false,\"error\":\"%s\"}\n", why);
+    return write_all(fd, tmp, strlen(tmp));
+}
+
+/*
+ * The menu's requests (see the top). Each but menu_screen and menu_close sends its frames and parks the client until
+ * the modem's screen (menu_poll). Returns 1 when the answer comes later.
+ */
+static int menu_request(int fd, const char *cmd, const char *line) {
+    if (!strcmp(cmd, "menu_screen") || !strcmp(cmd, "menu_close")) {
+        Out o = {0};
+        if (!strcmp(cmd, "menu_close")) {
+            static const uint8_t close_menu[4] = {0x00, 0x00, 0x00, 0x10};
+            if (menu_is_open) send_control(0x9a, close_menu, 4);
+            menu_is_open = 0;
+            out_str(&o, "{\"ok\":true}\n");
+        } else {
+            menu_render(&o, 0);
+        }
+        int r = o.p ? write_all(fd, o.p, o.len) : -1;
+        free(o.p);
+        return r;
+    }
+    if (menu_wait.fd >= 0) return menu_refuse(fd, "the menu is busy with another request");
+    if (!strcmp(cmd, "menu_open")) {
+        /* The app's parts: 0 the main menu, 1 "Network Setting". */
+        long part = json_number(line, "part", 1);
+        if (part != 0 && part != 1) return menu_refuse(fd, "no such part of the menu on the diagnostic port");
+        uint8_t open_menu[4] = {0x01, 0x01, part == 0 ? 0x23 : 0x16, 0x10};
+        send_control(0x9a, open_menu, 4);
+        menu_is_open = 1;
+    } else if (!strcmp(cmd, "menu_select")) {
+        /* A line is chosen by the key it shows ("[A]LTE Cell Forbid": A); "[=" goes back. */
+        long wanted = json_number(line, "line", -1);
+        char text[33];
+        int number, found = 0;
+        for (int i = 0; menu_line(i, &number, text); i++) if (number == wanted) { found = 1; break; }
+        if (!found) return menu_refuse(fd, "the screen has no such line");
+        const char *t = text;
+        while (*t == ' ') t++;
+        if (t[0] == '[' && t[1] == '=') menu_key('\\');
+        else if (t[0] == '[' && t[1] && t[2] == ']') menu_key((uint8_t)t[1]);
+        else return menu_refuse(fd, "a line without a key cannot be picked over the diagnostic port");
+    } else if (!strcmp(cmd, "menu_back")) {
+        menu_key('\\');
+    } else if (!strcmp(cmd, "menu_text")) {
+        /* Typed characters as keys, then S to enter them. */
+        char text[64];
+        if (!json_text(line, "text", text, sizeof text)) text[0] = 0;
+        for (int i = 0; text[i]; i++) menu_key((uint8_t)text[i]);
+        menu_key('S');
+    } else {
+        return menu_refuse(fd, "unknown command");
+    }
+    MenuWait *w = &menu_wait;
+    int64_t mono = mono_ms();
+    w->before = menu_pages;
+    w->deadline = mono + json_number(line, "wait", MENU_WAIT_MS);
+    w->quiet = json_number(line, "quiet", MENU_QUIET_MS);
+    w->until_ms = json_number(line, "until_ms", MENU_WAIT_MS);
+    if (!json_text(line, "until", w->until, sizeof w->until)) w->until[0] = 0;
+    w->fd = fd;
+    return 1;
+}
+
 static int answer(int fd, const char *line) {
     Out o = {0};
     char tmp[160];
+    char cmd[32];
+    if (json_text(line, "cmd", cmd, sizeof cmd) && !strncmp(cmd, "menu_", 5)) return menu_request(fd, cmd, line);
     if (strstr(line, "\"diag\"")) return write_stream(fd, line);
     if (strstr(line, "\"version\"")) {
         snprintf(tmp, sizeof tmp, "{\"ok\":true,\"version\":\"%s\",\"fw\":\"%s\",\"icd\":\"%d.%d\"}\n", VERSION, firmware, icd_major, icd_minor);
@@ -1062,8 +1374,13 @@ static int answer(int fd, const char *line) {
             out_str(&o, "\"}");
             any = 1;
         }
-        snprintf(tmp, sizeof tmp, "],\"last\":%lld}\n", (long long)(next_number - 1));
+        snprintf(tmp, sizeof tmp, "],\"last\":%lld", (long long)(next_number - 1));
         out_str(&o, tmp);
+        if (clock_set) {
+            snprintf(tmp, sizeof tmp, ",\"clock\":{\"t\":%lld,\"k\":%u}", (long long)clock_at, (unsigned)clock_tick);
+            out_str(&o, tmp);
+        }
+        out_str(&o, "}\n");
     } else {
         out_str(&o, "{\"ok\":false,\"error\":\"unknown command\"}\n");
     }
@@ -1127,7 +1444,7 @@ int main(int argc, char **argv) {
         pf[np++] = (struct pollfd){dm, POLLIN, 0};
         pf[np++] = (struct pollfd){server, POLLIN, 0};
         for (int i = 0; i < MAX_CLIENTS; i++) if (clients[i] >= 0) pf[np++] = (struct pollfd){clients[i], POLLIN, 0};
-        int ready = poll(pf, np, 500);
+        int ready = poll(pf, np, menu_poll(mono_ms()));
         int64_t mono = mono_ms();
         if (mono - last_request > IDLE_MS) break;
         /* Refresh again once the modem has applied the selection: the first refresh can come before that. */
@@ -1138,6 +1455,7 @@ int main(int argc, char **argv) {
         }
         if (ready < 0) { if (errno == EINTR) continue; break; }
         if (pf[0].revents & POLLIN) { read_dm(); last_data = mono; restarted = 0; }
+        menu_poll(mono_ms());
         sched_turn(mono);
         if (stream_level && mono - stream_asked > STREAM_IDLE_MS) stream_set(0);   /* the app stopped asking */
         /* A session that went quiet (another process stopped it) is started again. */
@@ -1164,12 +1482,22 @@ int main(int argc, char **argv) {
             if (i == MAX_CLIENTS) continue;
             char buf[512];
             ssize_t got = read(clients[i], buf, sizeof buf);
-            if (got <= 0) { close(clients[i]); clients[i] = -1; continue; }
+            if (got <= 0) {
+                if (menu_wait.fd == clients[i]) menu_wait.fd = -1;
+                close(clients[i]);
+                clients[i] = -1;
+                continue;
+            }
             for (ssize_t j = 0; j < got; j++) {
                 if (buf[j] == '\n') {
                     lines[i][line_len[i]] = 0;
                     last_request = mono_ms();
-                    if (answer(clients[i], lines[i]) < 0) { close(clients[i]); clients[i] = -1; break; }
+                    if (answer(clients[i], lines[i]) < 0) {
+                        if (menu_wait.fd == clients[i]) menu_wait.fd = -1;
+                        close(clients[i]);
+                        clients[i] = -1;
+                        break;
+                    }
                     line_len[i] = 0;
                 } else if (line_len[i] < (int)sizeof lines[i] - 1) {
                     lines[i][line_len[i]++] = buf[j];
@@ -1178,6 +1506,10 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (menu_is_open) {
+        static const uint8_t close_menu[4] = {0x00, 0x00, 0x00, 0x10};
+        send_control(0x9a, close_menu, 4);
+    }
     stop_session();
     close(dm);
     dmd_restore();

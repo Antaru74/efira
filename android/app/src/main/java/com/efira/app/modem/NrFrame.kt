@@ -96,6 +96,12 @@ data class NrFrame(
      */
     val lteUplinks: Map<LteCellId, Boolean> = emptyMap(),
     /**
+     * Each cell's transmit antenna ports (CRS ports: 1, 2 or 4) as RRC gave them when adding it as an SCell
+     * (radioResourceConfigCommonSCell antennaInfoCommon-r10), by channel and PCI. A Dimensity decodes only its PCell's
+     * PBCH, so an SCell's count comes from here. Kept like [lteWidths] ([withLteBands]).
+     */
+    val lteTxPorts: Map<LteCellId, Int> = emptyMap(),
+    /**
      * The cell group's limit on the phone's total transmit power, dBm: the smaller of physicalCellGroupConfig's p-NR-FR1
      * and p-UE-FR1 (vodafone.de: 23 in SA and on the NSA leg). Both are Need R: a physicalCellGroupConfig without them
      * lifts the limit.
@@ -123,8 +129,8 @@ data class LteCellId(val earfcn: Long, val pci: Int)
  *   (PSCell from its sync, SCells by index). LTE's nr-Config release (or release and add) ends it, as does LTE's
  *   connection ending or restarting; an NR RRC Setup means the SIM is on SA. LTE SIB2: whether NR may be added
  *   (upperLayerIndication-r15).
- * - LTE reconfigurations: the downlink width of each cell added as an SCell and whether it got an uplink
- *   ([NrFrame.lteWidths], [NrFrame.lteUplinks]).
+ * - LTE reconfigurations: the downlink width and transmit ports of each cell added as an SCell and whether it got an
+ *   uplink ([NrFrame.lteWidths], [NrFrame.lteTxPorts], [NrFrame.lteUplinks]).
  * - Power limits: each cell's p-Max with its band (SIB1, a sync, sCellConfigCommon; a sync without frequencyInfoUL
  *   keeps the old one, as for the band), each group's p-NR-FR1 from its CellGroupConfig, ended by RRC Setup and Release.
  */
@@ -184,16 +190,17 @@ class NrFrameTracker(private val decode: (L3Message) -> AsnNode?) {
     }
 
     /**
-     * Adds widths and uplinks of LTE cells an RRC Connection Reconfiguration adds as SCells ([NrFrame.lteWidths],
-     * [NrFrame.lteUplinks]): each sCellToAddModList-r10 (and -Ext-r13) entry with its cell (cellIdentification: PCI and
-     * channel; channels above 65535 in dl-CarrierFreq-v1090) and common part. A cell changed without them keeps both.
-     * True if any is new.
+     * Adds widths, transmit ports and uplinks of LTE cells an RRC Connection Reconfiguration adds as SCells
+     * ([NrFrame.lteWidths], [NrFrame.lteTxPorts], [NrFrame.lteUplinks]): each sCellToAddModList-r10 (and -Ext-r13)
+     * entry with its cell (cellIdentification: PCI and channel; channels above 65535 in dl-CarrierFreq-v1090) and common
+     * part. A cell changed without them keeps them. True if any is new.
      */
     private fun learnLteScells(message: L3Message, slot: Int): Boolean {
         if (message.layer != L3Layer.LTE_RRC || message.name != "RRC Connection Reconfiguration") return false
         val tree = decode(message) ?: return false
         val widths = LinkedHashMap<LteCellId, Double>()
         val uplinks = LinkedHashMap<LteCellId, Boolean>()
+        val ports = LinkedHashMap<LteCellId, Int>()
         for (item in tree.all("sCellToAddModList-r10").flatMap { it.children } + tree.all("sCellToAddModListExt-r13").flatMap { it.children }) {
             val identity = item.child("cellIdentification-r10") ?: item.child("cellIdentification-r13") ?: continue
             val earfcn = (item.child("dl-CarrierFreq-v1090") ?: identity.child("dl-CarrierFreq-r10") ?: identity.child("dl-CarrierFreq-r13"))
@@ -202,11 +209,15 @@ class NrFrameTracker(private val decode: (L3Message) -> AsnNode?) {
             val common = item.child("radioResourceConfigCommonSCell-r10") ?: item.child("radioResourceConfigCommonSCell-r13") ?: continue
             val cell = LteCellId(earfcn, pci)
             uplinks[cell] = common.child("ul-Configuration-r10") != null
-            LTE_WIDTHS[common.child("nonUL-Configuration-r10")?.child("dl-Bandwidth-r10")?.value]?.let { widths[cell] = it }
+            val down = common.child("nonUL-Configuration-r10")
+            LTE_WIDTHS[down?.child("dl-Bandwidth-r10")?.value]?.let { widths[cell] = it }
+            LTE_TX_PORTS[down?.child("antennaInfoCommon-r10")?.child("antennaPortsCount")?.value]?.let { ports[cell] = it }
         }
         if (uplinks.isEmpty()) return false
         val before = sims[slot] ?: NrFrame()
-        val after = before.copy(lteWidths = newest(before.lteWidths, widths), lteUplinks = newest(before.lteUplinks, uplinks))
+        val after = before.copy(
+            lteWidths = newest(before.lteWidths, widths), lteUplinks = newest(before.lteUplinks, uplinks), lteTxPorts = newest(before.lteTxPorts, ports),
+        )
         if (after == before) return false
         sims[slot] = after
         return true
@@ -398,6 +409,8 @@ class NrFrameTracker(private val decode: (L3Message) -> AsnNode?) {
         const val MAX_LTE_CELLS = 64
         /** LTE downlink widths, MHz, by dl-Bandwidth value (RB count). */
         val LTE_WIDTHS = mapOf("n6" to 1.4, "n15" to 3.0, "n25" to 5.0, "n50" to 10.0, "n75" to 15.0, "n100" to 20.0)
+        /** LTE transmit antenna ports by antennaPortsCount value (36.331 AntennaInfoCommon). */
+        val LTE_TX_PORTS = mapOf("an1" to 1, "an2" to 2, "an4" to 4)
         val LTE_NAMES = setOf(
             "RRC Connection Reconfiguration", "RRC Connection Release", "RRC Connection Setup", "RRC Connection Reestablishment", "System Information",
         )

@@ -102,19 +102,25 @@ fun ResolvedSim.withNrPowerLimit(frame: NrFrame?): ResolvedSim {
     val limit = frame?.serving { cell, group -> listOfNotNull(cell.pMax, group.groupPMax).minOrNull() } ?: return this
     val nr = diag.nr.map { c ->
         val band = c.band ?: com.efira.app.modem.qc.nrBandForArfcn(c.arfcn)
-        val dbm = limit(c.pci, c.arfcn, band, c.pcell == true && !c.scg)?.toDouble()
+        val dbm = limit(c.pci, c.arfcn, band, c.isMcgPcell())?.toDouble()
         if (dbm == null || dbm == c.ulPowerLimit) c else c.copy(ulPowerLimit = dbm)
     }
     if (nr.indices.all { nr[it] === diag.nr[it] }) return this
     return ResolvedSim(sim.copy(diag = diag.copy(nr = nr)), operator, primary, secondary, neighbours)
 }
 
+/** Whether a carrier is the MCG PCell: null where the modem did not say (Qualcomm without B823). */
+private fun com.efira.app.modem.qc.DiagNrCarrier.isMcgPcell(): Boolean? = if (scg) false else pcell
+
 /**
  * What [pick] gives for the serving cell of the frame (either group) that a carrier or cell is, found by PCI, SSB
- * channel, band and whether it is the MCG PCell; cells [pick] gives nothing for are passed over. Null when none gives
- * anything.
+ * channel, band and whether it is the MCG PCell ([primary]; null: not known). Cells [pick] gives nothing for are passed
+ * over. A cell with the same PCI and SSB channel comes first; then one RRC gave no SSB channel for, matched by PCI.
+ * The MCG PCell is such a cell (its SSB channel comes only with a sync, so it may be another cell's), and an SCell
+ * can share its PCI on another channel (Jio n78: PCell 100 MHz, SCell 30 MHz, both PCI 302): a carrier known not to be
+ * the PCell does not take the PCell's. Null when none gives anything.
  */
-private fun <T : Any> NrFrame.serving(pick: (cell: NrDuplexing, group: NrFrame) -> T?): ((pci: Int?, ssb: Long?, band: Int?, primary: Boolean) -> T?)? {
+private fun <T : Any> NrFrame.serving(pick: (cell: NrDuplexing, group: NrFrame) -> T?): ((pci: Int?, ssb: Long?, band: Int?, primary: Boolean?) -> T?)? {
     class Told(val pci: Int?, val ssb: Long?, val band: Int?, val value: T, val primary: Boolean)
     val told = buildList {
         fun group(group: NrFrame, master: Boolean) {
@@ -129,13 +135,15 @@ private fun <T : Any> NrFrame.serving(pick: (cell: NrDuplexing, group: NrFrame) 
     }
     if (told.isEmpty()) return null
     return { pci, ssb, band, primary ->
-        told.firstOrNull { t ->
-            (band == null || t.band == null || band == t.band) && when {
-                t.pci != null -> t.pci == pci && (t.ssb == null || t.ssb == ssb)
-                // SIB1 without a PCI (Shannon): only the MCG PCell, matched by band.
-                else -> primary && t.primary && band != null && band == t.band
-            }
-        }?.value
+        fun Told.fits() = band == null || this.band == null || band == this.band
+        (told.firstOrNull { t -> t.fits() && t.pci != null && t.pci == pci && t.ssb != null && t.ssb == ssb }
+            ?: told.firstOrNull { t ->
+                t.fits() && when {
+                    t.pci != null -> t.pci == pci && t.ssb == null && !(t.primary && primary == false)
+                    // SIB1 without a PCI (Shannon): only the MCG PCell, matched by band.
+                    else -> primary == true && t.primary && band != null && band == t.band
+                }
+            })?.value
     }
 }
 
@@ -144,20 +152,22 @@ private fun <T : Any> NrFrame.serving(pick: (cell: NrDuplexing, group: NrFrame) 
  * sCellConfigCommon): the carrier's width, not the BWP the phone is in. In idle an Exynos 5400 reports the initial
  * BWP: 60 MHz on O2.de's 70 MHz n78 (162 of 189 RBs), 20 on vodafone.de's 25 MHz n3 (106 of 133). SCells and PSCells
  * match by PCI and SSB channel; the PCell by PCI where the frame has one (Shannon's SIB1 has none) and by band, so a
- * SIB1 of another cell read while scanning is ignored. The modem's width stays where RRC gave none.
+ * SIB1 of another cell read while scanning is ignored, and never an SCell sharing its PCI ([serving]). The modem's
+ * width stays where RRC gave none.
  */
 fun ResolvedSim.withNrWidths(frame: NrFrame?): ResolvedSim {
     val width = frame?.serving { cell, _ -> cell.widthMhz } ?: return this
     val diag = sim.diag
     val nr = diag?.nr?.map { c ->
         val band = c.band ?: com.efira.app.modem.qc.nrBandForArfcn(c.arfcn)
-        val mhz = width(c.pci, c.arfcn, band, c.pcell == true && !c.scg) ?: return@map c
+        val mhz = width(c.pci, c.arfcn, band, c.isMcgPcell()) ?: return@map c
         if (mhz == c.bandwidthMhz) c else c.copy(bandwidthMhz = mhz)
     }
     val renamed = IdentityHashMap<RadioCell, RadioCell>()
     for (cell in sim.cells) {
         if (cell.rat != Rat.NR || cell.role == CellRole.NEIGHBOUR) continue
         val band = cell.band ?: cell.arfcn?.let { com.efira.app.modem.qc.nrBandForArfcn(it.toLong()) }
+        // In SA the PCell is PRIMARY and its SCells SECONDARY; beside LTE the leg is SECONDARY, matched in its own group.
         val mhz = width(cell.pci, cell.arfcn?.toLong(), band, cell.role == CellRole.PRIMARY) ?: continue
         if (cell.bandwidthKhz != mhz * 1000) renamed[cell] = cell.copy(bandwidthKhz = mhz * 1000)
     }

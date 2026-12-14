@@ -210,6 +210,7 @@
     <string name="fact_cause_video">Video call</string>
     <string name="fact_cause_sms">SMS</string>
     <string name="fact_cause_emergency">Emergency call</string>
+    <string name="fact_cause_emergency_for">Emergency call: %1$s</string>
     <string name="fact_cause_priority">Priority access</string>
     <string name="fact_cause_delay_tolerant">Delay-tolerant data</string>
     <string name="fact_cause_area_update">RNA update</string>
@@ -533,7 +534,9 @@
     <string name="modem_forcing_released">Cell lock released</string>
     <string name="modem_forcing_after_restart">%1$s — after the phone restarts</string>
     <string name="modem_forcing_lock_pending">Lock changed but not applied yet: restart the modem.</string>
+    <string name="modem_forcing_lock_pending_phone">Lock changed but not applied yet: restart the phone.</string>
     <string name="modem_forcing_types_put_back">The phone\'s system restored its own network types. On this phone only the types chosen in its settings stick.</string>
+    <string name="modem_forcing_channel_phone_hint">A whole channel on this SIM is set and released only when the modem starts. This phone can\'t restart the modem alone, so it applies after a phone restart.</string>
     <string name="modem_forcing_channel_restart_hint">A whole channel on this SIM is set and released by a modem restart, which the app does: up to a minute without service on both SIMs.</string>
     <string name="modem_forcing_lock_restart_hint">Applied on modem restart; the app restarts it (~15 s without service).</string>
     <string name="modem_forcing_channels">Whole channel</string>
@@ -560,6 +563,11 @@
     <string name="modem_sessions_none">No sessions yet. Toggle airplane mode to register again.</string>
     <string name="modem_caps">Modem capabilities</string>
     <string name="modem_caps_shannon_none">No uecap_log_file since the modem started. Toggle airplane mode, then «Read again».</string>
+    <string name="modem_caps_shannon_no_files">This modem has no band combination files to read. The combinations show here from the UE Capability Information SIM %1$d sends when it registers: none in this session yet. Toggle airplane mode to send one.</string>
+    <string name="modem_caps_sent_note">From the last UE Capability Information SIM %1$d sent (Signaling, %2$s): this modem has no combination files. It is what the phone reported to that network, which can narrow it to the bands it asks about, so the modem may support more.</string>
+    <string name="modem_caps_shannon_series_files">This modem\'s band combination files serve several phone models and don\'t say which combinations are this phone\'s. The combinations show here from the UE Capability Information SIM %1$d sends when it registers: none in this session yet. Toggle airplane mode to send one.</string>
+    <string name="modem_caps_sent_note_series">From the last UE Capability Information SIM %1$d sent (Signaling, %2$s): this modem\'s combination files serve several phone models and don\'t say which combinations are this phone\'s. It is what the phone reported to that network, which can narrow it to the bands it asks about, so the modem may support more.</string>
+    <string name="modem_caps_variant_note">EN-DC and NR CA: this file\'s combinations for the hardware of model %1$s; the last UE Capability Information SIM %2$d sent (Signaling, %3$s) matches them. LTE CA: from that UE Capability Information — this modem keeps LTE combinations outside these files, and the network can narrow them to the bands it asks about.</string>
     <string name="modem_caps_shannon_reading">Reading the modem\'s files…</string>
     <string name="modem_caps_shannon_asked">taken by the modem %1$s</string>
     <string name="modem_caps_shannon_lte_pick">LTE file in use is unknown — pick one:</string>
@@ -627,6 +635,8 @@
     <string name="modem_caps_share_logs">Modem logs</string>
     <string name="modem_caps_share_logs_hint">The modem\'s own logs the lists were read from</string>
     <string name="modem_caps_share_files_hint">The modem\'s files the lists were read from, .zip</string>
+    <string name="modem_caps_share_hex">Message in hex</string>
+    <string name="modem_caps_share_hex_hint">One UE Capability Information with every container shown, .txt for capability decoders</string>
     <string name="modem_caps_share_as_file">file, %1$s</string>
     <string name="modem_caps_share_failed">Could not share: %1$s</string>
     <!-- Combo sharing as an efira.app link (links/ComboLink.kt). -->
@@ -644,13 +654,17 @@
     <string name="modem_capinfo_1024qam">DL 1024-QAM</string>
     <string name="modem_capinfo_1024qam_two">%1$s (2 layers)</string>
     <string name="modem_capinfo_note">Only what was sent to the network; the full list is in Info.</string>
+    <string name="modem_capinfo_joined">Also sent</string>
+    <string name="modem_capinfo_later">%1$s, %2$s later</string>
+    <string name="modem_capinfo_earlier">%1$s, %2$s earlier</string>
     <string name="modem_radio_apply_note">«Apply» turns the radio off for ~2 s.</string>
     <string name="modem_radio_note">Changes apply at once, except those marked «after a modem restart». «Put back» restores the original values.</string>
     <string name="modem_radio_written">Written. Some changes act after the modem restarts.</string>
     <string name="modem_radio_applied">Applied.</string>
     <string name="modem_radio_undo">Put back</string>
     <string name="modem_radio_restart">Restart the modem</string>
-    <string name="modem_restart_hint">Flushes EFS, then restarts the modem subsystem over DIAG. Up to a minute without service; the phone stays on. Needs restart level RELATED.</string>
+    <string name="modem_restart_hint">Flushes EFS, then restarts the modem subsystem over DIAG. Up to a minute without service; the phone stays on. Only where the kernel restarts the modem alone (restart level RELATED or recovery enabled).</string>
+    <string name="modem_restart_blocked">Not on this phone: %1$s. Restart the phone instead.</string>
     <string name="modem_restart_hint_shannon">Modem reboot via telephony: a few seconds without service; locks apply after it.</string>
     <string name="modem_restart_waiting">Waiting for the modem…</string>
     <string name="modem_restart_done">The modem answers again (%1$d s).</string>
@@ -747,6 +761,8 @@
     <string name="modem_caps_sim_home">Home network</string>
     <string name="modem_caps_sim_oplmn">Operator preferred networks (%1$d)</string>
     <string name="modem_caps_sim_locations">Last registration (as the card has it)</string>
+    <string name="modem_caps_sim_emergency">Emergency numbers on the card</string>
+    <string name="modem_caps_sim_emergency_none">No service category</string>
     <string name="modem_caps_sim_more">Show %1$d more</string>
     <string name="modem_caps_sim_services">USIM services (%1$d)</string>
     <string name="modem_caps_sim_suci_off">Off · IMSI sent in the clear</string>
@@ -862,6 +878,8 @@
     <string name="speed_no_network">No network connection</string>
     <string name="speed_vpn">A VPN is on over Wi-Fi, and Android lets apps use only the VPN. Turn off Wi-Fi or the VPN.</string>
     <string name="speed_server_failed">The server did not answer: %1$s</string>
+    <string name="speed_rate_limited">Rate limited: the server refuses more tests from this IP address for now (HTTP 429). Wait a few minutes or pick another server.</string>
+    <string name="speed_pick_server">Pick another server</string>
     <string name="speed_history">History</string>
     <string name="speed_history_clear">Clear</string>
     <string name="speed_history_empty">No tests yet.</string>

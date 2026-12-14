@@ -23,6 +23,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -563,54 +564,89 @@ internal fun LogsSheet(visible: Boolean, onDismiss: () -> Unit, services: EfiraA
         }
         Hairline(colors.border)
         val session = live
-        val liveEntry = session?.let { s -> entries.firstOrNull { it.key == s.file.path } }
+        val reading by modem.recording.collectAsStateWithLifecycle()
+        // Dropped with the log it asks about and with the sheet.
+        var discarding by remember(session, visible) { mutableStateOf(false) }
+        // The last log written, for the row under it while that row folds away; not state, as it is set while composing.
+        val lastLog = remember { arrayOfNulls<ModemSession>(1) }.also { if (session != null) it[0] = session }
         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(stringResource(R.string.modem_log_current), style = AppType.xs, color = colors.mutedForeground)
-            if (session == null) {
-                Text(stringResource(R.string.modem_log_current_none), style = AppType.sm, color = colors.foreground)
-            } else {
-                val saved = liveEntry?.saved == true || store.isSaved(session.file)
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Column(Modifier.weight(1f)) {
-                        Text(session.file.nameWithoutExtension, style = AppType.smMedium, color = colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(liveMeta(session, revision.value), style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    val folder = if (saved) liveEntry?.folder ?: store.folderOf(session.file) else null
-                    AnimatedContent(
-                        saved to folder,
-                        transitionSpec = { fadeIn(tween(FOLD_MS)) togetherWith fadeOut(tween(FOLD_MS)) using SizeTransform(clip = false) },
-                        contentAlignment = Alignment.CenterEnd,
-                        label = "live-saved",
-                    ) { (isSaved, into) ->
-                        if (isSaved) {
-                            Text(
-                                if (into == null) stringResource(R.string.modem_log_saved) else stringResource(R.string.modem_log_saved_in, into),
-                                style = AppType.xsSemibold, color = colors.emerald, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 140.dp),
+            // Keyed by the session itself: a new log fades in, a save (a new file name) does not. All three states take
+            // [LIVE_ROW]: the list under it grows with a lag (animateContentSize), so a change in height would move the
+            // whole sheet.
+            AnimatedContent(
+                session to (discarding && session != null),
+                transitionSpec = { fadeIn(tween(FOLD_MS)) togetherWith fadeOut(tween(FOLD_MS)) using SizeTransform(clip = false) },
+                contentAlignment = Alignment.CenterStart,
+                label = "live-log",
+            ) { (log, asking) ->
+                Box(Modifier.fillMaxWidth().heightIn(min = LIVE_ROW), contentAlignment = Alignment.CenterStart) {
+                    when {
+                        // Between an ended log and the reading that starts the next one.
+                        log == null -> Text(stringResource(if (reading) R.string.modem_log_current_next else R.string.modem_log_current_none), style = AppType.sm, color = colors.foreground)
+                        asking -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(stringResource(R.string.modem_log_discard_confirm), style = AppType.sm, color = colors.foreground, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            AppButton(stringResource(R.string.modem_log_cancel), { discarding = false }, kind = ButtonKind.OUTLINE, height = 36.dp, contentPadding = PaddingValues(horizontal = 12.dp))
+                            AppButton(
+                                stringResource(R.string.modem_log_discard),
+                                { modem.discardLog(log)?.let { ending -> scope.launch { ending.join(); refresh++ } } ?: run { discarding = false } },
+                                icon = R.drawable.ic_delete, height = 36.dp, iconGap = 6.dp, contentPadding = PaddingValues(horizontal = 12.dp),
                             )
-                        } else {
-                            AppButton(stringResource(R.string.modem_log_save), { naming = Naming.SaveLive(session, LogStore.stamp(session.firstAt), store.savedWhenEnded(session.file)) }, icon = R.drawable.ic_floppy, height = 36.dp)
+                        }
+                        else -> {
+                            val entry = entries.firstOrNull { it.key == log.file.path }
+                            val saved = entry?.saved == true || store.isSaved(log.file)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(log.file.nameWithoutExtension, style = AppType.smMedium, color = colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(liveMeta(log, revision.value), style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                // Ends the log and deletes it; the next reading starts a new one (ModemMonitor.discardLog).
+                                Box(
+                                    Modifier.size(36.dp).background(colors.background, HeaderShape).border(1.dp, colors.border, HeaderShape)
+                                        .pressable({ discarding = true }, shape = HeaderShape),
+                                    contentAlignment = Alignment.Center,
+                                ) { AppIcon(R.drawable.ic_delete, tint = colors.foreground, size = 18.dp, description = stringResource(R.string.modem_log_discard)) }
+                                val folder = if (saved) entry?.folder ?: store.folderOf(log.file) else null
+                                AnimatedContent(
+                                    saved to folder,
+                                    transitionSpec = { fadeIn(tween(FOLD_MS)) togetherWith fadeOut(tween(FOLD_MS)) using SizeTransform(clip = false) },
+                                    contentAlignment = Alignment.CenterEnd,
+                                    label = "live-saved",
+                                ) { (isSaved, into) ->
+                                    if (isSaved) {
+                                        Text(
+                                            if (into == null) stringResource(R.string.modem_log_saved) else stringResource(R.string.modem_log_saved_in, into),
+                                            style = AppType.xsSemibold, color = colors.emerald, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 140.dp),
+                                        )
+                                    } else {
+                                        AppButton(stringResource(R.string.modem_log_save), { naming = Naming.SaveLive(log, LogStore.stamp(log.firstAt), store.savedWhenEnded(log.file)) }, icon = R.drawable.ic_floppy, height = 36.dp)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                // A saved log keeps being written to; this ends it, and the next reading starts a new one
-                // (ModemMonitor.startNewLog).
-                com.efira.app.ui.filters.Reveal(saved) {
-                    Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        AnimatedContent(recordFolder, Modifier.weight(1f), transitionSpec = { fadeIn(tween(FOLD_MS)) togetherWith fadeOut(tween(FOLD_MS)) using SizeTransform(clip = false) }, label = "record-into") { into ->
-                            Text(
-                                if (into == null) stringResource(R.string.modem_log_new_hint) else stringResource(R.string.modem_log_record_into_hint, into),
-                                style = AppType.xs, color = colors.mutedForeground,
-                            )
-                        }
-                        AppButton(
-                            stringResource(R.string.modem_log_new),
-                            { modem.startNewLog(session)?.let { ending -> scope.launch { ending.join(); refresh++ } } },
-                            kind = ButtonKind.OUTLINE, icon = R.drawable.ic_plus, height = 34.dp, iconGap = 8.dp, contentPadding = PaddingValues(horizontal = 12.dp),
+            }
+            val saved = session != null && (entries.firstOrNull { it.key == session.file.path }?.saved == true || store.isSaved(session.file))
+            // A saved log keeps being written to; this ends it, and the next reading starts a new one
+            // (ModemMonitor.startNewLog).
+            com.efira.app.ui.filters.Reveal(saved) {
+                Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    AnimatedContent(recordFolder, Modifier.weight(1f), transitionSpec = { fadeIn(tween(FOLD_MS)) togetherWith fadeOut(tween(FOLD_MS)) using SizeTransform(clip = false) }, label = "record-into") { into ->
+                        Text(
+                            if (into == null) stringResource(R.string.modem_log_new_hint) else stringResource(R.string.modem_log_record_into_hint, into),
+                            style = AppType.xs, color = colors.mutedForeground,
                         )
                     }
+                    AppButton(
+                        stringResource(R.string.modem_log_new),
+                        { lastLog[0]?.let(modem::startNewLog)?.let { ending -> scope.launch { ending.join(); refresh++ } } },
+                        kind = ButtonKind.OUTLINE, icon = R.drawable.ic_plus, height = 34.dp, iconGap = 8.dp, contentPadding = PaddingValues(horizontal = 12.dp),
+                    )
                 }
-                if (session.writeFailed) Text(stringResource(R.string.modem_log_write_failed), style = AppType.xs, color = colors.destructive, modifier = Modifier.padding(top = 4.dp))
             }
+            if (session?.writeFailed == true) Text(stringResource(R.string.modem_log_write_failed), style = AppType.xs, color = colors.destructive, modifier = Modifier.padding(top = 4.dp))
         }
         val others = entries.filter { it.key != session?.file?.path }
         val search = remember(query) { LogSearch(query) }
@@ -832,6 +868,9 @@ internal fun LogsSheet(visible: Boolean, onDismiss: () -> Unit, services: EfiraA
         }
     }
 }
+
+/** Height of the line under «Recording now»: a log's name and its meta, or two lines of a question. */
+private val LIVE_ROW = 40.dp
 
 /** How long a search outlives the sheet's closing, ms: past its way out. */
 private const val SEARCH_KEPT_MS = 400L

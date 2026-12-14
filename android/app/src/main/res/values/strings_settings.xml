@@ -37,6 +37,9 @@
     <string name="set_raw_diag_off">Off</string>
     <string name="set_raw_diag_standard">Standard</string>
     <string name="set_raw_diag_all">Everything</string>
+    <!-- Shannon: Forcing and the engineering menu over the modem's diagnostic port (Settings.shannonMenuOverPort). -->
+    <string name="set_menu_over_port">Modem menu via diagnostic port</string>
+    <string name="set_menu_over_port_hint">Shannon with root, being tested. Forcing and the engineering menu reach the modem\'s own menu through its diagnostic port instead of the phone\'s engineering interface, which Galaxy phones lack. No cell locks this way.</string>
     <!-- Notes per raw DIAG level (RawDiagAll.kt). -->
     <string name="set_raw_diag_off_note">Recommended. Small logs with everything the app shows. Enough for everyday use.</string>
     <string name="set_raw_diag_standard_note">Adds the modem\'s diagnostic logs that drive-test apps record. Tens of MB an hour. For opening the logs in desktop log analyzers. Over DCI some modems restart during fast downloads: if yours does, set DIAG reading to Memory device.</string>
@@ -79,6 +82,15 @@
     <string name="set_shot_trim_hint">The screenshot ends just below the content: the empty space under a full page or a short page is cut. Screen in the preview keeps it.</string>
     <string name="set_shot_caption">Caption</string>
     <string name="set_shot_caption_hint">The Efira logo, the phone model and the time under each screenshot.</string>
+    <string name="set_shot_popups">Hide pop-ups</string>
+    <string name="set_shot_popups_none">None</string>
+    <string name="set_shot_popup_replay">Log timeline</string>
+    <string name="set_shot_popup_replay_hint">The player of an opened log or a held moment. Left out, its time and the log\'s name go into the caption.</string>
+    <string name="set_shot_popup_speed">Speed test</string>
+    <string name="set_shot_popup_speed_hint">Leave it shown to keep the result in the screenshot.</string>
+    <string name="set_shot_popup_script">Script</string>
+    <string name="set_shot_popup_script_hint">The bar of a running script.</string>
+    <string name="set_shot_popups_note">The pop-ups kept move down into the place of those left out. Update and log loading bars are always left out.</string>
 
     <!-- App updates from efira.app. -->
     <string name="update_title">Updates</string>

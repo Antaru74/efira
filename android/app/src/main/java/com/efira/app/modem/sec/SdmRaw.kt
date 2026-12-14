@@ -82,5 +82,13 @@ class SdmRaw(val at: Long, val icd: Int, val sims: List<SdmSimRaw>) {
         fun signalCode(group: Int, command: Int): Int = 0x6000 + ((group and 0x1F) shl 8) + (command and 0xFF)
 
         fun isSignal(code: Int): Boolean = code in 0x6000..0x7FFF
+
+        /**
+         * The modem clock as the helper read it (v39), logged with the signalling under its own code: [QcLogRaw.at] our
+         * time, [QcLogRaw.tick] the modem's. No message; com.efira.app.modem.log.TickTimes times what the modem kept by it.
+         */
+        const val CLOCK = 0x9400
+
+        fun clock(at: Long, tick: Long): com.efira.app.modem.qc.QcLogRaw = com.efira.app.modem.qc.QcLogRaw(0, at, 0, CLOCK, ByteArray(0), tick)
     }
 }

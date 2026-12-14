@@ -140,8 +140,8 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
             stop()
             return
         }
-        // At the end: start over.
-        val from = if (cursor.session.stepFrom(cursor.at, 1) == null) cursor.session.firstReadingAt ?: cursor.at else cursor.at
+        // At the end: start over where the log opened.
+        val from = if (cursor.session.stepFrom(cursor.at, 1) == null) cursor.session.openingAt() ?: cursor.at else cursor.at
         held.value = cursor.copy(at = from, playing = true)
         if (!scrubbing) play()
     }
@@ -205,8 +205,7 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
                     // Cancelled (another log opened meanwhile): stop reading instead of loading two at once.
                     ModemSession.load(log, monitor.decoder, monitor.gnbLengths) { ensureActive(); progress.value = it }
                 }
-                val first = session.firstReadingAt ?: session.firstAt
-                held.value = Cursor(session, first, log = log)
+                held.value = Cursor(session, session.openingAt() ?: session.firstAt, log = log)
             } catch (failure: Exception) {
                 if (failure is kotlinx.coroutines.CancellationException) throw failure
                 onFailure(failure)

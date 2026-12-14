@@ -79,7 +79,7 @@ class ModemMonitor(
     private val qualcomm = QualcommSource(context, memoryDevice = { settings.modemDiagMemoryDevice.value }, rawDiag = { settings.modemRawDiag.value.level })
     private val shannon = com.efira.app.modem.sec.ShannonSource(context, rawDiag = { settings.modemRawDiag.value.level })
     private val mediatek = com.efira.app.modem.mtk.MediatekSource(context, android, rawDiag = { settings.modemRawDiag.value.level })
-    private val shannonForcing = com.efira.app.modem.sec.ShannonForcing(context)
+    private val shannonForcing = com.efira.app.modem.sec.ShannonForcing(context) { menuOverPort() }
 
     /** Without root: telephony data read as the shell user via Shizuku. */
     private val shell = com.efira.app.modem.shizuku.ShellReading { reading, layout, got -> mediatek.withEm(reading, layout, got) }
@@ -93,12 +93,15 @@ class ModemMonitor(
     /** Bands seen in readings; without root, the only hint of the modem's bands. */
     private val seenBands = SeenBands(context)
 
+    /** LTE and NR channels seen per network: a band lock on MediaTek without root lists them. */
+    private val seenChannels = SeenChannels(context)
+
     /** Forcing without root: telephony calls as the shell user via Shizuku (Android 11+). */
-    val shizuku = com.efira.app.modem.shizuku.ShizukuForcing(context, scope, seenBands) { slot, fresh -> cellsOf(slot, fresh) }
+    val shizuku = com.efira.app.modem.shizuku.ShizukuForcing(context, scope, seenBands, seenChannels) { slot, fresh -> cellsOf(slot, fresh) }
 
     /** Forcing on rooted Shannon phones without the menu ([menuless]): the no-root path, with root's shell user. */
     private val shellByRoot by lazy {
-        com.efira.app.modem.shizuku.ShizukuForcing(context, scope, seenBands, { slot, fresh -> cellsOf(slot, fresh) }, com.efira.app.modem.shizuku.RootLender)
+        com.efira.app.modem.shizuku.ShizukuForcing(context, scope, seenBands, seenChannels, { slot, fresh -> cellsOf(slot, fresh) }, com.efira.app.modem.shizuku.RootLender)
     }
 
     /** True once a non-Pixel Shannon modem reports no engineering menu (Pixels always have one). Kept per process. */
@@ -106,6 +109,21 @@ class ModemMonitor(
 
     /** Forcing goes through Android's radio interface despite root ([shellByRoot]). */
     val forcingByAndroid: StateFlow<Boolean> get() = menuless
+
+    /**
+     * [menuless] as it holds now: with the menu over the diagnostic port ([menuOverPort]) the menu is there after all,
+     * so the flag is cleared and Forcing goes through it.
+     */
+    private fun menulessNow(): Boolean {
+        if (menuless.value && menuOverPort()) menuless.value = false
+        return menuless.value
+    }
+
+    /**
+     * The Shannon menu goes over the diagnostic port: switched on ([Settings.shannonMenuOverPort]) where it is offered.
+     * A value restored from another phone's settings file does not count where the switch is not shown.
+     */
+    private fun menuOverPort(): Boolean = settings.shannonMenuOverPort.value && com.efira.app.modem.sec.ShannonForcing.portOffered
 
     /** Forcing's radio-interface path: Shizuku's, or root's without the menu. */
     private val shellForcing: com.efira.app.modem.shizuku.ShizukuForcing get() = if (menuless.value) shellByRoot else shizuku
@@ -232,7 +250,7 @@ class ModemMonitor(
             after != null -> logs.nextSession(after.first, at)
             else -> logs.newSession(at)
         }
-        val fresh = ModemSession.live(file, logMeta(at), processor)
+        val fresh = ModemSession.live(file, logMeta(at), processor, shannon.decoding)
         lastPlace?.takeIf { at - lastPlaceAt < PLACE_FRESH_MS }?.let { fresh.addPlace(at, it) }
         // Journal lines from before this log (a helper starts before the first reading).
         for (line in ModemJournal.drain()) fresh.addApp(line.at, line.slot, line.text)
@@ -369,6 +387,7 @@ class ModemMonitor(
         when (reading) {
             is Reading.Cells -> {
                 seenBands.add(reading.snapshot.sims.flatMap { it.cells })
+                seenChannels.add(reading.snapshot.sims)
                 val at = reading.snapshot.takenAt
                 // Every reading is logged, even one right after another ([ModemSession.addReading] says why).
                 val session = sessionFor(at)
@@ -439,6 +458,25 @@ class ModemMonitor(
         return scope.launch(Dispatchers.IO) {
             sampleRaws(session, all = true)
             closeLog(session)
+            runCatching { logs.prune() }
+        }
+    }
+
+    /**
+     * Ends [session] like [startNewLog] and deletes its log, saved or not (else returns null when it is no longer being
+     * written). The returned job closes and deletes it.
+     */
+    fun discardLog(session: ModemSession): Job? {
+        synchronized(sessionLock) {
+            if (live.value !== session) return null
+            live.value = null
+        }
+        ModemJournal.add("A new log was started; the one before it was discarded")
+        changes.update { it + 1 }
+        return scope.launch(Dispatchers.IO) {
+            runCatching { session.close() }
+            // Deleted while still counted as written, so a prune never packs or moves it first.
+            synchronized(sessionLock) { logs.discard(session.file) }
             runCatching { logs.prune() }
         }
     }
@@ -576,7 +614,7 @@ class ModemMonitor(
     /** Reads what a SIM is forced to, after applying [command] if given; changes survive a reboot. */
     suspend fun force(slot: Int, command: ForcingCommand? = null): ForcingResult = kotlinx.coroutines.withContext(Dispatchers.IO) {
         asked(slot, command)
-        if (forcingViaShizuku || menuless.value) return@withContext forceWithoutRoot(slot, command)
+        if (forcingViaShizuku || menulessNow()) return@withContext forceWithoutRoot(slot, command)
         try {
             val (state, failure) = if (com.efira.app.modem.sec.ShannonSource.likely()) {
                 val answer = shannonForcing.control(slot, command)
@@ -843,12 +881,18 @@ class ModemMonitor(
 
     suspend fun engScreen(): com.efira.app.modem.sec.EngScreen = kotlinx.coroutines.withContext(Dispatchers.IO) { shannonForcing.engScreen() }
 
+    /** The menu's parts that can be opened now (fewer over the diagnostic port). */
+    fun engParts(): List<Int> = shannonForcing.engParts()
+
+    /** True while only menu lines with a key can be picked (over the diagnostic port). */
+    fun engKeysOnly(): Boolean = shannonForcing.engKeysOnly()
+
     fun engClose() {
         scope.launch(Dispatchers.IO) { runCatching { shannonForcing.engClose() } }
     }
 
     /** Shannon NV (root): names from the firmware, values over the AT channel. */
-    private val shannonNv by lazy { com.efira.app.modem.sec.ShannonNv(context) }
+    private val shannonNv by lazy { com.efira.app.modem.sec.ShannonNv.of(context) }
 
     suspend fun nvNames(): List<String> = kotlinx.coroutines.withContext(Dispatchers.IO) { shannonNv.names() }
 
@@ -1257,7 +1301,8 @@ class ModemMonitor(
         @SuppressLint("MissingPermission")
         val forbidden = runCatching { telephony?.forbiddenPlmns }.getOrNull().orEmpty().toSet() + codes(card?.fplmn)
         val result = journaled("Network scan", slot) { com.efira.app.modem.shizuku.ShellCalls.scan(subscription, home, forbidden, onProgress) }
-        seenBands.add(result.networks.flatMap { it.cells })
+        for (network in result.networks) BandRegion.of(network.mcc)?.let { seenBands.add(network.cells, it) }
+        seenChannels.add(result.networks.flatMap { it.cells }, null)
         live.value?.addNote(System.currentTimeMillis(), slot, "Network scan (Shizuku): ${result.networks.size} networks, ${result.networks.sumOf { it.cells.size }} cells")
         return result
     }
@@ -1345,6 +1390,8 @@ class ModemMonitor(
     private suspend fun lteChannelOnRestart(slot: Int, channels: List<Int>): String? {
         qualcomm.lteChannelItem(slot, channels)?.let { return it }
         channelPending += slot
+        // Where the modem can't be restarted alone the lock waits for the phone's restart, as the page says.
+        if (restartRefusal() != null) return null
         val started = System.currentTimeMillis()
         restartState.value = RestartStatus(true, started)
         val failure = restartModem(slot)
@@ -1359,6 +1406,39 @@ class ModemMonitor(
 
     /** The last modem restart requested (null: none yet). */
     val restart: StateFlow<RestartStatus?> get() = restartState
+
+    private val restartBlockState = MutableStateFlow<String?>(null)
+
+    /**
+     * Why this phone can't restart the modem alone: over DIAG (Qualcomm with root) the kernel would take the whole
+     * phone down, or doesn't say. Null where it can, on other modems and until [checkRestart].
+     */
+    val restartBlock: StateFlow<String?> get() = restartBlockState
+
+    /** The kernel's answer ([QualcommSource.restartRefusal]), read once per app run; [restartProbed] once read. */
+    @Volatile private var restartProbe: String? = null
+    @Volatile private var restartProbed = false
+
+    /** Reads [restartBlock] for the way the modem restarts now. */
+    suspend fun checkRestart() {
+        kotlinx.coroutines.withContext(Dispatchers.IO) { restartRefusal() }
+    }
+
+    /** [restartBlock] for the way the modem restarts now, read when needed; null where it isn't over DIAG. */
+    private fun restartRefusal(): String? {
+        val overDiag = !(throughShell || menuless.value) && !com.efira.app.modem.sec.ShannonSource.likely() && !com.efira.app.modem.mtk.MediatekSource.likely()
+        // Asking `su` before the user granted root would raise the root manager's prompt.
+        if (!overDiag || com.efira.app.modem.qc.RootShell.access.value != com.efira.app.modem.qc.RootAccess.GRANTED) {
+            restartBlockState.value = null
+            return null
+        }
+        if (!restartProbed) {
+            restartProbe = runCatching { qualcomm.restartRefusal() }.getOrElse { it.message ?: it.javaClass.simpleName }
+            restartProbed = true
+        }
+        restartBlockState.value = restartProbe
+        return restartProbe
+    }
 
     /** Starts a modem restart in the monitor's scope, so it outlives the UI that asked; does nothing while one runs. */
     fun startRestart(slot: Int) {
@@ -1378,7 +1458,7 @@ class ModemMonitor(
     suspend fun restartModem(slot: Int = 0): String? = kotlinx.coroutines.withContext(Dispatchers.IO) {
         val started = System.currentTimeMillis()
         var platform: String? = null
-        val failure = if (throughShell || menuless.value) {
+        val failure = if (throughShell || menulessNow()) {
             // Telephony's modem reboot via Shizuku (else the SIM's radio off and on), or via root's shell user without
             // the menu.
             shellForcing.restartModem(slot)
@@ -1390,7 +1470,7 @@ class ModemMonitor(
         } else if (com.efira.app.modem.mtk.MediatekSource.likely()) {
             "MediaTek: the modem restart is not available yet"
         } else {
-            runCatching { qualcomm.restartModem() }.getOrElse { it.message ?: it.javaClass.simpleName }
+            restartRefusal() ?: runCatching { qualcomm.restartModem() }.getOrElse { it.message ?: it.javaClass.simpleName }
         }
         live.value?.addNote(started, slot, "Modem restart" + (platform?.let { " ($it)" } ?: "") + (failure?.let { " — $it" } ?: ""))
         // Radio settings and channel locks waiting for a modem start have had it.

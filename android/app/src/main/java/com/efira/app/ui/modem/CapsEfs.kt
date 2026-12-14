@@ -163,15 +163,17 @@ internal fun ColumnScope.EfsBrowser(modem: ModemMonitor, visible: Boolean, slot:
     if (lock.asking) UnlockCard({ lock.open = true; lock.asking = false }) { lock.asking = false }
     report?.let { EfsReportCard(it) { report = null } }
     if (wrote || restart?.running == true) {
+        val blocked = restartBlock(modem)
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.efs_restart_note), style = AppType.xs, color = colors.amber, modifier = Modifier.weight(1f))
             Spacer(Modifier.width(8.dp))
             AppButton(
                 stringResource(if (restart?.running == true) R.string.modem_restart_waiting else R.string.modem_radio_restart),
                 { modem.startRestart(slot) }, kind = ButtonKind.OUTLINE, height = 34.dp,
-                enabled = restart?.running != true, loading = restart?.running == true,
+                enabled = restart?.running != true && blocked == null, loading = restart?.running == true,
             )
         }
+        RestartBlockedLine(blocked, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp))
         RestartStatusLine(restart)
     }
     Hairline(colors.border.copy(alpha = colors.border.alpha * 0.6f))

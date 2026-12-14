@@ -116,6 +116,7 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.CAUSE_VIDEO -> R.string.fact_cause_video
     FactKind.CAUSE_SMS -> R.string.fact_cause_sms
     FactKind.CAUSE_EMERGENCY -> R.string.fact_cause_emergency
+    FactKind.CAUSE_EMERGENCY_FOR -> R.string.fact_cause_emergency_for
     FactKind.CAUSE_PRIORITY -> R.string.fact_cause_priority
     FactKind.CAUSE_DELAY_TOLERANT -> R.string.fact_cause_delay_tolerant
     FactKind.CAUSE_AREA_UPDATE -> R.string.fact_cause_area_update

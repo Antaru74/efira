@@ -4,6 +4,7 @@ import android.content.ContextWrapper
 import android.content.SharedPreferences
 import com.efira.app.modem.ModemProcessor
 import com.efira.app.modem.asn1.MessageDecoder
+import com.efira.app.modem.sec.SdmState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -54,7 +55,7 @@ class LogStoreTest {
         // would keep writing into the unlinked file and lose everything after its first seconds.
         val store = LogStore(Folders(temp()))
         var file = store.newSession(1_000_000)
-        val live = ModemSession.live(file, meta, ModemProcessor(decoder))
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), SdmState())
         var at = 1_000_000L
         fun lines(count: Int) {
             repeat(count) {
@@ -90,7 +91,7 @@ class LogStoreTest {
         val store = LogStore(Folders(temp()))
         val now = System.currentTimeMillis()
         val first = store.newSession(now)
-        val live = ModemSession.live(first, meta, ModemProcessor(decoder))
+        val live = ModemSession.live(first, meta, ModemProcessor(decoder), SdmState())
         live.addApp(now, -1, "line")
         live.drain()
         val saved = store.saveLive(first, "Drive", "Trips")
@@ -120,7 +121,7 @@ class LogStoreTest {
         val before = (0 until 3).map { n ->
             val startedAt = 1_000_000L + n * 60_000L
             val file = store.newSession(startedAt)
-            ModemSession.live(file, meta, ModemProcessor(decoder)).apply {
+            ModemSession.live(file, meta, ModemProcessor(decoder), SdmState()).apply {
                 addApp(startedAt + 1, -1, "line")
                 close()
             }
@@ -130,7 +131,7 @@ class LogStoreTest {
         }
         // A reading started a new session, still empty at the prune: it is kept and counts, so two older ones stay.
         val file = store.newSession(2_000_000)
-        val live = ModemSession.live(file, meta, ModemProcessor(decoder))
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), SdmState())
         store.prune()
         assertTrue(file.exists())
         assertEquals(listOf(false, true, true), before.map { it.exists() })
@@ -153,7 +154,7 @@ class LogStoreTest {
         val second = store.nextSession(kept, 2_000_000)
         assertEquals("mapping (2)", second.nameWithoutExtension)
         assertTrue(store.isSaved(second))
-        val live = ModemSession.live(second, meta, ModemProcessor(decoder))
+        val live = ModemSession.live(second, meta, ModemProcessor(decoder), SdmState())
         live.addApp(2_000_001, -1, "goes on")
         store.closed(kept)
         store.prune()
@@ -186,7 +187,7 @@ class LogStoreTest {
     /** A one-line log saved as [name] (the store still treats it as being written). */
     private fun savedLog(store: LogStore, startedAt: Long, name: String): File {
         val file = store.newSession(startedAt)
-        ModemSession.live(file, meta, ModemProcessor(decoder)).apply {
+        ModemSession.live(file, meta, ModemProcessor(decoder), SdmState()).apply {
             addApp(startedAt + 1, -1, "line")
             close()
         }
@@ -198,7 +199,7 @@ class LogStoreTest {
         // Saved into a folder while recording, then the folder is renamed (also by case only) and deleted: the session
         // keeps writing into the file wherever it now is, and nothing is lost.
         val store = LogStore(Folders(temp()))
-        val live = ModemSession.live(store.newSession(1_000_000), meta, ModemProcessor(decoder))
+        val live = ModemSession.live(store.newSession(1_000_000), meta, ModemProcessor(decoder), SdmState())
         var at = 1_000_000L
         fun lines(count: Int) {
             repeat(count) {
@@ -243,7 +244,7 @@ class LogStoreTest {
     fun aFolderStaysWhenItsLastLogMovesOut() {
         val store = LogStore(Folders(temp()))
         val file = store.newSession(1_000_000)
-        ModemSession.live(file, meta, ModemProcessor(decoder)).apply {
+        ModemSession.live(file, meta, ModemProcessor(decoder), SdmState()).apply {
             addApp(1_000_001, -1, "line")
             close()
         }
@@ -295,7 +296,7 @@ class LogStoreTest {
         val dir = temp()
         val home = File(dir, "Documents/Efira")
         val store = withHome(dir, home)
-        val live = ModemSession.live(store.newSession(1_000_000), meta, ModemProcessor(decoder))
+        val live = ModemSession.live(store.newSession(1_000_000), meta, ModemProcessor(decoder), SdmState())
         assertEquals(File(home, LogStore.UNSAVED), live.file.parentFile)
         assertEquals(false, store.isSaved(live.file))
         assertEquals(null, store.folderOf(live.file))
@@ -332,7 +333,7 @@ class LogStoreTest {
 
         // Saving a closed session moves it out of Unsaved.
         val closed = store.newSession(5_000_000)
-        ModemSession.live(closed, meta, ModemProcessor(decoder)).apply {
+        ModemSession.live(closed, meta, ModemProcessor(decoder), SdmState()).apply {
             addApp(5_000_001, -1, "line")
             close()
         }
@@ -366,7 +367,7 @@ class LogStoreTest {
         fun closedSession(store: LogStore, n: Int): File {
             val startedAt = 1_000_000L + n * 60_000L
             val file = store.newSession(startedAt)
-            ModemSession.live(file, meta, ModemProcessor(decoder)).apply {
+            ModemSession.live(file, meta, ModemProcessor(decoder), SdmState()).apply {
                 addApp(startedAt + 1, -1, "line")
                 close()
             }
@@ -392,7 +393,7 @@ class LogStoreTest {
         val folders = Folders(File(dir, "app"))
         val before = LogStore(folders, home)
         val file = before.newSession(1_000_000)
-        ModemSession.live(file, meta, ModemProcessor(decoder)).apply {
+        ModemSession.live(file, meta, ModemProcessor(decoder), SdmState()).apply {
             addApp(1_000_001, -1, "line")
             close()
         }
@@ -427,7 +428,7 @@ class LogStoreTest {
         // Sessions go into a new unsaved folder of their own; the saved log is not counted among them.
         repeat(4) { n ->
             val file = store.newSession(2_000_000L + n)
-            ModemSession.live(file, meta, ModemProcessor(decoder)).apply {
+            ModemSession.live(file, meta, ModemProcessor(decoder), SdmState()).apply {
                 addApp(2_000_001L + n, -1, "line")
                 close()
             }
@@ -448,7 +449,7 @@ class LogStoreTest {
         first.recordFolder = "Drive"
         val file = first.newSession(1_000_000)
         assertEquals(File(home, "Drive"), file.parentFile)
-        ModemSession.live(file, meta, ModemProcessor(decoder)).apply {
+        ModemSession.live(file, meta, ModemProcessor(decoder), SdmState()).apply {
             addApp(1_000_001, -1, "line")
             drain()
         }

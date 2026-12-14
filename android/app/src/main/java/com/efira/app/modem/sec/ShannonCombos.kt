@@ -26,11 +26,24 @@ class ShannonCombos {
         val askedAt: Long,
         /** The source files by name, unchanged: the modem's log, the carrier file, the LTE file. */
         val sources: List<Pair<String, ByteArray>> = emptyList(),
+        /** An Exynos 5300's files: no lists in [set] until the phone's hardware variant is known ([ShannonVariant]). */
+        val series: Series? = null,
     )
+
+    /**
+     * Files of a whole phone series ([UeCapConfig.perSeries]): what the modem took last ([log]) and the carrier file
+     * holding it ([file], named [name]), each with every hardware variant's combinations, and the phone's model code.
+     */
+    class Series(val name: String, val log: UeCapConfig.NrFile, val file: UeCapConfig.NrFile, val sku: String?, val askedAt: Long)
 
     /** Why the lists could not be read, with a readable message. */
     class Failure(val kind: Kind, message: String) : IOException(message) {
-        enum class Kind { NO_ROOT, NO_LOG, NO_FILE }
+        /**
+         * [NO_FILES]: the phone has no combination files at all (none on an Exynos 5123). [SERIES_FILES]: its files
+         * serve the whole phone series and don't tell this phone's combinations apart ([UeCapConfig.perSeries], an
+         * Exynos 5300).
+         */
+        enum class Kind { NO_ROOT, NO_LOG, NO_FILE, NO_FILES, SERIES_FILES }
     }
 
     private var cached: Pair<String, Result>? = null
@@ -43,17 +56,21 @@ class ShannonCombos {
             L=${'$'}(ls -t $LOG_DIR 2>/dev/null | grep '^uecap_log_file-' | head -1)
             if [ -n "${'$'}L" ]; then echo "log ${'$'}L ${'$'}(stat -c %Y $LOG_DIR/${'$'}L) ${'$'}(base64 -w0 $LOG_DIR/${'$'}L)"; fi
             echo "map ${'$'}(base64 -w0 $DIR/ap_plmn_mapping.binarypb 2>/dev/null)"
+            echo "sku ${'$'}(getprop ro.boot.hardware.sku)"
             O=${'$'}(getprop persist.vendor.modem.uecapconfig.ota.directory); [ -z "${'$'}O" ] && O=$OTA_DIR
             for d in $DIR "${'$'}O"; do [ -d "${'$'}d" ] && ls -l "${'$'}d" | while read -r m n u g s rest; do echo "file ${'$'}d ${'$'}s ${'$'}{rest##* }"; done; done
             for m in /data/adb/modules/*; do [ -e "${'$'}m/disable" ] || [ -e "${'$'}m/remove" ] || ls "${'$'}m/system/vendor/firmware/uecapconfig/" "/data/adb/metamodule/mnt/${'$'}{m##*/}/system/vendor/firmware/uecapconfig/" 2>/dev/null | grep -v -e ':${'$'}' -e '^${'$'}' | sed 's/^/module /'; done
             """.trimIndent(),
         )
-        val logLine = first.firstOrNull { it.startsWith("log ") }?.split(' ')
-            ?: throw Failure(Failure.Kind.NO_LOG, "no uecap_log_file")
+        if (first.none { it.startsWith("file ") || it.startsWith("module ") }) throw Failure(Failure.Kind.NO_FILES, "no combination files in $DIR")
+        // Files of a whole series: without the modem's log there is nothing to check a variant against.
+        val series = UeCapConfig.perSeries(first.filter { it.startsWith("file ") }.mapNotNull { it.split(' ').getOrNull(3) })
+        fun noLog(why: String) = Failure(if (series) Failure.Kind.SERIES_FILES else Failure.Kind.NO_LOG, why)
+        val logLine = first.firstOrNull { it.startsWith("log ") }?.split(' ') ?: throw noLog("no uecap_log_file")
         val logName = logLine.getOrNull(1).orEmpty()
         val askedAt = (logLine.getOrNull(2)?.toLongOrNull() ?: 0L) * 1000
-        val logBytes = logLine.getOrNull(3)?.let(::decode)
-        val log = logBytes?.let(UeCapConfig::nr) ?: throw Failure(Failure.Kind.NO_LOG, "$logName: not readable")
+        val logBytes = logLine.getOrNull(3)?.let(::decode) ?: throw noLog("$logName: not readable")
+        val log = UeCapConfig.nr(logBytes) ?: throw noLog("$logName: not readable")
         val names = first.firstOrNull { it.startsWith("map ") }?.removePrefix("map ")?.trim()?.takeIf { it.isNotEmpty() }
             ?.let(::decode)?.let(UeCapConfig::carrierNames).orEmpty()
         // All files by path; one in the update directory wins over the system file of the same name.
@@ -63,8 +80,12 @@ class ShannonCombos {
             if (!SAFE.matches(name) || !SAFE_DIR.matches(parts[1])) null else Listed(parts[1], name, parts[2].toLongOrNull() ?: 0L)
         }
         val modules = first.filter { it.startsWith("module ") }.map { it.removePrefix("module ").trim() }.toSet()
-        val key = "$logName|${lteChoice.orEmpty()}|" + files.joinToString("|") { "${it.path}:${it.size}" }.hashCode()
+        val key = "$logName@$askedAt|${lteChoice.orEmpty()}|" + files.joinToString("|") { "${it.path}:${it.size}" }.hashCode()
         cached?.let { (known, result) -> if (known == key) return result }
+        if (series) {
+            val sku = first.firstOrNull { it.startsWith("sku ") }?.removePrefix("sku ")?.trim()?.takeIf { it.isNotEmpty() }
+            return series(log, logName, logBytes, askedAt, files, sku).also { cached = key to it }
+        }
 
         // The carrier file of the carrier the log's ID maps to (PLATFORM when the map names none).
         val carrier = names[log.id] ?: if (log.id == 0L) "PLATFORM" else null
@@ -104,13 +125,28 @@ class ShannonCombos {
             files = listOfNotNull(nrPick.name, ltePick?.name?.takeIf { lteFile != null }),
         )
         val sources = listOfNotNull(
-            logBytes?.let { logName to it },
+            logName to logBytes,
             nrBytes[nrPick.path]?.let { nrPick.name to it },
             ltePick?.let { pick -> lteBytes?.takeIf { lteFile != null }?.let { pick.name to it } },
         )
         val result = Result(set, nrPick.name, ltePick?.name?.takeIf { lteFile != null }, choices, askedAt, sources)
         cached = key to result
         return result
+    }
+
+    /**
+     * An Exynos 5300's: the carrier file holding [log], found by carrier number (no carrier map there). No lists yet:
+     * which combinations are this phone's is decided against what it sent ([ShannonVariant]).
+     */
+    private fun series(log: UeCapConfig.NrFile, logName: String, logBytes: ByteArray, askedAt: Long, files: List<Listed>, sku: String?): Result {
+        val headers = headers(files)
+        val read = contents(files.filter { headers[it.path]?.id == log.id })
+            .mapNotNull { (listed, bytes) -> UeCapConfig.nr(bytes)?.let { Triple(listed, it, bytes) } }
+        val pick = UeCapConfig.holding(log, read.map { it.first to it.second })?.let { listed -> read.first { it.first == listed } }
+            ?: throw Failure(Failure.Kind.SERIES_FILES, "no file holds the ${log.size} combinations of $logName")
+        val name = pick.first.name
+        val set = CaComboSet(null, null, null, null, null, emptySet(), askedAt, emptyList(), files = listOf(name))
+        return Result(set, name, null, emptyList(), askedAt, listOf(logName to logBytes, name to pick.third), Series(name, log, pick.second, sku, askedAt))
     }
 
     private class Listed(val dir: String, val name: String, val size: Long) {

@@ -27,7 +27,7 @@ enum class FactKind(val tone: FactTone) {
 
     // Connection establishment cause.
     CAUSE_DATA(FactTone.PLAIN), CAUSE_SIGNALLING(FactTone.PLAIN), CAUSE_ANSWER(FactTone.PLAIN), CAUSE_VOICE(FactTone.PLAIN),
-    CAUSE_VIDEO(FactTone.PLAIN), CAUSE_SMS(FactTone.PLAIN), CAUSE_EMERGENCY(FactTone.WARN), CAUSE_PRIORITY(FactTone.PLAIN),
+    CAUSE_VIDEO(FactTone.PLAIN), CAUSE_SMS(FactTone.PLAIN), CAUSE_EMERGENCY(FactTone.WARN), CAUSE_EMERGENCY_FOR(FactTone.WARN), CAUSE_PRIORITY(FactTone.PLAIN),
     CAUSE_DELAY_TOLERANT(FactTone.PLAIN), CAUSE_AREA_UPDATE(FactTone.PLAIN),
 
     // Connection.
@@ -1615,7 +1615,8 @@ class MessageFacts {
                     else -> number?.let { MessageFact(FactKind.CALL_IN, it) } ?: MessageFact(FactKind.CALL_IN_ANY)
                 }
             }
-            "Emergency Setup" -> out += MessageFact(FactKind.CAUSE_EMERGENCY)
+            "Emergency Setup" -> out += value("emergencyCategory")?.takeIf { '(' in it }?.let(::words)?.takeIf { it != "no category" }
+                ?.let { MessageFact(FactKind.CAUSE_EMERGENCY_FOR, it) } ?: MessageFact(FactKind.CAUSE_EMERGENCY)
             "Alerting" -> out += MessageFact(FactKind.RINGING)
             "Connect" -> out += MessageFact(FactKind.ANSWERED)
             "Disconnect", "Release", "Release Complete" -> value("causeValue")?.let { cause ->
@@ -1864,7 +1865,8 @@ class MessageFacts {
                     ussd(text) != null -> Unit
                     // Within a call: hold if media stops in one or both directions, else another change.
                     sip.header("To", "t")?.contains(";tag=") == true -> out += MessageFact(if (held) FactKind.CALL_HOLD else FactKind.CALL_UPDATE)
-                    sip.firstLine.contains("urn:service:sos", ignoreCase = true) -> out += MessageFact(FactKind.CAUSE_EMERGENCY)
+                    sip.firstLine.contains("urn:service:sos", ignoreCase = true) -> out += SOS_SERVICE.find(sip.firstLine)?.groupValues?.get(1)?.lowercase()
+                        ?.let { MessageFact(FactKind.CAUSE_EMERGENCY_FOR, SOS_NAMES[it] ?: it) } ?: MessageFact(FactKind.CAUSE_EMERGENCY)
                     sip.firstLine.contains("conf", ignoreCase = true) && sip.firstLine.contains("factory", ignoreCase = true) -> out += MessageFact(FactKind.CONFERENCE)
                     message.uplink == true -> out += number(sip.header("To", "t"))?.let { MessageFact(FactKind.CALL_OUT, it) } ?: MessageFact(FactKind.CALL_OUT_ANY)
                     else -> {
@@ -2393,6 +2395,15 @@ class MessageFacts {
             "System Information Type 1", "System Information Type 2", "System Information Type 4", "System Information Type 13", "Immediate Assignment",
             "Physical Information", "Paging Request Type 1", "Paging Request Type 2", "Paging Request Type 3", "Handover Failure", "Assignment Failure",
         )
+        /** The emergency service of an IMS emergency call: "urn:service:sos.ambulance" (RFC 5031, eCall per TS 24.229). */
+        private val SOS_SERVICE = Regex("urn:service:sos\\.([a-z][a-z.-]*)", RegexOption.IGNORE_CASE)
+
+        /** Services that 24.008's emergency category also has, under its names; the rest are shown as the URN says. */
+        private val SOS_NAMES = mapOf(
+            "police" to "police", "ambulance" to "ambulance", "fire" to "fire brigade", "marine" to "marine guard", "mountain" to "mountain rescue",
+            "ecall.manual" to "manually initiated eCall", "ecall.automatic" to "automatically initiated eCall",
+        )
+
         /** 2G/3G NAS messages that assign a new temporary identity. */
         private val GIVES_TMSI = setOf("Location Updating Accept", "TMSI Reallocation Command", "Attach Accept", "Routing Area Update Accept", "P-TMSI Reallocation Command")
         private val GSM_RMAC = setOf(

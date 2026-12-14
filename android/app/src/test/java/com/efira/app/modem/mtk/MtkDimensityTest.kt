@@ -278,6 +278,27 @@ class MtkDimensityTest {
         assertEquals(0x10dd60 / 1e6, layers.pdcpUp!!, 1e-6)
     }
 
+    @Test
+    fun lteReceiveAntennasOnlyFromTheFourChainRecord() {
+        val all = records("dimensity8400_lte.txt")
+        val chains = all.single { it.code == MtkIcdLayouts.LTE_RX }
+        fun pcell(list: List<MtkNr.Record>) = DiagStats.parse(MtkLte.statistics(list)!!).carriers.first()
+        // Every chain at -145 dBm (not measured in that record, as for most of an SCell's): no count, so the cell's
+        // last one is held, rather than the serving measurement's RX0 and RX1 counted as two.
+        val empty = chains.body.copyOf().also { b -> for (k in 0..3) { b[4 + 2 * k] = 0x6F; b[5 + 2 * k] = 0xFF.toByte() } }
+        val quiet = pcell(all - chains + MtkNr.Record(chains.code, chains.ageMs, empty))
+        assertNull(quiet.rxAntennas)
+        assertEquals(2, quiet.rsrpRx!!.size)
+        // A modem without the four-chain record: the serving measurement's two.
+        assertEquals(2, pcell(all - chains).rxAntennas)
+        // A record from before a handover: PCell index 0 measured PCI 175 after it, so the chains are the old cell's.
+        val serving = all.filter { it.code == MtkIcdLayouts.LTE_SERVING }.minBy { it.ageMs }
+        val moved = serving.body.copyOf().also { it[1] = (it[1].toInt() or 1).toByte() }
+        val after = pcell(all + MtkNr.Record(serving.code, chains.ageMs - 10, moved))
+        assertEquals(175, after.pci)
+        assertNull(after.rxAntennas)
+    }
+
     /** The relevant lines of a Dimensity 8400's md1_mdmlayout, as the helper passes them on. */
     private val layout = MtkLayout.parse(
         """

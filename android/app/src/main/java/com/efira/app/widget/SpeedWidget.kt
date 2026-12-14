@@ -66,6 +66,13 @@ class SpeedWidget : AppWidgetProvider() {
                 Failure.NO_CELLULAR -> context.getString(R.string.speed_no_cellular)
                 Failure.NO_NETWORK -> context.getString(R.string.speed_no_network)
                 Failure.VPN -> context.getString(R.string.speed_vpn)
+                Failure.RATE_LIMITED -> context.getString(R.string.speed_rate_limited)
+                Failure.DAILY_LIMIT -> {
+                    val provider = state.server?.kind?.provider
+                    val next = state.detail?.toLongOrNull()?.let { android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date(it)) }
+                    context.getString(R.string.speed_daily_limit, provider?.let { context.getString(it.label) } ?: "—", provider?.testsPerDay ?: 0, next ?: "—")
+                }
+                Failure.CONSENT -> context.getString(R.string.speed_consent_needed)
                 Failure.SERVER -> context.getString(R.string.speed_server_failed, state.detail ?: "—")
             }.takeIf { state.phase == Phase.FAILED }
             if (state.running) {

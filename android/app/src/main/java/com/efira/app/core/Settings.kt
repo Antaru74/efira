@@ -32,7 +32,9 @@ enum class MapVariant(val key: String) { AUTO("auto"), LIGHT("light"), DARK("dar
 class CameraPosition(val lat: Double, val lon: Double, val zoom: Double)
 
 /** What colours the modem track: a serving-cell metric, or the cell itself. */
-enum class TrackMetric(val key: String) { RSRP("rsrp"), RSRQ("rsrq"), SINR("sinr"), RSSI("rssi"), TX_POWER("txpower"), CELL("cell") }
+enum class TrackMetric(val key: String) {
+    RSRP("rsrp"), RSRQ("rsrq"), SINR("sinr"), RSSI("rssi"), TX_POWER("txpower"), DOWN("down"), UP("up"), CELL("cell"),
+}
 
 /**
  * Location source for the map track and the distances to sites. ALL is Android's fused location (else GPS, with
@@ -233,6 +235,10 @@ class Settings(private val context: Context) {
     val screenshotTrim: Stored<Boolean> = boolValue("screenshotTrim", true)
     // Logo, phone and time caption under own screenshots (ui/shot/ShotCaption.kt); default off.
     val screenshotCaption: Stored<Boolean> = boolValue("screenshotCaption", false)
+    // Pop-up bars own screenshots leave out (ui/shot/ShotPopups.kt): log timeline and script by default.
+    val screenshotHideReplay: Stored<Boolean> = boolValue("screenshotHideReplay", true)
+    val screenshotHideSpeedTest: Stored<Boolean> = boolValue("screenshotHideSpeedTest", false)
+    val screenshotHideScript: Stored<Boolean> = boolValue("screenshotHideScript", true)
     /**
      * Qualcomm with root: DIAG via memory-device mode for the built-in modem while no other app uses that mode; off,
      * via DCI alongside other diagnostic apps. External modems always use memory-device mode. Default off.
@@ -244,6 +250,12 @@ class Settings(private val context: Context) {
      * muxraw. Logs grow many times larger, so it defaults to off.
      */
     val modemRawDiag: Stored<RawDiag> = enumValue("modemRawDiagLevel", RawDiag.OFF, RawDiag.entries) { it.key }
+    /**
+     * Shannon with root: Forcing and the engineering menu drive the modem's own menu over its diagnostic port instead
+     * of the vendor's engineering HAL, which Galaxy phones lack. No cell locks that way. Default off; offered only where
+     * that HAL is missing, and on a Pixel in debug builds (ShannonForcing.portOffered).
+     */
+    val shannonMenuOverPort: Stored<Boolean> = boolValue("shannonMenuOverPort", false)
     /** Location source ([GpsSource]). */
     val modemGps: Stored<GpsSource> = enumValue("modemGps", GpsSource.ALL, GpsSource.entries) { it.key }
     /** Checks GPS fixes for spoofing and uses network location while they are spoofed (PhonePlace). Default on. */
@@ -315,6 +327,16 @@ class Settings(private val context: Context) {
         }
         scoped("modemSccInk", all, { SccColors.parse(prefs.getString(it, null)) }) { own, value -> putString(own, value.key) }
     }
+    /** Bands and carriers shown in their own colours ([Highlights]); none by default. */
+    val modemHighlights: SimScoped<Highlights> = run {
+        val all = Stored(Highlights.parse(prefs.getString("modemHighlights", null)) ?: Highlights()) {
+            prefs.edit().putString("modemHighlights", it.key).apply()
+        }
+        scoped("modemHighlights", all, { Highlights.parse(prefs.getString(it, null)) }) { own, value -> putString(own, value.key) }
+    }
+    /** Where the highlights show, a switch per place ([HighlightPlace]); all on by default. */
+    private val highlightPlaces: Map<HighlightPlace, SimScoped<Boolean>> = HighlightPlace.entries.associateWith { scopedBool(it.key, true) }
+    fun highlightPlace(place: HighlightPlace): SimScoped<Boolean> = highlightPlaces.getValue(place)
     /** Row limit per cell table, serving cells included; 0 shows every cell. */
     val modemRowsNrNsa: SimScoped<Int> = scopedInt("modemRowsNrNsa", 6)
     val modemRowsNrSa: SimScoped<Int> = scopedInt("modemRowsNrSa", 8)
@@ -356,9 +378,9 @@ class Settings(private val context: Context) {
     /** Every choice with per-SIM overrides, so a SIM's overrides can be reset together. */
     val simScoped: List<SimScoped<*>> = listOf(
         nrCellIdFormat, pciFormat, tacFormat, lteCellIdFormat, wcdmaLacFormat, wcdmaCellIdFormat, gsmLacFormat, gsmCellIdFormat, gnbLength,
-        modemNamesSide, modemDensePages, modemTitleVoice, modemCellsHead, modemCaLayout, modemSccInk, modemRowsNrNsa, modemRowsNrSa, modemRowsLte, modemRowsOlder, modemDenseRows, modemServingShade, modemSameCellBeams, modemChartLine, modemChartFill,
+        modemNamesSide, modemDensePages, modemTitleVoice, modemCellsHead, modemCaLayout, modemSccInk, modemHighlights, modemRowsNrNsa, modemRowsNrSa, modemRowsLte, modemRowsOlder, modemDenseRows, modemServingShade, modemSameCellBeams, modemChartLine, modemChartFill,
         modemListOrder, modemSignallingHints, modemSignallingHeaders, modemSignallingFollow, modemMessagePane, modemLegends,
-    )
+    ) + highlightPlaces.values
 
     private fun boolValue(key: String, default: Boolean) =
         Stored(prefs.getBoolean(key, default)) { prefs.edit().putBoolean(key, it).apply() }

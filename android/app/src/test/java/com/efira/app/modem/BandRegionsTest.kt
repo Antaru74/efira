@@ -41,6 +41,18 @@ class BandRegionsTest {
     }
 
     @Test
+    fun aLockOfMostBandsKeepsTheListShort() {
+        // Every band but B20 held: listing the held bands would show the whole modem list.
+        val lte = setOf(1, 2, 3, 4, 5, 7, 8, 12, 13, 20, 28, 66, 71)
+        val held = lte - 20
+        val groups = BandGroups.of(BandFamily.LTE, lte, BandRegion.EUROPE, held = held)
+        assertEquals(listOf(1, 3, 7, 8, 20, 28), groups.main)
+        assertEquals(listOf(2, 4, 5, 12, 13, 66, 71), groups.rest)
+        assertTrue(BandGroups.most(held, lte))
+        assertTrue(!BandGroups.most(setOf(1, 3, 7, 8, 20, 28), lte))
+    }
+
+    @Test
     fun nothingToFoldAwayIsOneList() {
         // Shannon NR SA list of European bands plus n41: a single leftover is not split off.
         val nr = setOf(1, 3, 7, 8, 20, 28, 41, 78)

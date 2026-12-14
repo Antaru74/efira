@@ -42,6 +42,8 @@ class ModemService : Service() {
     @Volatile
     private var shownAt = 0L
     private var awake: PowerManager.WakeLock? = null
+    /** The foreground service type the service runs with now; see [type]. */
+    private var applied = 0
 
     private val monitor: ModemMonitor get() = (application as EfiraApp).services.modem
 
@@ -53,15 +55,8 @@ class ModemService : Service() {
     override fun onCreate() {
         super.onCreate()
         channel()
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val located = listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
-                .any { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
-            // Location goes into the log with the readings, so keep it in the background when permitted.
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or (if (located) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0)
-        } else {
-            0
-        }
-        ServiceCompat.startForeground(this, NOTIFICATION, notification(getString(R.string.modem_service_reading), null), type)
+        applied = type()
+        ServiceCompat.startForeground(this, NOTIFICATION, notification(getString(R.string.modem_service_reading), null), applied)
         // A partial wake lock while reading: with the screen off the CPU would sleep between readings and leave gaps in
         // the log. A foreground service's wake lock holds in Doze too.
         awake = getSystemService(PowerManager::class.java)?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "efira:modem")
@@ -77,7 +72,9 @@ class ModemService : Service() {
         if (intent?.action == ACTION_STOP) {
             end()
             runCatching { getSystemService(ActivityManager::class.java)?.appTasks?.forEach { it.finishAndRemoveTask() } }
+            return START_NOT_STICKY
         }
+        retype()
         // Runs the widget's speed test here, with the modem read meanwhile, so the result carries the cell.
         if (intent?.action == ACTION_SPEED_TEST) (application as EfiraApp).services.speedTests.start()
         return START_NOT_STICKY
@@ -105,6 +102,38 @@ class ModemService : Service() {
         sleep()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    /**
+     * The foreground service type that keeps location in the background along with the readings (it goes into the log
+     * with them). Android 14 and later take location only while a location permission is granted, so it's added then.
+     * Android 10–13 check no permission for it, and without it they hand no location to a service in the background:
+     * 0 there means "no type", not the manifest's.
+     */
+    private fun type(): Int = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
+            val located = listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                .any { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or (if (located) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0)
+        }
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        else -> 0
+    }
+
+    /**
+     * Takes location in once it was granted after the service started (Android 14+): each [start] comes here. Android
+     * allows that only with the app in front; otherwise the service keeps its type until the next start.
+     */
+    private fun retype() {
+        val type = type()
+        if (type == applied) return
+        runCatching { ServiceCompat.startForeground(this, NOTIFICATION, notification(getString(R.string.modem_service_reading), null), type) }
+            .onSuccess {
+                applied = type
+                // The next reading puts the cell back into the notification.
+                shown = ""
+                shownAt = 0L
+            }
     }
 
     /** Releases the wake lock once nothing is read any more. */
@@ -245,7 +274,10 @@ class ModemService : Service() {
             runCatching { context.getSystemService(ActivityManager::class.java)?.appTasks?.forEach { it.finishAndRemoveTask() } }
         }
 
-        /** Starts background reading once the modem page opens; repeat calls do nothing. */
+        /**
+         * Starts background reading once the modem page opens; repeat calls only take in a location permission granted
+         * since.
+         */
         fun start(context: Context) {
             runCatching { ContextCompat.startForegroundService(context, Intent(context, ModemService::class.java)) }
         }

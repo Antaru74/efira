@@ -11,9 +11,9 @@ import kotlin.math.sqrt
 
 /**
  * A colour legend's key: an element the modem bars show (LTE_ and NR_ separate), i.e. a measurement ([level], which
- * provides the defaults) on a RAT.
+ * provides the defaults) on a RAT; [rat] null for the map track's rates, which are not per RAT.
  */
-internal enum class LegendKey(val rat: Rat, val level: Level, val title: String, val unit: String) {
+internal enum class LegendKey(val rat: Rat?, val level: Level, val title: String, val unit: String) {
     LTE_RSRP(Rat.LTE, Level.RSRP, "RSRP", "dBm"),
     LTE_RSRQ(Rat.LTE, Level.RSRQ, "RSRQ", "dB"),
     LTE_RSSI(Rat.LTE, Level.RSSI, "RSSI", "dBm"),
@@ -32,7 +32,9 @@ internal enum class LegendKey(val rat: Rat, val level: Level, val title: String,
     GSM_RXLEV(Rat.GSM, Level.RXLEV, "RxLev", "dBm"),
     GSM_C2I(Rat.GSM, Level.C2I, "C/I", "dB"),
     GSM_RXQUAL(Rat.GSM, Level.RXQUAL, "RxQual", ""),
-    GSM_TXPOWER(Rat.GSM, Level.GSM_TX_POWER, "MS TxPower", "dBm");
+    GSM_TXPOWER(Rat.GSM, Level.GSM_TX_POWER, "MS TxPower", "dBm"),
+    DOWN_RATE(null, Level.DOWN, "DL", "Mbps"),
+    UP_RATE(null, Level.UP, "UL", "Mbps");
 
     /** The built-in legend. */
     val default: Legend get() = level.defaultLegend()
@@ -40,7 +42,7 @@ internal enum class LegendKey(val rat: Rat, val level: Level, val title: String,
     companion object {
         /**
          * The key for a measurement on [rat]: UMTS and GSM have their own; LTE's serve everything except NR. Headroom is
-         * shown for NR only.
+         * shown for NR only; rates have one each.
          */
         fun of(level: Level, rat: Rat): LegendKey = when (level) {
             Level.HEADROOM -> NR_HEADROOM
@@ -50,6 +52,8 @@ internal enum class LegendKey(val rat: Rat, val level: Level, val title: String,
             Level.C2I -> GSM_C2I
             Level.RXQUAL -> GSM_RXQUAL
             Level.GSM_TX_POWER -> GSM_TXPOWER
+            Level.DOWN -> DOWN_RATE
+            Level.UP -> UP_RATE
             else -> entries.first { it.level == level && it.rat == (if (rat == Rat.NR) Rat.NR else Rat.LTE) }
         }
     }

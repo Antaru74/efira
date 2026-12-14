@@ -1,7 +1,9 @@
 package com.efira.app.modem.sec
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -23,6 +25,21 @@ class UeCapConfigTest {
         assertEquals("PLATFORM", UeCapConfig.carrierOf("PLATFORM_11376227466629817631.binarypb"))
         assertEquals("lte", UeCapConfig.carrierOf("lte_2160127815.binarypb"))
         assertNull(UeCapConfig.variant("lte_2160127815.binarypb"))
+    }
+
+    @Test
+    fun exynos5300FilesServeTheWholeSeries() {
+        // Names in /vendor/firmware/uecapconfig of a Pixel 7 / 8 firmware (Android 15): no number, no LTE file, no map.
+        val series = listOf("1_1_DE.binarypb", "3_UK.binarypb", "EU_COMMON1.binarypb", "IN_GEN2.binarypb", "TMO.binarypb", "WILDCARD.binarypb")
+        assertTrue(UeCapConfig.perSeries(series))
+        assertTrue(series.all { UeCapConfig.carrierOf(it) == null })
+        // An Exynos 5400's are per phone: numbered, beside an LTE file (Pixel 9, Android 15), even where some are named
+        // by hardware instead.
+        assertFalse(UeCapConfig.perSeries(listOf("1_1_DE_CM4_MMW.binarypb", "3_UK_TK4_SUB6.binarypb", "lte_400907661.binarypb", "PLATFORM_11376227466629817631.binarypb", "TMO_12887957602830.binarypb")))
+        assertFalse(UeCapConfig.perSeries(listOf("ap_plmn_mapping.binarypb", "PLATFORM_11376227466629817631.binarypb")))
+        // Nothing listed, or nothing that is a combination file: not for this to decide.
+        assertFalse(UeCapConfig.perSeries(emptyList()))
+        assertFalse(UeCapConfig.perSeries(listOf("README")))
     }
 
     @Test
@@ -114,6 +131,29 @@ class UeCapConfigTest {
         assertEquals("n78A", combo.uplink)
         assertEquals(listOf(1), combo.bands[1].ulLayers)
         assertEquals(12, combo.dlStreams)
+    }
+
+    @Test
+    fun anExynos5300CombinationNamesTheHardwareVariantsItIsFor() {
+        // n78A for variants 0 and 3 (mask 0b1001), n1A for variant 1, 1A-n78A (EN-DC) for variant 3.
+        val n78 = proto(1, 10078) + proto(2, 1) + proto(3, 1) + proto(4, 1) + proto(5, 1) + message(6, byteArrayOf(1)) + message(7, byteArrayOf(1))
+        val n1 = proto(1, 10001) + proto(2, 1) + proto(3, 1) + proto(4, 1) + proto(5, 1) + message(6, byteArrayOf(1)) + message(7, byteArrayOf(1))
+        val band1 = proto(1, 1) + proto(2, 1) + proto(3, 1) + proto(4, 2) + proto(5, 2) + message(6, byteArrayOf(0))
+        val group = message(1, proto(1, 0)) + message(2, message(1, n78) + proto(2, 0b1001)) + message(2, message(1, n1) + proto(2, 0b10)) +
+            message(2, message(1, band1) + message(1, n78) + proto(2, 0b1000))
+        val down = message(6, proto(1, 2) + proto(2, 2) + proto(3, 100) + proto(4, 2))
+        val up = message(7, proto(1, 2) + proto(2, 1) + proto(3, 100) + proto(4, 2))
+        val file = UeCapConfig.nr(proto(1, 9) + proto(2, 16) + message(3, group) + down + up)!!
+        assertEquals(listOf(0b1001L, 0b10L), file.nrcaVariants)
+        assertEquals(listOf(0b1000L), file.endcVariants)
+        val (endc3, nrca3) = file.variant(3)
+        assertEquals(listOf("1A-n78A"), endc3.map { it.notation })
+        assertEquals(listOf("n78A"), nrca3.map { it.notation })
+        val (endc1, nrca1) = file.variant(1)
+        assertTrue(endc1.isEmpty())
+        assertEquals(listOf("n1A"), nrca1.map { it.notation })
+        // An Exynos 5400 file names none: no variant's.
+        assertEquals(listOf(0L), UeCapConfig.nr(proto(1, 9) + proto(2, 0) + message(3, message(1, proto(1, 0)) + message(2, message(1, n78) + proto(2, 0))) + down + up)!!.nrcaVariants)
     }
 
     @Test

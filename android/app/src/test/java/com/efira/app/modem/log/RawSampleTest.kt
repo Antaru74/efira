@@ -10,6 +10,7 @@ import com.efira.app.modem.Reading
 import com.efira.app.modem.SimRadio
 import com.efira.app.modem.SourceKind
 import com.efira.app.modem.asn1.MessageDecoder
+import com.efira.app.modem.sec.SdmState
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -133,7 +134,7 @@ class RawSampleTest {
     fun aRecordedLogKeepsItsSamplesAndReadsBackAsBefore() {
         val decoder = MessageDecoder { File("src/main/assets", it).inputStream() }
         val file = File(Files.createTempDirectory("modem-raws").toFile().apply { deleteOnExit() }, "session.mlog")
-        val live = ModemSession.live(file, LogMeta(1_000_000, "test", "Maker Model", 31, "Europe/Kyiv"), ModemProcessor(decoder))
+        val live = ModemSession.live(file, LogMeta(1_000_000, "test", "Maker Model", 31, "Europe/Kyiv"), ModemProcessor(decoder), SdmState())
         fun reading(at: Long): RadioSnapshot {
             val cell = RadioCell(
                 rat = Rat.LTE, role = CellRole.PRIMARY, mcc = "255", mnc = "03", tac = 1, cellId = 2, pci = 51, arfcn = 1500, band = 3,

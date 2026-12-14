@@ -492,6 +492,8 @@ private fun ShotView(shutter: Shutter, shot: Shot, barTop: Dp, origin: Offset) {
             if (scroll.value > bound) scroll.animateTo(bound, along())
         }
         val fullness by animateFloatAsState(if (shownFull) 1f else 0f, tween(260), label = "shot-full")
+        // Share of the shown version (with or without pop-ups) over the other one, which fades out under it.
+        val popupFade by animateFloatAsState(if (shot.popups) 1f else 0f, tween(POPUPS_MS, easing = FastOutSlowInEasing), label = "shot-popups")
         // A full page pins the caption over its bottom (it cannot grow to fit it like a screen shot).
         val pinned by animateFloatAsState(if (shot.captioned && !cropping) 1f else 0f, spring(dampingRatio = 0.94f, stiffness = 180f), label = "shot-caption")
         // Blurred bottom while the full page continues; off at its end, while cropping and while landing.
@@ -616,13 +618,18 @@ private fun ShotView(shutter: Shutter, shot: Shot, barTop: Dp, origin: Offset) {
                 .drawBehind {
                     val at = scroll.value
                     val caption = shot.caption
-                    // Full page underneath, the screen crossfading over it.
-                    if (long != null && fullness > 0f) drawShot(long.tiles, width, if (shownFull) at else leftAt, longFrom, longRows, caption, captionHeight, pinned)
-                    if (fullness < 1f || long == null) {
-                        // The screen's own caption, clipped by the card when off; omitted under a full page's.
-                        val own = caption?.takeIf { shot.captioned || fullness <= 0f }
-                        drawShot(listOf(shot.screen), width, if (shownFull) 0f else at, 0, screenHeight, own, captionHeight, 0f, alpha = if (long != null) 1f - fullness else 1f)
+                    fun card(screen: ImageBitmap, page: LongPage?, alpha: Float) {
+                        // Full page underneath, the screen crossfading over it.
+                        if (page != null && fullness > 0f) drawShot(page.tiles, width, if (shownFull) at else leftAt, longFrom, longRows, caption, captionHeight, pinned, alpha = alpha)
+                        if (fullness < 1f || page == null) {
+                            // The screen's own caption, clipped by the card when off; omitted under a full page's.
+                            val own = caption?.takeIf { shot.captioned || fullness <= 0f }
+                            drawShot(listOf(screen), width, if (shownFull) 0f else at, 0, screenHeight, own, captionHeight, 0f, alpha = (if (page != null) 1f - fullness else 1f) * alpha)
+                        }
                     }
+                    val toward = if (shot.popups) popupFade else 1f - popupFade
+                    if (toward < 1f) card(shot.otherScreen, shot.otherLong, 1f)
+                    card(shot.screen, long, toward)
                     if (bar > 0f) {
                         // Scroll position indicator.
                         val tall = max(px(24.dp), size.height * size.height / (content * size.width / width))
@@ -915,7 +922,14 @@ private fun ShotView(shutter: Shutter, shot: Shot, barTop: Dp, origin: Offset) {
                             }
                         } else {
                             Row(Modifier.padding(2.dp), verticalAlignment = Alignment.CenterVertically) {
-                                CaptionChip(shot.captioned) { shutter.caption(shot, it) }
+                                ToggleChip(shot.captioned, R.drawable.ic_label, stringResource(R.string.shot_caption)) { shutter.caption(shot, it) }
+                                AnimatedVisibility(
+                                    shot.popupsOffered,
+                                    enter = expandHorizontally(bars(), expandFrom = Alignment.Start) + fadeIn(tween(220)),
+                                    exit = shrinkHorizontally(bars(), shrinkTowards = Alignment.Start) + fadeOut(tween(160)),
+                                ) {
+                                    ToggleChip(shot.popups, R.drawable.ic_layers, stringResource(R.string.shot_popups)) { shutter.popups(shot, it) }
+                                }
                                 Box(Modifier.padding(horizontal = 4.dp).width(1.dp).height(20.dp).background(colors.border))
                                 AnimatedVisibility(
                                     shot.showsFull,
@@ -1027,11 +1041,11 @@ private fun SavedLine(line: Line?, saved: Saved, part: Int?) {
 }
 
 @Composable
-private fun CaptionChip(on: Boolean, onChange: (Boolean) -> Unit) {
+private fun ToggleChip(on: Boolean, @DrawableRes icon: Int, label: String, onChange: (Boolean) -> Unit) {
     val colors = appColors
-    val ground by animateColorAsState(if (on) colors.primary.copy(alpha = if (colors.isDark) 0.22f else 0.12f) else Color.Transparent, tween(220), label = "caption-ground")
-    val ink by animateColorAsState(if (on) colors.primary else colors.mutedForeground, tween(220), label = "caption-ink")
-    val tick by animateFloatAsState(if (on) 1f else 0f, spring(dampingRatio = 0.65f, stiffness = 450f), label = "caption-tick")
+    val ground by animateColorAsState(if (on) colors.primary.copy(alpha = if (colors.isDark) 0.22f else 0.12f) else Color.Transparent, tween(220), label = "chip-ground")
+    val ink by animateColorAsState(if (on) colors.primary else colors.mutedForeground, tween(220), label = "chip-ink")
+    val tick by animateFloatAsState(if (on) 1f else 0f, spring(dampingRatio = 0.65f, stiffness = 450f), label = "chip-tick")
     Row(
         Modifier
             .height(36.dp)
@@ -1042,10 +1056,10 @@ private fun CaptionChip(on: Boolean, onChange: (Boolean) -> Unit) {
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
-            AppIcon(R.drawable.ic_label, tint = ink, size = 18.dp, modifier = Modifier.scale(1f - 0.25f * tick).graphicsLayer { alpha = 1f - tick })
+            AppIcon(icon, tint = ink, size = 18.dp, modifier = Modifier.scale(1f - 0.25f * tick).graphicsLayer { alpha = 1f - tick })
             AppIcon(R.drawable.ic_check, tint = ink, size = 18.dp, modifier = Modifier.scale(0.6f + 0.4f * tick).graphicsLayer { alpha = tick })
         }
-        Text(stringResource(R.string.shot_caption), style = AppType.sm.copy(fontWeight = FontWeight(600)), color = ink)
+        Text(label, style = AppType.sm.copy(fontWeight = FontWeight(600)), color = ink)
     }
 }
 
@@ -1079,3 +1093,6 @@ private fun RoundButton(@DrawableRes icon: Int, description: String, tint: Color
         AppIcon(icon, tint = tint, size = 18.dp)
     }
 }
+
+/** Crossfade between a shot with and without its pop-ups. */
+private const val POPUPS_MS = 220

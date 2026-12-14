@@ -20,6 +20,7 @@ import com.efira.app.modem.sec.SdmDecode
 import com.efira.app.modem.sec.SdmItem
 import com.efira.app.modem.sec.SdmRaw
 import com.efira.app.modem.sec.SdmSimRaw
+import com.efira.app.modem.sec.SdmState
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -32,6 +33,9 @@ import java.nio.file.Files
 
 /** The modem log: records written and read back, chunks packed and split, the timeline as recorded. Made-up data. */
 class ModemLogTest {
+    /** What the Shannon decoder keeps between readings and packets: each test its own. */
+    private val sdm = SdmState()
+
     private val decoder = MessageDecoder { File("src/main/assets", it).inputStream() }
     private val meta = LogMeta(1_000_000, "test", "Maker Model", 31, "Europe/Kyiv")
 
@@ -279,7 +283,7 @@ class ModemLogTest {
         // Replay marks the SIM that carried mobile data at the time (DataSimLog), not today's: SIM 2, SIM 1, data off,
         // then SIM 2 again, read back from the file moment by moment.
         val file = File(temp(), "data-sim.mlog")
-        val live = ModemSession.live(file, meta, ModemProcessor(decoder))
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), sdm)
         var at = 1_000_000L
         fun second(dataSim: Int? = null, on: Boolean = true) {
             at += 1_000
@@ -312,7 +316,7 @@ class ModemLogTest {
     fun theImsVoiceOfTheLogIsTheOneShownWhenItIsPlayed() {
         // SIM 1 registered over NR, then Wi-Fi, then not at all; SIM 2 over LTE throughout, read back from the file.
         val file = File(temp(), "ims-voice.mlog")
-        val live = ModemSession.live(file, meta, ModemProcessor(decoder))
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), sdm)
         var at = 1_000_000L
         fun second(vararg voices: Pair<Int, com.efira.app.modem.ImsVoice?>) {
             at += 1_000
@@ -343,7 +347,7 @@ class ModemLogTest {
     fun anOlderLogWithoutTheDataSimTakesItFromAndroidsCounters() {
         // Without root and on MediaTek, Android's traffic counters go only to the data SIM (AndroidExtras): a log
         // written before the data SIM was recorded marks that SIM.
-        val live = ModemSession.live(File(temp(), "rates.mlog"), meta, ModemProcessor(decoder))
+        val live = ModemSession.live(File(temp(), "rates.mlog"), meta, ModemProcessor(decoder), sdm)
         val at = 1_001_000L
         live.addReading(CellsRecord(snapshot(at, 51)), Reading.Cells(snapshot(at, 51)))
         live.addSignals(listOf(
@@ -358,7 +362,7 @@ class ModemLogTest {
     @Test
     fun anAppKilledWhileItRecordedLosesNothing() {
         val file = File(temp(), "killed.mlog")
-        val live = ModemSession.live(file, meta, ModemProcessor(decoder))
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), sdm)
         var at = 1_000_000L
         for (second in 0 until 500) {
             at += 1_000
@@ -406,7 +410,7 @@ class ModemLogTest {
     fun aFixThatStaysIsWrittenAgainOnlyNowAndThen() {
         // A stationary phone reports the same fix every second. ModemTrack accepts a fix up to a minute old, so a
         // record every 20 s keeps the readings placed.
-        val live = ModemSession.live(File(temp(), "standing.mlog"), meta, ModemProcessor(decoder))
+        val live = ModemSession.live(File(temp(), "standing.mlog"), meta, ModemProcessor(decoder), sdm)
         for (second in 0 until 60) live.addPlace(1_000_000L + second * 1_000L, LatLon(50.45, 30.52))
         live.addPlace(1_060_500L, LatLon(50.4501, 30.52))
         assertEquals(listOf(1_000_000L, 1_020_000L, 1_040_000L, 1_060_500L), live.placesUpTo().map { it.at })
@@ -417,7 +421,7 @@ class ModemLogTest {
     fun theChartsGetTheLastReadingsOfTheirSpan() {
         // More readings than a chart keeps (HISTORY_MOST) and a gap longer than its span (CHART_KEEP_MS): the charts
         // get a window of the session's own track, its last readings minus those outside the span.
-        val live = ModemSession.live(File(temp(), "charts.mlog"), meta, ModemProcessor(decoder))
+        val live = ModemSession.live(File(temp(), "charts.mlog"), meta, ModemProcessor(decoder), sdm)
         var at = 1_000_000L
         for (second in 0 until 2_900) {
             at += if (second == 2_000) 700_000 else 1_000
@@ -434,9 +438,32 @@ class ModemLogTest {
     }
 
     @Test
+    fun aLogOpensOnItsFirstServingCellWhenItSoonFollows() {
+        fun empty(at: Long) = RadioSnapshot(SourceKind.ANDROID, at, listOf(SimRadio(7, 0, "Vodafone", NetworkMode.NONE, emptyList())))
+        fun session(name: String, servedAfterMs: Long): ModemSession {
+            val live = ModemSession.live(File(temp(), name), meta, ModemProcessor(decoder), sdm)
+            live.addReading(CellsRecord(empty(1_000_000)), Reading.Cells(empty(1_000_000)))
+            for (step in 0 until 5) {
+                val at = 1_000_000 + servedAfterMs + step * 1_000L
+                live.addReading(CellsRecord(snapshot(at, 51)), Reading.Cells(snapshot(at, 51)))
+            }
+            return live
+        }
+        // The modem's first answer half a second after the source started.
+        session("answer.mlog", 500).let { assertEquals(1_000_500L, it.openingAt()); it.close() }
+        // Out of service for longer: the log opens on its first reading.
+        session("lost.mlog", 30_000).let { assertEquals(1_000_000L, it.openingAt()); it.close() }
+        // Never a serving cell.
+        val none = ModemSession.live(File(temp(), "none.mlog"), meta, ModemProcessor(decoder), sdm)
+        none.addReading(CellsRecord(empty(1_000_000)), Reading.Cells(empty(1_000_000)))
+        assertEquals(1_000_000L, none.openingAt())
+        none.close()
+    }
+
+    @Test
     fun aRecordedSessionReadsBackAsItWasLive() {
         val file = File(temp(), "session.mlog")
-        val live = ModemSession.live(file, meta, ModemProcessor(decoder))
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), sdm)
         var at = 1_000_000L
         for (second in 0 until 400) {
             at += 1_000
@@ -504,7 +531,7 @@ class ModemLogTest {
         // third of a second longer, so the next came 0.7 s later. Each carries the diagnostics window since the
         // previous request: one second of modem counters, reported once.
         val file = File(temp(), "windows.mlog")
-        val live = ModemSession.live(file, meta, ModemProcessor(decoder))
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), sdm)
         val took = listOf(300L, 290, 625, 300, 310, 667, 295, 300)
         val rounds = took.mapIndexed { index, ms -> round(2_000_000L + index * 1_000 + ms, 1_000) }
         rounds.forEach { live.addReading(it) }
@@ -523,7 +550,7 @@ class ModemLogTest {
         // Two readings a third of a second apart from each source type (Android's own can come that fast on a
         // change): both are logged, in the shape the source gave.
         val file = File(temp(), "kinds.mlog")
-        val live = ModemSession.live(file, meta, ModemProcessor(decoder))
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), sdm)
         val statistics = mapOf(0 to """{"ms":1000,"carriers":[]}""")
         fun shannon(at: Long) = Reading.Cells(
             snapshot(at, 51).copy(source = SourceKind.SHANNON),
@@ -563,7 +590,7 @@ class ModemLogTest {
             SdmRaw.key(0x81, 31) to SdmItem(100, measured),
             SdmRaw.key(0x81, 43) to SdmItem(200, listed),
         )
-        return SdmDecode.reading(SdmRaw(at, 900, listOf(SdmSimRaw(1, 2, "Telekom.de", true, items)))) as Reading.Cells
+        return SdmDecode.reading(SdmRaw(at, 900, listOf(SdmSimRaw(1, 2, "Telekom.de", true, items))), sdm) as Reading.Cells
     }
 
     @Test
@@ -571,7 +598,7 @@ class ModemLogTest {
         // After a handover the modem's list keeps the old cell's NCI until it reads the new cell's SIB1 (Pixel 9,
         // Telekom.de SA): that reading goes without a cell ID, live, after unpacking and on replay.
         val file = File(temp(), "nci.mlog")
-        val live = ModemSession.live(file, meta, ModemProcessor(decoder))
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), sdm)
         val rounds = listOf(saRound(5_000_000, 395, 21_249_742_598), saRound(5_000_500, 196, 21_249_742_598), saRound(5_001_000, 196, 21_249_736_453))
         val shown = rounds.map { (live.addReading(it) as Reading.Cells).snapshot.sims.single().primary!! }
         assertEquals(listOf(21_249_742_598, null, 21_249_736_453), shown.map { it.cellId })
@@ -583,6 +610,37 @@ class ModemLogTest {
         live.close()
         val loaded = ModemSession.load(file, decoder)
         assertEquals(listOf(21_249_742_598, null, 21_249_736_453), rounds.map { cellId(loaded, it.snapshot.takenAt) })
+    }
+
+    /** A Shannon round with the LTE random access settings (target −104 dBm) and the PCell's path loss at [at]. */
+    private fun rachRound(at: Long, pathlossCentiDb: Int): Reading.Cells {
+        fun bytes(vararg b: Int) = ByteArray(b.size) { b[it].toByte() }
+        val uplink = bytes(0x84, 3, 0, 0, 0x3E, 0, 0, 0, 3, 0, 0, 0x78, 5, 0xF4, 1, 0xE8, 3, 0, 0, pathlossCentiDb and 0xFF, pathlossCentiDb shr 8, 0xA4, 6)
+        val items = mapOf(
+            SdmRaw.key(0x02, 0x35) to SdmItem(100, bytes(0x30, 0, 0x18)), SdmRaw.key(0x02, 0x36) to SdmItem(100, bytes(2, 0x98)),
+            SdmRaw.key(0x02, 0x37) to SdmItem(100, bytes(10, 10, 0x40)), SdmRaw.key(0x02, 0x13) to SdmItem(100, uplink),
+        )
+        return SdmDecode.reading(SdmRaw(at, 900, listOf(SdmSimRaw(0, 1, "", true, items))), sdm) as Reading.Cells
+    }
+
+    @Test
+    fun aPastMomentReadAgainLeavesTheLiveRandomAccessBe() {
+        // Viewing a past moment during recording decodes the first round (path loss 114 dB) again; the access after the
+        // second round (102.4 dB) must still use the live path loss.
+        val live = ModemSession.live(File(temp(), "rach.mlog"), meta, ModemProcessor(decoder), sdm)
+        live.addReading(rachRound(5_000_000, 11_400))
+        live.addReading(rachRound(5_001_000, 10_240))
+        live.view(5_000_000)
+        fun raw(n: Long, at: Long, command: Int, hex: String) =
+            QcLogRaw(n, at, 1, SdmRaw.signalCode(0x02, command), hex.split(' ').map { it.toInt(16).toByte() }.toByteArray())
+        live.addSignals(listOf(
+            raw(1, 5_001_500, 0x55, "00 01 00 13 00 00 00 00 00 00 00 00 00 00 00"),
+            raw(2, 5_001_510, 0x17, "64 00 00 00 dd 01 02 00 01 0d 18 aa 01 00 ba 93 03 00 01"),
+        ))
+        val access = live.latest().rach.values.flatten().single()
+        assertEquals(102, access.pathLoss)
+        assertEquals(-2, access.last!!.txPower)
+        live.close()
     }
 
     /** A picked file is identified by its first bytes: a log of this or an older format, a newer one, or not a log. */

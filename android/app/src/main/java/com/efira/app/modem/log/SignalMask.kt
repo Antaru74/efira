@@ -30,14 +30,17 @@ internal class SignalMask(private val decoder: MessageDecoder, private val known
     /** A log as the pages read it: the raw log (reassembled if it came in pieces) and its decoded form. */
     class Heard(val raw: QcLogRaw, val log: ModemLog)
 
-    /** Reads signalling in order, reassembling segments and reporting a message carried by two logs once. */
-    class Hearing {
+    /**
+     * Reads signalling in order, reassembling segments and reporting a message carried by two logs once. [shannon]: the
+     * Shannon decoder state, shared with the readings decoded alongside.
+     */
+    class Hearing(private val shannon: com.efira.app.modem.sec.SdmState = com.efira.app.modem.sec.SdmState()) {
         private val stream = L3Stream()
 
         fun of(raw: QcLogRaw): Heard? {
             if (ShellLogs.isShell(raw.code)) return null
             val whole = if (ownCode(raw.code)) raw else stream.next(raw) ?: return null
-            val log = runCatching { QcDecode.log(whole) }.getOrNull() ?: return null
+            val log = runCatching { QcDecode.log(whole, shannon = shannon) }.getOrNull() ?: return null
             return Heard(whole, log)
         }
     }

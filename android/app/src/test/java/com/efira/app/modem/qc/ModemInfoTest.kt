@@ -93,6 +93,43 @@ class ModemInfoTest {
     }
 
     @Test
+    fun theEmergencyCodesAreDecoded() {
+        val records = listOf(
+            // 112 named "Notruf" in the GSM alphabet, for police, ambulance and fire brigade.
+            "11F2FF 4E6F74727566FFFFFFFF 07",
+            // 110 without a name, for police.
+            "11F0FF FFFFFFFFFFFFFFFFFFFF 01",
+            // 166 named in UCS2 from base 0x0380 ("Ασθενοφόρο"), for ambulance.
+            "61F6FF 810A07 91C3B8B5BDBFC6CCC1BF 02",
+            // Unused.
+            "FFFFFF FFFFFFFFFFFFFFFFFFFF FF",
+            // 911, category never written.
+            "19F1FF FFFFFFFFFFFFFFFFFFFF FF",
+            // A GSM SIM's bare code.
+            "99F9FF",
+        ).map { hexToBytes(it.replace(" ", "")) }
+        val codes = SimFiles.emergencyNumbers(records)
+        assertEquals(
+            listOf(
+                SimEmergencyNumber("112", "Notruf", 7), SimEmergencyNumber("110", null, 1), SimEmergencyNumber("166", "Ασθενοφόρο", 2),
+                SimEmergencyNumber("911", null, null), SimEmergencyNumber("999", null, null),
+            ),
+            codes,
+        )
+        assertEquals(listOf("police", "ambulance", "fire brigade"), codes.first().services)
+        assertEquals(listOf("all services"), SimEmergencyNumber("112", null, 0x1F).services)
+        // UCS2 in full, then FFFF filler.
+        assertEquals("Äb", SimFiles.alpha(hexToBytes("8000C40062FFFF")))
+        // Over QMI: READ RECORD answers, the second past the file's last record.
+        val read = SimFiles.of(
+            listOf(frame("02341220001b00020400000000001002009000110c000a0098839099990000000071")),
+            emptyMap(),
+            listOf(frame("02341221001500020400000000001002009000110600040011f2ff01"), frame("0234122100070002040001001a00")),
+        )!!
+        assertEquals(listOf(SimEmergencyNumber("112", null, 1)), read.emergency)
+    }
+
+    @Test
     fun theRequestsAskTheRightSession() {
         // SIM 2's USIM through the secondary provisioning session, path 3F00/7FFF, the whole file.
         assertEquals("0B:0020:0102000200020700076f04003fff7f03040000000000", ModemInfoReads.readUsim(1, ModemInfoReads.EF_IMSI))

@@ -74,9 +74,10 @@ object QcDecode {
 
     /**
      * Decodes a raw log. [stream] carries state from earlier logs (split messages, a message two logs carry); null
-     * reads the log on its own.
+     * reads the log on its own. [shannon]: the Shannon decoder state, the stream's by default; with neither, a Shannon
+     * log is read on its own too.
      */
-    fun log(raw: QcLogRaw, stream: L3Stream? = null): ModemLog? {
+    fun log(raw: QcLogRaw, stream: L3Stream? = null, shannon: com.efira.app.modem.sec.SdmState? = stream?.shannon): ModemLog? {
         // MediaTek signalling and random access (from md_monitor or the classic trace) use codes of their own.
         if (com.efira.app.modem.mtk.MtkRach.isRach(raw.code)) return com.efira.app.modem.mtk.MtkRach.log(raw)
         if (com.efira.app.modem.mtk.MtkSignal.isSignal(raw.code)) return com.efira.app.modem.mtk.MtkSignal.log(raw)?.from(raw.code, com.efira.app.modem.mtk.MtkSignal.head(raw))
@@ -86,7 +87,7 @@ object QcDecode {
         if (raw.code == DiagEvents.CODE) return DiagEvents.parse(raw.number, raw.at, raw.sim, raw.payload)
         // Shannon signalling uses its own codes in the same log (Qualcomm's 3G NAS log code falls inside that range).
         if (raw.code != L3.UMTS_NAS_LOG && com.efira.app.modem.sec.SdmRaw.isSignal(raw.code)) {
-            return if (stream?.repeated(raw) == true) null else com.efira.app.modem.sec.SdmDecode.log(raw)
+            return if (stream?.repeated(raw) == true) null else com.efira.app.modem.sec.SdmDecode.log(raw, shannon ?: com.efira.app.modem.sec.SdmState())
         }
         val whole = if (stream != null) stream.next(raw) ?: return null else raw
         return L3.parse(whole.number, whole.at, whole.sim, whole.code, whole.payload) ?: RachLogs.parse(whole.number, whole.at, whole.sim, whole.code, whole.payload)
@@ -104,7 +105,7 @@ object QcDecode {
     private fun SimRadio.withDiag(stats: DiagStats?, lteConnected: Boolean?): SimRadio {
         if (stats == null) return this
         val sim = withDiagLeg(stats, lteConnected)
-        val measured = stats.withNrPrimary(sim.cells).withHeldSinr(sim.cells)
+        val measured = stats.withoutGoneLeg(sim).withNrPrimary(sim.cells).withHeldSinr(sim.cells)
         val filled = sim.cells.map { cell ->
             if (cell.rat == Rat.NR) return@map cell.withNr(measured)
             if (cell.rat != Rat.LTE) return@map cell
@@ -135,13 +136,17 @@ object QcDecode {
      * carriers only with the next B825, up to a round after QMI marks LTE idle; and after LTE idle → NR SA, QMI says LTE
      * for about a second while the helper already has the SA cell. The leg's cell is the carrier marked primary, else
      * the one with an uplink (EN-DC sends NR uplink on the PSCell), else the lowest carrier index.
+     *
+     * B825 can also name a leg that is gone: after an LTE handover or re-establishment without the secondary group, or
+     * a new connection after a detach, the modem keeps the last configuration as CONNECTED until the next group is added
+     * (SM8550, SM8350: tens of seconds). So a configured carrier must also be in use in this window ([inUse]).
      */
     private fun SimRadio.withDiagLeg(stats: DiagStats, lteConnected: Boolean?): SimRadio {
         if (mode != NetworkMode.LTE && mode != NetworkMode.LTE_CA) return this
         if (cells.any { it.rat == Rat.NR && it.role != CellRole.NEIGHBOUR }) return this
         if (stats.nrRrcState == "IDLE") return this
         val configured = stats.nr.filter { it.dlArfcn != null }
-        if (configured.isEmpty()) return this
+        if (configured.none { it.inUse }) return this
         val anchor = cells.firstOrNull { it.rat == Rat.LTE && it.role == CellRole.PRIMARY } ?: return this
         val connected = lteConnected ?: (stats.forPcell((anchor.arfcn ?: return this).toLong(), anchor.pci ?: return this)?.ulPucch != null)
         if (!connected) return this
@@ -150,6 +155,22 @@ object QcDecode {
             ?: configured.minBy { it.cc }
         val leg = RadioCell(rat = Rat.NR, role = CellRole.SECONDARY, pci = carrier.pci, arfcn = carrier.arfcn.toInt(), band = carrier.band ?: nrBandForArfcn(carrier.arfcn))
         return copy(mode = NetworkMode.NR_NSA, cells = (cells + leg).ordered())
+    }
+
+    /**
+     * Whether the carrier carried blocks either way or a channel report in this window. Its levels don't tell: the
+     * helper holds the last ones 5 s after the cell is gone.
+     */
+    private val DiagNrCarrier.inUse: Boolean get() = transportBlocks > 0 || ulMbps != null || cqi != null
+
+    /**
+     * Beside LTE with no leg, NR carriers not in use are a leg that is gone (see [withDiagLeg]): they are left out, or
+     * the pages would still read the SIM as NSA and show the gone cell.
+     */
+    private fun DiagStats.withoutGoneLeg(sim: SimRadio): DiagStats {
+        if (sim.mode != NetworkMode.LTE && sim.mode != NetworkMode.LTE_CA) return this
+        if (nr.all { it.inUse }) return this
+        return copy(nr = nr.filter { it.inUse })
     }
 
     /**

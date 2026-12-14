@@ -105,6 +105,7 @@ import com.efira.app.R
 import com.efira.app.modem.ModemEvent
 import com.efira.app.modem.asn1.AsnNode
 import com.efira.app.modem.asn1.CapabilityCombos
+import com.efira.app.modem.asn1.CapabilityExchange
 import com.efira.app.modem.asn1.MessageCarriers
 import com.efira.app.modem.asn1.NamedCarrier
 import com.efira.app.modem.qc.CaComboSet
@@ -177,6 +178,13 @@ internal fun SignallingPage(
     logs: LogStore,
     /** The phone and network of a UE Capability Information, for sharing its combinations; blocking. */
     originOf: (L3Message) -> CapabilityOrigin? = { null },
+    /**
+     * The SIM's whole list, later messages too, where a UE Capability Information looks for the rest of its exchange
+     * (CapabilityExchange); null: the page's own list.
+     */
+    wholeList: () -> List<L3Message>? = { null },
+    /** A UE Capability Information's containers as sent (MessageDecoder.capabilityContainers), for sharing; blocking. */
+    containersOf: (L3Message) -> List<Pair<String, ByteArray>> = { emptyList() },
 ) {
     val colors = appColors
     val scope = rememberCoroutineScope()
@@ -234,7 +242,15 @@ internal fun SignallingPage(
         val item = if (newestLast) row else row + 1
         if (list.layoutInfo.visibleItemsInfo.none { it.index == item }) list.scrollToItem(if (!newestLast && row < 3) 0 else item)
     }
-    fun open(place: Int): OpenMessage = OpenMessage(messages[place], place, scope) { decodeContents(it, decode, headers) }
+    val currentWhole by rememberUpdatedState(wholeList)
+    fun open(place: Int): OpenMessage {
+        val list = messages
+        return OpenMessage(messages[place], place, scope) { message ->
+            decodeContents(message, decode, headers) {
+                currentWhole()?.let { CapabilityExchange.answers(it, message) }?.takeIf { it.isNotEmpty() } ?: CapabilityExchange.answers(list, message)
+            }
+        }
+    }
     val keyboard = LocalSoftwareKeyboardController.current
     val heading: @Composable () -> Unit = {
         Box(Modifier.fillMaxWidth()) {
@@ -500,12 +516,13 @@ internal fun SignallingPage(
     }
     // Built off the main thread (a reading unpacked, network names loaded); the last one stays while the sheet slides out.
     val currentOrigin by rememberUpdatedState(originOf)
+    val currentContainers by rememberUpdatedState(containersOf)
     LaunchedEffect(sharing) {
         val open = sharing ?: return@LaunchedEffect
         val overview = open.decoded?.overview ?: return@LaunchedEffect
         if (shared?.open === open) return@LaunchedEffect
         shared = withContext(Dispatchers.IO) {
-            val (set, source) = capabilityShare(context, app, open.message, overview, currentOrigin(open.message))
+            val (set, source) = capabilityShare(context, app, open.message, overview, currentOrigin(open.message), currentContainers)
             SharedCombos(open, set, source)
         }
     }
@@ -558,10 +575,17 @@ private class Stepping {
 /** How long an arrow waits for decoding; a slower message (a UE capability) comes in before its fields. */
 private const val DECODE_WAIT_MS = 120L
 
-/** Decodes the fields plus an overview where there is one (UE capability combinations, named carriers). */
-private suspend fun decodeContents(message: L3Message, decode: (L3Message) -> AsnNode?, headers: Boolean): Decoded = withContext(Dispatchers.Default) {
+/**
+ * Decodes the fields plus an overview where there is one (UE capability combinations with the rest of their exchange
+ * from [answers], named carriers).
+ */
+private suspend fun decodeContents(message: L3Message, decode: (L3Message) -> AsnNode?, headers: Boolean, answers: () -> List<L3Message>): Decoded = withContext(Dispatchers.Default) {
     val node = decode(message)
-    val overview = if (CapabilityCombos.isCapability(message)) node?.let(CapabilityCombos::of)?.takeIf { !it.empty } else null
+    val overview = if (CapabilityCombos.isCapability(message)) {
+        node?.let { tree -> CapabilityCombos.of(tree, answers().map { other -> CapabilityCombos.Answer(other) { decode(other) } }) }?.takeIf { !it.empty }
+    } else {
+        null
+    }
     val carriers = if (MessageCarriers.isCandidate(message)) node?.let { MessageCarriers.of(message, it) } else null
     // Identities as numbers, not bit strings (ReadableTree); the overviews read the raw tree.
     val fields = node?.let(com.efira.app.modem.asn1.ReadableTree::of)?.text().orEmpty()
@@ -580,7 +604,7 @@ private fun copyText(context: android.content.Context, open: OpenMessage, showOv
             add(message.name)
             message.facts.forEach { add(factText(context, it)) }
             if (overview != null) {
-                overviewLines(context, overview).forEach { (title, value) -> add("$title: $value") }
+                overviewLines(context, overview, message.at).forEach { (title, value) -> add("$title: $value") }
                 add(combosText(overview.lte, overview.endc, overview.nrca))
             }
             if (carriers != null) add(MessageCarriers.text(carriers))
@@ -789,7 +813,7 @@ private fun ColumnScope.MessageBody(
         Column(Modifier.fillMaxWidth()) {
             if (open.shows(shownTab)) {
                 if (message.facts.isNotEmpty()) FactsOverview(message.facts.map { it to hideIdsIn(factText(context, it)) })
-                if (overview != null) CapabilityOverview(overview) { open.combos = it }
+                if (overview != null) CapabilityOverview(overview, message.at) { open.combos = it }
                 if (carriers != null) CarriersOverview(carriers, message.arfcn)
             } else {
                 FieldsPane(fields, finding, query, onQuery, focusAsked, onFocused, matches, current, reveal, step, doc, zoom)
@@ -1118,9 +1142,16 @@ private val CARRIER_COLUMNS = listOf("" to 0.8f, "ARFCN" to 1.2f, "MHz" to 0.7f,
     columns.mapIndexed { index, column -> if (index == 4) "From" to column.second else column }
 }
 
-/** Summary lines of a UE Capability overview, shared by the sheet and the copied text. */
-private fun overviewLines(context: android.content.Context, overview: CapabilityCombos.Overview): List<Pair<String, String>> = buildList {
+/** Summary lines of a UE Capability overview, shared by the sheet, the copied text and Info's CA (CapsSent). */
+internal fun overviewLines(context: android.content.Context, overview: CapabilityCombos.Overview, at: Long): List<Pair<String, String>> = buildList {
     add(context.getString(R.string.modem_capinfo_containers) to overview.containers.joinToString(" · "))
+    if (overview.joined.isNotEmpty()) {
+        add(context.getString(R.string.modem_capinfo_joined) to overview.joined.joinToString(" · ") { joined ->
+            val apart = joined.message.at - at
+            val gap = kotlin.math.abs(apart).let { if (it < 1_000) "$it ms" else "%.1f s".format(Locale.US, it / 1_000.0) }
+            context.getString(if (apart < 0) R.string.modem_capinfo_earlier else R.string.modem_capinfo_later, joined.names.joinToString(", "), gap)
+        })
+    }
     val asked = listOf(overview.requestedLte.joinToString(" ") { "B$it" }, overview.requestedNr.joinToString(" ") { "n$it" }).filter { it.isNotEmpty() }
     if (asked.isNotEmpty()) add(context.getString(R.string.modem_capinfo_requested) to asked.joinToString(" · "))
     if (overview.categoryDl != null || overview.categoryUl != null) {
@@ -1136,17 +1167,25 @@ private fun overviewLines(context: android.content.Context, overview: Capability
     add(context.getString(R.string.modem_caps_combos) to counts.joinToString(" · "))
 }
 
-/** UE Capability overview: the combinations as the message has them, so the same for every modem. */
+/**
+ * UE Capability overview: the combinations as the message and the rest of its exchange have them, so the same for every
+ * modem. The list of the message's own first container opens first.
+ */
 @Composable
-private fun androidx.compose.foundation.layout.ColumnScope.CapabilityOverview(overview: CapabilityCombos.Overview, onShown: (ComboShown) -> Unit) {
+private fun androidx.compose.foundation.layout.ColumnScope.CapabilityOverview(overview: CapabilityCombos.Overview, at: Long, onShown: (ComboShown) -> Unit) {
     val context = LocalContext.current
-    val lines = remember(overview) { overviewLines(context, overview) }
+    val lines = remember(overview) { overviewLines(context, overview, at) }
     val fold = rememberComboFold()
     Column(Modifier.fillMaxWidth().folding(fold).padding(top = 4.dp)) {
         for ((title, value) in lines) CapsLine(title, value)
         Text(stringResource(R.string.modem_capinfo_note), style = AppType.xs, color = appColors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp))
     }
-    ComboTabs(overview.lte, overview.endc, overview.nrca, fold = fold, onShown = onShown)
+    val first = when {
+        "eutra" in overview.rats -> ComboKind.LTE
+        "eutra-nr" in overview.rats -> ComboKind.ENDC
+        else -> ComboKind.NRCA
+    }
+    ComboTabs(overview.lte, overview.endc, overview.nrca, fold = fold, onShown = onShown, first = first)
 }
 
 /** Hex dump, 16 bytes per line. */

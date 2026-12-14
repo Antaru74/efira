@@ -14,6 +14,8 @@ import com.efira.app.core.CaLayout
 import com.efira.app.core.SccColors
 import com.efira.app.core.CellIdFormat
 import com.efira.app.core.CellsHead
+import com.efira.app.core.HighlightPlace
+import com.efira.app.core.Highlights
 import com.efira.app.core.NamesSide
 import com.efira.app.core.ChartLine
 import com.efira.app.core.ListOrder
@@ -106,6 +108,9 @@ internal data class ModemCustom(
     val cellsHead: CellsHead,
     val caLayout: CaLayout,
     val sccInk: SccColors,
+    val highlights: Highlights,
+    /** Where the highlights show. */
+    val highlightPlaces: Set<HighlightPlace>,
     val rows: TableRows,
     val chart: ChartLook,
     val listOrder: ListOrder,
@@ -166,6 +171,8 @@ private fun modemCustomOf(services: EfiraApp.Services, slot: Int?, read: Mutable
         cellsHead = settings.modemCellsHead.now(),
         caLayout = settings.modemCaLayout.now(),
         sccInk = settings.modemSccInk.now(),
+        highlights = settings.modemHighlights.now(),
+        highlightPlaces = HighlightPlace.entries.filterTo(HashSet()) { settings.highlightPlace(it).now() },
         rows = TableRows(settings.modemRowsNrNsa.now(), settings.modemRowsNrSa.now(), settings.modemRowsLte.now(), settings.modemRowsOlder.now(), settings.modemDenseRows.now(), settings.modemServingShade.now(), settings.modemSameCellBeams.now()),
         chart = ChartLook(settings.modemChartLine.now() == ChartLine.STEPS, settings.modemChartFill.now()),
         listOrder = settings.modemListOrder.now(),

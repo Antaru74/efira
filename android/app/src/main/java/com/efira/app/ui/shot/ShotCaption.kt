@@ -34,8 +34,11 @@ internal object ShotCaption {
     private val tilde: Path by lazy { PathParser.createPathFromPathData(EfiraLogo.TILDE) }
     private val letters: List<Path> by lazy { EfiraLogo.LETTERS.map { PathParser.createPathFromPathData(it) } }
 
-    /** Draws the strip for a shot [width] px wide, taken [at] in a [dark] or light theme. */
-    fun draw(context: Context, width: Int, dark: Boolean, at: Long): Bitmap {
+    /**
+     * Draws the strip for a shot [width] px wide, taken [at] in a [dark] or light theme; with a [moment], its time and
+     * log instead.
+     */
+    fun draw(context: Context, width: Int, dark: Boolean, at: Long, moment: ShotMoment? = null): Bitmap {
         val density = context.resources.displayMetrics.density
         val height = (HEIGHT_DP * density).roundToInt()
         val side = SIDE_DP * density
@@ -74,7 +77,7 @@ internal object ShotCaption {
         }
         val room = width - side * 2 - logoWidth - side
         if (room > 0f) {
-            val line = TextUtils.ellipsize(line(context, at), text, room, TextUtils.TruncateAt.END).toString()
+            val line = if (moment != null) momentLine(context, moment, text, room) else TextUtils.ellipsize(line(context, at), text, room, TextUtils.TruncateAt.END).toString()
             val baseline = height / 2f - (text.descent() + text.ascent()) / 2f
             canvas.drawText(line, width - side - text.measureText(line), baseline, text)
         }
@@ -86,6 +89,19 @@ internal object ShotCaption {
         val clock = if (android.text.format.DateFormat.is24HourFormat(context)) "HH:mm" else "h:mm a"
         val time = SimpleDateFormat("d MMM yyyy, $clock", Locale.ENGLISH).format(Date(at))
         return "${phone()} · $time"
+    }
+
+    /**
+     * "drive-test · 4 Dec 2026, 14:03:21": the log's name (the phone's for a held moment) and the moment to the second.
+     * A long name is shortened in the middle, so the time stays whole.
+     */
+    private fun momentLine(context: Context, moment: ShotMoment, text: TextPaint, room: Float): String {
+        val clock = if (android.text.format.DateFormat.is24HourFormat(context)) "HH:mm:ss" else "h:mm:ss a"
+        val time = " · " + SimpleDateFormat("d MMM yyyy, $clock", Locale.ENGLISH).format(Date(moment.at))
+        val name = moment.name ?: phone()
+        val left = room - text.measureText(time)
+        if (left <= 0f) return TextUtils.ellipsize(time.removePrefix(" · "), text, room, TextUtils.TruncateAt.END).toString()
+        return TextUtils.ellipsize(name, text, left, TextUtils.TruncateAt.MIDDLE).toString() + time
     }
 
     /** Maker and model, the maker only once ("Google Pixel 9", "Samsung SM-S928B", not "samsung samsung …"). */

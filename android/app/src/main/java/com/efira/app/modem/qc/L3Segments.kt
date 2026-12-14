@@ -73,8 +73,11 @@ class L3Segments {
  * State carried from log to log while reading a modem's logs in order: pieces of long RRC messages ([L3Segments]), and
  * the 2G packet-side NAS message that two logs carry, GPRS's own (0x5230) and the 2G/3G NAS one (0x713A); the second
  * copy within a moment repeats the first. Held per session, so a log read back goes the same way.
+ *
+ * [shannon]: the Shannon decoder state ([com.efira.app.modem.sec.SdmState]); a live session's is the live modem's own,
+ * which also decodes its readings.
  */
-class L3Stream {
+class L3Stream(val shannon: com.efira.app.modem.sec.SdmState = com.efira.app.modem.sec.SdmState()) {
     private val segments = L3Segments()
     private class Seen(val code: Int, val at: Long, val body: ByteArray)
     private val seen = HashMap<Int, Seen>()

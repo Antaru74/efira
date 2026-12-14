@@ -366,13 +366,19 @@ object MtkLte {
         val pusch = HashMap<Int, ArrayList<Sent>>()
         val pucch = HashMap<Int, Int>()
         val granted = HashMap<Int, ArrayList<Int>>()
-        val heardBy = HashMap<Int, Antennas>()
+        // Chains per carrier index with the cell that index measured just before (channel, PCI): after a handover the
+        // PCell keeps index 0, and a record from before it belongs to the old cell.
+        val heardBy = HashMap<Int, Pair<Pair<Long, Int>?, Antennas>>()
+        val measuring = HashMap<Int, Pair<Long, Int>>()
         val sentBy = HashMap<Int, Int>()
         var ca: List<SCell>? = null
         for (r in sorted) {
             val fresh = r.ageMs <= FRESH_MS
             when (r.code) {
-                LTE_SERVING -> if (fresh) serving(r.body)?.takeIf { (it.carrier to (it.earfcn to it.pci)) !in stopped }?.let { cells[it.carrier] = it }
+                LTE_SERVING -> serving(r.body)?.let { c ->
+                    measuring[c.carrier] = c.earfcn to c.pci
+                    if (fresh && (c.carrier to (c.earfcn to c.pci)) !in stopped) cells[c.carrier] = c
+                }
                 LTE_TB0 -> if (fresh) rate(LTE_TB0, r.body, 0)?.let { words[0][it.first] = it.second }
                 LTE_TB1 -> if (fresh) rate(LTE_TB1, r.body, 1)?.let { words[1][it.first] = it.second }
                 LTE_UL -> if (fresh) MtkNr.read(LTE_UL, r.body)?.let { u ->
@@ -394,7 +400,7 @@ object MtkLte {
                     if (d["UL UL Grant Valid"] == 1L) d["UL MCS IDX"]?.toInt()?.takeIf { it <= 28 }?.let { granted.getOrPut(d["Serving Cell Index"]?.toInt() ?: 0) { ArrayList() } += it }
                 }
                 LTE_CA -> if (r.ageMs <= CONFIG_FRESH_MS) scells(r.body)?.let { ca = it }
-                LTE_RX -> if (fresh) antennas(r.body)?.let { heardBy[it.first] = it.second }
+                LTE_RX -> if (fresh) antennas(r.body)?.let { (carrier, heard) -> heardBy[carrier] = measuring[carrier] to heard }
                 LTE_PBCH -> if (r.ageMs <= CONFIG_FRESH_MS) sentBy += sending(r.body)
                 LTE_NEIGHBOUR -> if (r.ageMs <= NEIGHBOUR_FRESH_MS) for (n in neighbours(r.body)) {
                     if (r.ageMs <= (lastHeard[n.earfcn] ?: continue) + CHANNEL_MS) neighbours[n.earfcn to n.pci] = n
@@ -402,6 +408,7 @@ object MtkLte {
             }
         }
         if (0 !in cells) return null
+        val fourChains = sorted.any { it.code == LTE_RX }
         val counted = cells.keys.flatMap { listOfNotNull(words[0][it], words[1][it]) }
         val mac = undercounted(sorted, counted)
         val rates = shared(cells.keys, words, blocks, mac)
@@ -419,11 +426,15 @@ object MtkLte {
             cell.sinr?.let { o.put("sinr", it) }
             sentBy[cell.pci]?.let { o.put("tx", it) }
             fun list(levels: List<Double?>) = JSONArray(levels.map { it ?: JSONObject.NULL })
-            val heard = heardBy[index]
+            val heard = heardBy[index]?.takeIf { (of, _) -> of == null || of == (cell.earfcn to cell.pci) }?.second
             if (heard != null) {
                 o.put("rx", heard.rsrp.count { it != null }).put("rsrp_rx", list(heard.rsrp)).put("rsrq_rx", list(heard.rsrq)).put("sinr_rx", list(heard.sinr))
             } else {
-                if (cell.rsrpRx.isNotEmpty()) o.put("rx", cell.rsrpRx.size).put("rsrp_rx", JSONArray(cell.rsrpRx))
+                // The serving measurement has RX0 and RX1 only. A modem that sends the four-chain record leaves many of
+                // them empty (an SCell's 250 of 407, Dimensity 8400): the count then stays the cell's last one, held as
+                // link state, not 2.
+                if (cell.rsrpRx.isNotEmpty() && !fourChains) o.put("rx", cell.rsrpRx.size)
+                if (cell.rsrpRx.isNotEmpty()) o.put("rsrp_rx", JSONArray(cell.rsrpRx))
                 if (cell.rsrqRx.isNotEmpty()) o.put("rsrq_rx", JSONArray(cell.rsrqRx))
                 if (cell.sinrRx.isNotEmpty()) o.put("sinr_rx", JSONArray(cell.sinrRx))
             }

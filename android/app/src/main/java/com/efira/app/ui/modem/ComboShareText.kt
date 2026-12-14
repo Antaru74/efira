@@ -26,9 +26,10 @@ internal class ComboSource(
 /**
  * Lists the phone sent in a UE Capability Information: what one network was told, cut down to the bands it asked
  * about, so possibly fewer than the modem supports. [network]: "Vodafone (262 02)", empty if unknown; [asked]: "B1 B3 B7 n78",
- * empty if the network named no bands.
+ * empty if the network named no bands; [message]: the containers the lists come from as one UE Capability
+ * Information (CapabilityMessage), null where it could not be made.
  */
-internal class ComboSent(val network: String, val asked: String) {
+internal class ComboSent(val network: String, val asked: String, val message: ByteArray? = null) {
     /** "sent to Vodafone (262 02)". */
     val words: String get() = "sent to " + network.ifEmpty { "the network" }
 }
@@ -238,6 +239,12 @@ internal object ComboShareText {
     }
 
     /** The logs a Qualcomm modem reported its lists in, one per line: log code, then bytes. */
+    /**
+     * A UE Capability Information as bare hex, 32 bytes a line: decoders that take a message in hex skip line breaks,
+     * and a title or a comment would not read as hex.
+     */
+    fun messageHex(message: ByteArray): String = hex(message).chunked(64).joinToString("\n", postfix = "\n")
+
     fun logs(source: ComboSource, set: CaComboSet): String = buildString {
         appendLine("${source.app} — ${source.device}, ${source.baseband}")
         appendLine("The modem's logs of its combinations, written ${date(source.at)}: code, then the payload in hex")

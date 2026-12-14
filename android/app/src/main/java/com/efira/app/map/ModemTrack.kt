@@ -245,9 +245,9 @@ object ModemTrack {
     }
 
     /**
-     * [levelColor] colours the value [metric] picks (RSRP, RSRQ, SINR, RSSI or PUSCH transmit power) by the modem's
-     * legend for the technology it was measured on; [noData] colours stretches with no reading near them, or without
-     * that value. With [nsaLeg], an LTE reading with an NR leg (EN-DC) uses the leg's value, coloured as NR, falling
+     * [levelColor] colours the value [metric] picks (RSRP, RSRQ, SINR, RSSI, PUSCH transmit power, or the DL or UL rate)
+     * by the modem's legend for the technology it was measured on; [noData] colours stretches with no reading near them,
+     * or without that value. With [nsaLeg], an LTE reading with an NR leg (EN-DC) uses the leg's value, coloured as NR, falling
      * back to the anchor's. Cells stay the LTE anchor's.
      */
     fun build(
@@ -433,12 +433,17 @@ object ModemTrack {
     }
 
     /**
-     * The value [metric] picks from a reading (RSRP, RSRQ, SINR, RSSI or PUSCH transmit power) and the technology whose
-     * legend colours it. With [nsaLeg], an LTE reading with an NR leg (EN-DC) gives the leg's value as NR, falling back
-     * to the anchor's. Null without a value, and for cells (no number).
+     * The value [metric] picks from a reading (RSRP, RSRQ, SINR, RSSI, PUSCH transmit power, or the DL or UL rate in
+     * Mbps) and the technology whose legend colours it. With [nsaLeg], an LTE reading with an NR leg (EN-DC) gives the
+     * leg's value as NR, falling back to the anchor's. Null without a value, for cells (no number), and for a rate below
+     * TrackLabels.MOVING_MBPS: idle time between tests is no data, not a slow link.
      */
     fun valueOf(sample: Sample, metric: TrackMetric, nsaLeg: Boolean = true): Pair<Double, Rat>? {
         if (metric == TrackMetric.CELL) return null
+        if (metric == TrackMetric.DOWN || metric == TrackMetric.UP) {
+            val rate = if (metric == TrackMetric.DOWN) sample.down else sample.up
+            return rate?.takeIf { it >= TrackLabels.MOVING_MBPS }?.let { it to (sample.rat ?: Rat.LTE) }
+        }
         val own = when (metric) {
             TrackMetric.RSRQ -> sample.rsrq
             TrackMetric.SINR -> sample.sinr

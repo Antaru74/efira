@@ -1,5 +1,6 @@
 package com.efira.app.ui.modem
 
+import com.efira.app.core.HighlightPlace
 import android.os.Build
 import android.telephony.TelephonyManager
 import androidx.activity.compose.BackHandler
@@ -137,7 +138,7 @@ internal fun CustomizeSheet(visible: Boolean, onDismiss: () -> Unit, services: E
             Column(Modifier.weight(1f)) {
                 Text(
                     when {
-                        open != null -> "${open.rat.label} · ${open.title}"
+                        open != null -> "${open.rat?.label ?: stringResource(R.string.customize_legend_rates)} · ${open.title}"
                         inSection != null -> stringResource(inSection.title)
                         else -> stringResource(R.string.modem_customize)
                     },
@@ -241,6 +242,13 @@ internal fun CustomizeSheet(visible: Boolean, onDismiss: () -> Unit, services: E
                             }
                             Spacer(Modifier.height(16.dp))
                         }
+                        pageSection == CustomizeSection.HIGHLIGHTS -> {
+                            // The shown SIM's bands and channels now, cells in use first, to add with a tap.
+                            val seen = shown?.let { sim -> (listOfNotNull(sim.primary) + sim.secondary + sim.neighbours).map { it.cell } }.orEmpty()
+                                .flatMap { listOfNotNull(bandKey(it), channelKey(it)) }.distinct()
+                            HighlightsOption(settings.modemHighlights.inScope(scope), seen, HighlightPlace.entries.associateWith { settings.highlightPlace(it).inScope(scope) })
+                            Spacer(Modifier.height(16.dp))
+                        }
                         pageSection == CustomizeSection.CHART -> {
                             ChartOptions(settings.modemChartLine.inScope(scope), settings.modemChartFill.inScope(scope))
                             Spacer(Modifier.height(16.dp))
@@ -258,8 +266,9 @@ internal fun CustomizeSheet(visible: Boolean, onDismiss: () -> Unit, services: E
                             Spacer(Modifier.height(16.dp))
                         }
                         else -> {
-                            for (rat in listOf(Rat.LTE, Rat.NR, Rat.WCDMA, Rat.GSM)) {
-                                Text(rat.label, style = AppType.xsSemibold, color = colors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 2.dp))
+                            // Rates (no RAT) last: they colour only the map track.
+                            for (rat in listOf(Rat.LTE, Rat.NR, Rat.WCDMA, Rat.GSM, null)) {
+                                Text(rat?.label ?: stringResource(R.string.customize_legend_rates), style = AppType.xsSemibold, color = colors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 2.dp))
                                 for (item in LegendKey.entries.filter { it.rat == rat }) {
                                     val mark = when {
                                         scope != null && own.changed(item) -> stringResource(R.string.customize_own, scope + 1) to colors.primary
@@ -300,6 +309,7 @@ private enum class CustomizeSection(@StringRes val title: Int, @StringRes val hi
     IDS(R.string.customize_ids, R.string.customize_ids_hint, R.drawable.ic_label),
     CELLS(R.string.customize_cells, R.string.customize_cells_hint, R.drawable.ic_tower),
     CA(R.string.customize_ca, R.string.customize_ca_hint, R.drawable.ic_layers),
+    HIGHLIGHTS(R.string.customize_highlights, R.string.customize_highlights_hint, R.drawable.ic_palette),
     CHART(R.string.customize_chart, R.string.customize_chart_hint, R.drawable.ic_wave_square),
     LISTS(R.string.customize_lists, R.string.customize_lists_hint, R.drawable.ic_list),
     LEGEND(R.string.customize_legend, R.string.customize_legend_hint, R.drawable.ic_sliders);
@@ -311,6 +321,7 @@ private enum class CustomizeSection(@StringRes val title: Int, @StringRes val hi
             IDS -> listOf(pciFormat, nrCellIdFormat, gnbLength, tacFormat, lteCellIdFormat, wcdmaLacFormat, wcdmaCellIdFormat, gsmLacFormat, gsmCellIdFormat)
             CELLS -> listOf(modemCellsHead, modemDenseRows, modemServingShade, modemSameCellBeams, modemRowsNrNsa, modemRowsNrSa, modemRowsLte, modemRowsOlder)
             CA -> listOf(modemCaLayout, modemSccInk)
+            HIGHLIGHTS -> listOf(modemHighlights) + HighlightPlace.entries.map { highlightPlace(it) }
             CHART -> listOf(modemChartLine, modemChartFill)
             LISTS -> listOf(modemListOrder, modemMessagePane, modemSignallingHints, modemSignallingHeaders, modemSignallingFollow)
             LEGEND -> listOf(modemLegends)
@@ -561,7 +572,7 @@ private fun SignallingSwitch(@androidx.annotation.StringRes title: Int, state: I
 
 /** [onOn] runs when the switch is turned on. */
 @Composable
-private fun HintSwitch(@StringRes title: Int, @StringRes hint: Int, state: InScope<Boolean>, onOn: () -> Unit = {}) {
+internal fun HintSwitch(@StringRes title: Int, @StringRes hint: Int, state: InScope<Boolean>, onOn: () -> Unit = {}) {
     val toggle = { val on = !state.value; state.set(on); if (on) onOn() }
     Row(
         Modifier.fillMaxWidth().pressable(toggle, shape = RectangleShape, pressedScale = 1f).padding(horizontal = 16.dp, vertical = 14.dp),
@@ -625,18 +636,20 @@ private fun LegendRow(key: LegendKey, legend: Legend, mark: Pair<String, Color>?
             }
             if (mark != null) Text(mark.first, style = AppType.xs, color = mark.second, maxLines = 1)
         }
-        LegendStrip(legend, Modifier.width(120.dp).height(10.dp))
+        LegendStrip(legend, Modifier.width(120.dp).height(10.dp), even = key.rat == null)
         AppIcon(R.drawable.ic_arrow_right, tint = colors.mutedForeground, size = 16.dp)
     }
 }
 
+/** Ranges by their size, or [even]: one width each (rates, whose steps grow by about three times each). */
 @Composable
-private fun LegendStrip(legend: Legend, modifier: Modifier) {
+private fun LegendStrip(legend: Legend, modifier: Modifier, even: Boolean = false) {
     Canvas(modifier.clip(RoundedCornerShape(3.dp))) {
         val span = (legend.top - legend.bottom).takeIf { it > 0 } ?: return@Canvas
+        val last = legend.colors.size
         for (index in legend.colors.indices) {
-            val from = ((legend.bounds[index + 1] - legend.bottom) / span * size.width).toFloat()
-            val to = ((legend.bounds[index] - legend.bottom) / span * size.width).toFloat()
+            val from = if (even) (last - 1 - index) * size.width / last else ((legend.bounds[index + 1] - legend.bottom) / span * size.width).toFloat()
+            val to = if (even) (last - index) * size.width / last else ((legend.bounds[index] - legend.bottom) / span * size.width).toFloat()
             drawRect(legend.colors[index], Offset(from, 0f), Size((to - from).coerceAtLeast(0f), size.height))
         }
     }
@@ -654,7 +667,7 @@ private fun LegendEditor(key: LegendKey, legend: Legend, onChange: (Legend) -> U
     var ask by remember { mutableStateOf<LegendAsk?>(null) }
     Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(stringResource(R.string.legend_editor_hint), style = AppType.xs, color = colors.mutedForeground)
-        LegendStrip(legend, Modifier.fillMaxWidth().padding(top = 4.dp).height(14.dp))
+        LegendStrip(legend, Modifier.fillMaxWidth().padding(top = 4.dp).height(14.dp), even = key.rat == null)
         Row {
             Text(trim(legend.bottom), style = TableNumber, color = colors.mutedForeground)
             Spacer(Modifier.weight(1f))

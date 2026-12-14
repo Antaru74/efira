@@ -5,11 +5,18 @@ import com.efira.app.modem.qc.RootHelper
 import org.json.JSONObject
 import java.io.IOException
 
-/** One line of the modem's engineering menu: the number that selects it and its text ("4)LTE_3[*]"). */
+/**
+ * One line of the modem's engineering menu: the number that selects it and its text ("4)LTE_3[*]"; over the diagnostic
+ * port the key is in brackets: "[4]LTE_3 [*]").
+ */
 class EngLine(val number: Int, val text: String) {
-    /** The text without its key ("4)") and its mark ("[*]", "[ ]"): "LTE_3". */
+    /** The text without its key ("4)", "[4]") and its mark ("[*]", "[ ]"): "LTE_3". */
     val label: String
         get() = text.replace(KEY, "").replace(MARK, "").trim()
+
+    /** Whether the line shows a key ("4)", "[4]"); over the diagnostic port only such a line can be picked. */
+    val keyed: Boolean
+        get() = KEY.containsMatchIn(text)
 
     /** True for "[*]", false for "[ ]" or a selectable line without a mark, null for a line that is not an item. */
     val checked: Boolean?
@@ -23,7 +30,7 @@ class EngLine(val number: Int, val text: String) {
     override fun toString(): String = "$number:$text"
 
     private companion object {
-        val KEY = Regex("^\\s*\\w{1,2}\\)")
+        val KEY = Regex("^\\s*(\\w{1,2}\\)|\\[[\\w=]])")
         val MARK = Regex("\\[[* ]]")
     }
 }
@@ -63,6 +70,17 @@ internal fun JSONObject.orNoMenu(): JSONObject {
     return this
 }
 
+/** The helper's answer to "lock" ([EngMenu.lock]): the record, or null for RadioError.REQUEST_NOT_SUPPORTED (6). */
+internal fun JSONObject.lockRecord(): IntArray? {
+    if (!optBoolean("ok")) {
+        val error = optString("error", "the modem did not say what it is locked to")
+        if (error == "the modem refused (6)") return null
+        throw IOException(error)
+    }
+    val numbers = optJSONArray("lock") ?: throw IOException("the modem did not say what it is locked to")
+    return IntArray(numbers.length()) { numbers.optInt(it) }
+}
+
 /**
  * Whether [said], the outcome of reading or changing the locks, means the phone has no engineering menu: [NO_MENU] or
  * the helper's raw error.
@@ -73,23 +91,36 @@ fun saysNoMenu(said: String?): Boolean = said != null && (said == NO_MENU || NO_
  * A Shannon modem's engineering menu (*#*#4412#*#*), driven through the root helper
  * modemd/eng, which talks to the vendor RIL's HAL (HIDL up to the Pixel 9, AIDL on the Pixel 10; apps may not). Each
  * step waits for the next screen the modem draws. One caller at a time; calls block, so keep them off the main thread.
+ *
+ * With [overPort] the menu's screens go over the modem's diagnostic port instead (modemd/efira-sdmd.c, the helper that
+ * reads the modem), for phones without that HAL. There a line is chosen only by the key it shows and no number can be
+ * typed ([canType]), and the RIL's lock record is not read ([lock]). Requests outside the menu stay with modemd/eng.
  */
-class EngMenu(context: Context) {
+class EngMenu(context: Context, private val overPort: () -> Boolean = { false }) {
     private val helper = RootHelper(
         context, asset = "modem/efira-engd.dex", process = "efira-engd", socketName = "efira_eng",
         version = HELPER_VERSION, javaMain = "com.efira.modemd.EngMenu",
     )
 
+    /** The reading helper's own connection for the menu; the helper and its version are [ShannonSource]'s. */
+    private val port = RootHelper(context, asset = "modem/efira-sdmd", process = "efira-sdmd", socketName = "efira_sdm", version = ShannonSource.HELPER_VERSION)
+
+    /** Whether the menu opened last went over the diagnostic port; chosen at each opening, kept until the next. */
+    @Volatile
+    private var onPort = false
+
+    /** False while the menu goes over the diagnostic port, which takes no typed numbers (channel, PCI). */
+    val canType: Boolean get() = !overPort()
+
     /** Opens the menu's "Network Setting" and selects the SIM ([slot] from 0). */
     fun open(slot: Int): EngScreen {
-        val request = JSONObject().put("cmd", "open").put("part", NETWORK_SETTING)
-        helper.ensure()
+        val request = opening(NETWORK_SETTING)
         var screen = try {
             ask(request)
         } catch (failure: IOException) {
             // The helper exits after an idle minute while the connection stays open: retry from the start.
             if (failure is com.efira.app.modem.qc.RootFailure) throw failure
-            helper.ensure()
+            menuHelper.ensure()
             ask(request)
         }
         // The first screen may be a stale one (the menu was just closed) or a late page from the step before instead
@@ -110,32 +141,33 @@ class EngMenu(context: Context) {
 
     /** Whether the menu answers at all (not while the modem restarts): first screen within [waitMs], then closed. */
     fun answers(waitMs: Long = 800): Boolean {
-        helper.ensure()
-        val screen = ask(JSONObject().put("cmd", "open").put("part", NETWORK_SETTING).put("wait", waitMs))
+        val screen = ask(opening(NETWORK_SETTING).put("wait", waitMs))
         close()
         return !screen.stale && screen.has("Select SIM")
     }
 
     /**
      * Opens a part of the menu by the vendor's numbering (0 "Menu", 1 "Network Setting", 2 "Monitoring") on its first
-     * screen (the SIM choice), for manual browsing.
+     * screen (the SIM choice), for manual browsing. Over the diagnostic port "Monitoring" is not there.
      */
     fun openPart(part: Int): EngScreen {
-        val request = JSONObject().put("cmd", "open").put("part", part)
-        helper.ensure()
+        val request = opening(part)
         return try {
             ask(request)
         } catch (failure: IOException) {
             if (failure is com.efira.app.modem.qc.RootFailure) throw failure
-            helper.ensure()
+            menuHelper.ensure()
             ask(request)
         }
     }
 
-    /** The screen the modem drew last; changing screens such as "Monitoring" are redrawn by the modem itself. */
-    fun current(): EngScreen = ask(JSONObject().put("cmd", "screen"))
+    /** The parts [openPart] can open now. */
+    fun parts(): List<Int> = if (overPort()) listOf(0, NETWORK_SETTING) else listOf(0, NETWORK_SETTING, 2)
 
-    fun select(number: Int): EngScreen = ask(JSONObject().put("cmd", "select").put("line", number))
+    /** The screen the modem drew last; changing screens such as "Monitoring" are redrawn by the modem itself. */
+    fun current(): EngScreen = ask(command("screen"))
+
+    fun select(number: Int): EngScreen = ask(command("select").put("line", number))
 
     /**
      * Selects [line], for steps whose page comes a few hundred ms after a notice ("Done"). Returns the screen
@@ -143,7 +175,7 @@ class EngMenu(context: Context) {
      * one). [quiet]: how long the modem must draw nothing more (the NR mode draws its page twice).
      */
     fun select(line: EngLine, until: String? = null, quiet: Long? = null): EngScreen =
-        ask(JSONObject().put("cmd", "select").put("line", line.number).apply {
+        ask(command("select").put("line", line.number).apply {
             if (until != null) put("until", until).put("until_ms", UNTIL_MS)
             if (quiet != null) put("quiet", quiet)
         })
@@ -151,12 +183,12 @@ class EngMenu(context: Context) {
     /**
      * The frequency lock of a SIM ([slot] from 0) as the vendor RIL reports it (the menu does not show it): mode (1
      * locked), technology (3 LTE), LTE PCI and EARFCN, GSM ARFCN, WCDMA PSC and UARFCN. NR SA locks are not included.
+     * Null when the RIL has no such request (an Exynos 5123 answers REQUEST_NOT_SUPPORTED).
      */
-    fun lock(slot: Int, waitMs: Long? = null): IntArray {
-        val reply = reach(JSONObject().put("cmd", "lock").put("phone", slot).apply { if (waitMs != null) put("wait", waitMs) })
-        if (!reply.optBoolean("ok")) throw IOException(reply.optString("error", "the modem did not say what it is locked to"))
-        val numbers = reply.optJSONArray("lock") ?: throw IOException("the modem did not say what it is locked to")
-        return IntArray(numbers.length()) { numbers.optInt(it) }
+    fun lock(slot: Int, waitMs: Long? = null): IntArray? {
+        // Over the diagnostic port the phone is taken to have no such HAL: the record is unknown, as on an Exynos 5123.
+        if (overPort()) return null
+        return reach(JSONObject().put("cmd", "lock").put("phone", slot).apply { if (waitMs != null) put("wait", waitMs) }).lockRecord()
     }
 
     /**
@@ -232,26 +264,55 @@ class EngMenu(context: Context) {
         return reply.orNoMenu()
     }
 
-    /** Selects the item [label] of [screen]; fails when there is none. [until], [quiet]: as for [select]. */
-    fun pick(screen: EngScreen, label: String, until: String? = null, quiet: Long? = null): EngScreen =
-        select(screen.item(label) ?: throw IOException("no «$label» in «${screen.title}»"), until, quiet)
-
-    fun back(): EngScreen = ask(JSONObject().put("cmd", "back"))
-
-    fun type(text: String): EngScreen = ask(JSONObject().put("cmd", "text").put("text", text))
-
-    fun close() {
-        runCatching { helper.request(JSONObject().put("cmd", "close")) }
+    /**
+     * Selects the item [label] of [screen]; fails when there is none, journaling the screen (menus differ between
+     * firmwares). [until], [quiet]: as for [select].
+     */
+    fun pick(screen: EngScreen, label: String, until: String? = null, quiet: Long? = null): EngScreen {
+        val line = screen.item(label) ?: run {
+            com.efira.app.modem.ModemJournal.add("Engineering menu: no «$label» on $screen")
+            throw IOException("no «$label» in «${screen.title}»")
+        }
+        return select(line, until, quiet)
     }
 
+    fun back(): EngScreen = ask(command("back"))
+
+    fun type(text: String): EngScreen = ask(command("text").put("text", text))
+
+    fun close() {
+        runCatching { menuHelper.request(command("close")) }
+    }
+
+    /** Stops the menu's own helper; the reading helper's connection is only closed (the reading owns that helper). */
     fun shutdown() {
+        port.close()
         Thread { runCatching { helper.stop() } }.start()
+    }
+
+    /** The helper the open menu goes through. */
+    private val menuHelper: RootHelper get() = if (onPort) port else helper
+
+    /** A menu request by modemd/eng's name; the reading helper's are "menu_" and that name. */
+    private fun command(name: String): JSONObject = JSONObject().put("cmd", if (onPort) "menu_$name" else name)
+
+    /** Chooses the way for a new opening of [part] and makes sure its helper runs. */
+    private fun opening(part: Int): JSONObject {
+        val viaPort = overPort()
+        if (viaPort != onPort) {
+            // The other way's menu may still be open: the modem keeps one menu.
+            close()
+            if (viaPort) com.efira.app.modem.ModemJournal.add("Engineering menu: over the modem's diagnostic port")
+        }
+        onPort = viaPort
+        menuHelper.ensure()
+        return command("open").put("part", part)
     }
 
     private fun ask(request: JSONObject): EngScreen {
         // Galaxy firmware (Samsung's RIL, not the Pixel one) has no menu: reported as NoMenu, the HAL's name kept for
         // the journal.
-        val reply = helper.request(request).orNoMenu()
+        val reply = if (onPort) port.request(request) else helper.request(request).orNoMenu()
         if (!reply.optBoolean("ok")) throw IOException(reply.optString("error", "the menu refused"))
         val raw = reply.optJSONArray("lines")
         val lines = ArrayList<EngLine>()

@@ -714,6 +714,15 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         style?.let { TrackLabelLayers.apply(it, parts, modemUntil) }
     }
 
+    private var modemLabelFade = false
+
+    /** Labels fade in as they are placed: for an opened log, not while recording (TrackLabelLayers.setFade). */
+    fun setModemLabelFade(on: Boolean) {
+        if (on == modemLabelFade) return
+        modemLabelFade = on
+        style?.let { TrackLabelLayers.setFade(it, on) }
+    }
+
     /** Track layers, bottom up: the served sites' glow, then the dots (muted ones under the rest). */
     private fun addModemTrack(style: Style) {
         style.addSource(GeoJsonSource(SOURCE_MODEM_SERVED, modemServedJson))
@@ -918,7 +927,7 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         addModemTrack(style)
         addModemLinks(style)
         addFileSites(style)
-        TrackLabelLayers.add(style, modemLabelsJson, modemCellLabelsJson, dark, density, modemLabelParts, modemUntil, modemTrackOpacity)
+        TrackLabelLayers.add(style, modemLabelsJson, modemCellLabelsJson, dark, density, modemLabelParts, modemUntil, modemTrackOpacity, modemLabelFade)
         addMarkers(style)
     }
 

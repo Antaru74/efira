@@ -1,5 +1,8 @@
 package com.efira.app.modem.qc
 
+import com.efira.app.modem.asn1.Gsm7
+import com.efira.app.modem.asn1.NasLte
+
 /**
  * Read-only QMI requests for the modem's details besides its combinations, sent through the QMI helper
  * (QualcommSource.qmiRead): the modem itself (DMS), the SIM's IMS registration (IMSA) and SIM files (UIM). Answers come
@@ -33,6 +36,15 @@ object ModemInfoReads {
     const val EF_OPLMNWACT = 0x6F61
     const val EF_FPLMN = 0x6F7B
 
+    /** Emergency call codes: records in a USIM (TS 31.102 §4.2.21), one transparent list in a GSM SIM (TS 51.011 §10.3.27). */
+    const val EF_ECC = 0x6FB7
+
+    /**
+     * EF.ECC records asked for over QMI. Read blind: the helper allows no file-attributes request, and asking past the
+     * last record only costs an error reply.
+     */
+    const val ECC_RECORDS = 16
+
     /** DF.5GS and its files (TS 31.102 §4.4.11). */
     const val DF_5GS = 0x5FC0
     const val EF_SUCI_CALC_INFO = 0x4F07
@@ -45,6 +57,11 @@ object ModemInfoReads {
     /** READ TRANSPARENT of a whole USIM file, in the USIM's root or in [under] (a DF such as [DF_5GS]). */
     fun readUsim(slot: Int, file: Int, under: List<Int> = emptyList()): String =
         "0B:0020:" + hex(session(provisioning(slot)) + file(file, listOf(0x3F00, 0x7FFF) + under) + tlv(0x03, u16(0) + u16(0)))
+
+    /** READ RECORD of records 1…[count] of a linear USIM file, in the USIM's root. */
+    fun readUsimRecords(slot: Int, file: Int, count: Int): List<String> = (1..count).map { record ->
+        "0B:0021:" + hex(session(provisioning(slot)) + file(file, listOf(0x3F00, 0x7FFF)) + tlv(0x03, u16(record) + u16(0)))
+    }
 
     /**
      * A logical channel to card application [aid] (hex) on SIM [slot]'s card: UIM 0x0042, or 0x003F on older modems;
@@ -251,6 +268,15 @@ data class SuciScheme(val scheme: Int, val key: Int?) {
     }
 }
 
+/**
+ * An emergency call code from EF.ECC: the number, the card's name for it, and its service category (24.008
+ * §10.5.4.33 bits; null in a GSM SIM's list, which has none).
+ */
+data class SimEmergencyNumber(val number: String, val label: String?, val category: Int?) {
+    /** "police", "ambulance"…; empty when the card gives no category. */
+    val services: List<String> get() = category?.let(NasLte::emergencyServices).orEmpty()
+}
+
 /** A SIM's decoded files (QMI UIM). The identities are personal data. */
 data class SimFiles(
     val atr: String?,
@@ -278,6 +304,8 @@ data class SimFiles(
     val routingIndicator: String? = null,
     /** The scheme of a SUCI the card calculated itself when asked ([cardSuci]); only where the card calculates it. */
     val cardSuci: SuciScheme? = null,
+    /** EF.ECC: numbers the phone treats as emergency calls with this card, in the card's order. */
+    val emergency: List<SimEmergencyNumber> = emptyList(),
 ) {
     /**
      * Who conceals the subscription identity in 5G registration (TS 31.102 §4.2.8, services 124 and 125); null when the
@@ -314,22 +342,29 @@ data class SimFiles(
 
     companion object {
         /**
-         * Parses the card answers ([ModemInfoReads.card]: ICCID, EF.DIR records, ATR, in that order) and the USIM
-         * files by file id; null if nothing could be read.
+         * Parses the card answers ([ModemInfoReads.card]: ICCID, EF.DIR records, ATR, in that order), the USIM
+         * files by file id and EF.ECC's records; null if nothing could be read.
          */
-        fun of(card: List<QmiReply?>, usim: Map<Int, QmiReply?>): SimFiles? {
+        fun of(card: List<QmiReply?>, usim: Map<Int, QmiReply?>, ecc: List<QmiReply?> = emptyList()): SimFiles? {
             val atr = card.lastOrNull()?.takeIf { it.ok }?.value(0x10)?.let { value ->
                 val length = value.firstOrNull()?.toInt()?.and(0xFF) ?: 0
                 value.copyOfRange(1, minOf(value.size, 1 + length)).joinToString("") { "%02X".format(it) }
             }
-            return ofContents(content(card.firstOrNull()), card.drop(1).dropLast(1).mapNotNull(::content), atr, usim.mapValues { content(it.value) })
+            return ofContents(content(card.firstOrNull()), card.drop(1).dropLast(1).mapNotNull(::content), atr, usim.mapValues { content(it.value) }, ecc = ecc.mapNotNull(::content))
         }
 
         /**
          * Decodes the files' raw bytes, however they were read: EF.ICCID, EF.DIR records, the ATR in hex, USIM files
-         * by file id, and the last-registration records; null if nothing could be read.
+         * by file id, the last-registration records and EF.ECC ([emergencyNumbers]); null if nothing could be read.
          */
-        fun ofContents(iccidFile: ByteArray?, dir: List<ByteArray>, atr: String?, usim: Map<Int, ByteArray?>, locations: List<SimLocation> = emptyList()): SimFiles? {
+        fun ofContents(
+            iccidFile: ByteArray?,
+            dir: List<ByteArray>,
+            atr: String?,
+            usim: Map<Int, ByteArray?>,
+            locations: List<SimLocation> = emptyList(),
+            ecc: List<ByteArray> = emptyList(),
+        ): SimFiles? {
             val iccid = iccidFile?.let(::bcd)
             val apps = dir.mapNotNull(::dirRecord)
             val imsi = usim[ModemInfoReads.EF_IMSI]?.let(::imsi)
@@ -352,7 +387,51 @@ data class SimFiles(
                 locations = locations,
                 suciSchemes = usim[ModemInfoReads.EF_SUCI_CALC_INFO]?.let(::suciSchemes),
                 routingIndicator = usim[ModemInfoReads.EF_ROUTING_INDICATOR]?.takeIf { it.size >= 2 }?.let { bcd(it.copyOfRange(0, 2)) }?.ifEmpty { null },
+                emergency = emergencyNumbers(ecc),
             )
+        }
+
+        /**
+         * EF.ECC: a USIM record is the code (3 bytes of BCD, F-filled), an alpha identifier, and the service category
+         * as its last byte (TS 31.102 §4.2.21); a GSM SIM's list holds bare 3-byte codes, passed here one by one
+         * (TS 51.011 §10.3.27). Unused records (code FF FF FF) are skipped, and so are repeats.
+         */
+        internal fun emergencyNumbers(records: List<ByteArray>): List<SimEmergencyNumber> = records.mapNotNull { record ->
+            if (record.size < 3) return@mapNotNull null
+            val number = bcd(record.copyOfRange(0, 3)).ifEmpty { return@mapNotNull null }
+            if (record.size < 4) return@mapNotNull SimEmergencyNumber(number, null, null)
+            // An unwritten category byte (FF) is taken as none.
+            val category = (record.last().toInt() and 0xFF).takeIf { it != 0xFF }?.and(0x7F)
+            SimEmergencyNumber(number, alpha(record.copyOfRange(3, record.size - 1)).ifEmpty { null }, category)
+        }.distinct()
+
+        /**
+         * An alpha identifier (TS 102 221 Annex A): the GSM default alphabet one character a byte, or UCS2 in full
+         * (80), or as offsets from a base (81: 8-bit base for bits 15–8; 82: 16-bit base), where a byte with bit 8
+         * clear is still a GSM character. FF fills the rest.
+         */
+        internal fun alpha(bytes: ByteArray): String {
+            if (bytes.isEmpty()) return ""
+            fun u8(o: Int) = bytes[o].toInt() and 0xFF
+            val text = when (u8(0)) {
+                0x80 -> {
+                    var end = 1
+                    while (end + 1 < bytes.size && !(u8(end) == 0xFF && u8(end + 1) == 0xFF)) end += 2
+                    String(bytes, 1, end - 1, Charsets.UTF_16BE)
+                }
+                0x81, 0x82 -> {
+                    val head = if (u8(0) == 0x81) 3 else 4
+                    if (bytes.size < head) return ""
+                    val base = if (u8(0) == 0x81) u8(2) shl 7 else (u8(2) shl 8) or u8(3)
+                    buildString {
+                        for (o in head until minOf(bytes.size, head + u8(1))) {
+                            append(if (u8(o) and 0x80 != 0) (base + (u8(o) and 0x7F)).toChar() else Gsm7.char(u8(o)))
+                        }
+                    }
+                }
+                else -> Gsm7.unpacked(bytes)
+            }
+            return text.filter { it >= ' ' }.trim()
         }
 
         /**

@@ -160,14 +160,16 @@ internal fun ColumnScope.EfsSnapshotsView(modem: ModemMonitor) {
                                 style = AppType.xs, color = if (outcome.isEmpty()) colors.foreground else colors.destructive,
                             )
                             if (outcome.isEmpty()) {
+                                val blocked = restartBlock(modem)
                                 RestartStatusLine(restart)
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                                     AppButton(
                                         stringResource(if (restart?.running == true) R.string.modem_restart_waiting else R.string.modem_radio_restart),
                                         { modem.startRestart(0) }, kind = ButtonKind.OUTLINE, height = 34.dp,
-                                        enabled = restart?.running != true, loading = restart?.running == true,
+                                        enabled = restart?.running != true && blocked == null, loading = restart?.running == true,
                                     )
                                 }
+                                RestartBlockedLine(blocked)
                             }
                         }
                     }

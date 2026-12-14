@@ -286,6 +286,14 @@ class LogStore internal constructor(
         writing.remove(file.path)
     }
 
+    /** Deletes the closed log of a discarded session; under the lock, so a running [prune] is not mid-way through it. */
+    @Synchronized
+    fun discard(file: File) {
+        file.delete()
+        known.remove(file.path)
+        writing.remove(file.path)
+    }
+
     /** True for the saved-log root directories: the app's [saved] and [home]. */
     private fun isRoot(dir: File?): Boolean = dir != null && (dir == saved || dir == home)
 

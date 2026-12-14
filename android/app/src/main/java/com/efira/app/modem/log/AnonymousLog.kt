@@ -11,6 +11,7 @@ import com.efira.app.modem.qc.QcDecode
 import com.efira.app.modem.qc.QcLogRaw
 import com.efira.app.modem.qc.toJson
 import com.efira.app.modem.sec.SdmDecode
+import com.efira.app.modem.sec.SdmState
 import java.io.File
 import java.io.IOException
 import java.security.SecureRandom
@@ -47,7 +48,9 @@ object AnonymousLog {
         try {
             val known = KnownIds()
             val signals = SignalMask(decoder, known)
-            val hearing = SignalMask.Hearing()
+            // This pass's own Shannon decoder state, as a session reading the log has.
+            val shannon = SdmState()
+            val hearing = SignalMask.Hearing(shannon)
             val networks = HashMap<Int, HashMap<String, Int>>()
             val parts = opened.chunks.size * 3f
             var done = 0
@@ -55,7 +58,7 @@ object AnonymousLog {
             var first = opened.meta.startedAt
             for (chunk in opened.chunks) {
                 for (record in LogFormat.records(source, chunk)) {
-                    learn(record, known, networks)
+                    learn(record, known, networks, shannon)
                     val heard = (record as? SignalRecord)?.let { hearing.of(it.raw) }
                     if (heard != null) signals.learn(heard)
                     val kept = if (record is SignalRecord) heard?.raw?.at else record.at.takeIf { record !is PlaceRecord && record !is RawsRecord && record !is IndoorRecord }
@@ -98,8 +101,8 @@ object AnonymousLog {
         anonymous = true,
     )
 
-    private fun learn(record: LogRecord, known: KnownIds, networks: HashMap<Int, HashMap<String, Int>>) {
-        val snapshot = snapshot(record) ?: return
+    private fun learn(record: LogRecord, known: KnownIds, networks: HashMap<Int, HashMap<String, Int>>, shannon: SdmState) {
+        val snapshot = snapshot(record, shannon) ?: return
         for (sim in snapshot.sims) {
             known.carriers += sim.carrier
             sim.cells.forEach(known::add)
@@ -108,10 +111,10 @@ object AnonymousLog {
         }
     }
 
-    /** The record's reading, decoded as the pages decode it; null for other record kinds. */
-    private fun snapshot(record: LogRecord): RadioSnapshot? = when (record) {
+    /** The record's reading, decoded as the pages decode it with this pass's [shannon]; null for other record kinds. */
+    private fun snapshot(record: LogRecord, shannon: SdmState): RadioSnapshot? = when (record) {
         is RoundRecord -> runCatching { QcDecode.reading(record.raw) }.getOrNull()
-        is SdmRoundRecord -> runCatching { SdmDecode.reading(record.raw) }.getOrNull()
+        is SdmRoundRecord -> runCatching { SdmDecode.reading(record.raw, shannon) }.getOrNull()
         is CellsRecord -> Reading.Cells(record.snapshot)
         else -> null
     }.let { (it as? Reading.Cells)?.snapshot }
@@ -123,7 +126,8 @@ object AnonymousLog {
         private val shift = mask.shift
         private val long = long(known)
         private val bits = BitScan(known.patterns(long))
-        private val hearing = SignalMask.Hearing()
+        private val shannon = SdmState()
+        private val hearing = SignalMask.Hearing(shannon)
 
         fun of(record: LogRecord): LogRecord? = when (record) {
             is RoundRecord, is SdmRoundRecord, is CellsRecord -> reading(record)
@@ -149,7 +153,7 @@ object AnonymousLog {
         private val nrIdentity = com.efira.app.modem.sec.SdmNrIdentity()
 
         private fun reading(record: LogRecord): LogRecord {
-            val decoded = snapshot(record) ?: return StoppedRecord(record.at + shift, com.efira.app.modem.Blocked.NO_SIM)
+            val decoded = snapshot(record, shannon) ?: return StoppedRecord(record.at + shift, com.efira.app.modem.Blocked.NO_SIM)
             // Readings as the session showed them: without an NR identity left over from an earlier cell.
             val snapshot = if (record !is SdmRoundRecord) decoded else Reading.Cells(decoded, sdm = record.raw)
                 .let { com.efira.app.modem.sec.SdmNrIdentity.without(it, nrIdentity.stale(it)).snapshot }

@@ -1,5 +1,6 @@
 package com.efira.app.ui.speedtest
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -77,6 +78,7 @@ import com.efira.app.speedtest.CallPhase
 import com.efira.app.speedtest.EchoTest
 import com.efira.app.speedtest.Iperf2
 import com.efira.app.speedtest.Iperf3
+import com.efira.app.speedtest.LocalNetwork
 import com.efira.app.speedtest.Phase
 import com.efira.app.speedtest.RunEnd
 import com.efira.app.speedtest.Script
@@ -277,12 +279,14 @@ internal fun ScriptsPage(
 }
 
 /**
- * Returns a starter that first asks for the call permissions a script's call steps need. The run starts whatever the
- * answer; a call step without them fails alone and the rest go on.
+ * Returns a starter that first asks for the permissions a script needs: the call permissions for its call steps, and
+ * local network access when it may run over Wi-Fi with a step aimed at a local address ([LocalNetwork.inSteps]). The
+ * run starts whatever the answer; a step without them fails alone and the rest go on.
  */
 @Composable
 private fun rememberStart(services: EfiraApp.Services): (String) -> Unit {
     val scripts = services.scripts
+    val context = LocalContext.current.applicationContext
     var pending by rememberSaveable { mutableStateOf<String?>(null) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         pending?.let(scripts::start)
@@ -291,9 +295,15 @@ private fun rememberStart(services: EfiraApp.Services): (String) -> Unit {
     return remember(scripts, launcher) {
         { id: String ->
             val script = scripts.scripts.value.firstOrNull { it.id == id }
-            if (script != null && hasCalls(script.steps) && !scripts.callsPermitted()) {
+            val ask = buildList {
+                if (script != null && hasCalls(script.steps) && !scripts.callsPermitted()) addAll(VoiceCalls.PERMISSIONS)
+                if (script != null && !script.cellularOnly && LocalNetwork.inSteps(script.steps) && !LocalNetwork.allowed(context)) {
+                    add(Manifest.permission.ACCESS_LOCAL_NETWORK)
+                }
+            }
+            if (ask.isNotEmpty()) {
                 pending = id
-                launcher.launch(VoiceCalls.PERMISSIONS)
+                launcher.launch(ask.toTypedArray())
             } else {
                 scripts.start(id)
             }
@@ -890,7 +900,8 @@ private fun ColumnScope.StepEditor(services: EfiraApp.Services, script: Script, 
         Spacer(Modifier.height(10.dp))
         when (step.kind) {
             StepKind.DOWNLOAD, StepKind.UPLOAD, StepKind.SPEEDTEST -> {
-                val offered = servers.filter { step.kind != StepKind.UPLOAD || it.kind.uploads }
+                // Providers whose terms rule out unattended tests ([SpeedProvider.inScripts]).
+                val offered = servers.filter { (step.kind != StepKind.UPLOAD || it.kind.uploads) && it.kind.provider?.inScripts != false }
                     .let { list -> step.server?.takeIf { s -> list.none { it.base == s.base && it.kind == s.kind } }?.let { list + it } ?: list }
                 CardRows {
                     StackedRow(stringResource(R.string.script_server)) {
@@ -1642,7 +1653,7 @@ private fun resultDetail(result: StepResult, unit: SpeedUnit, cell: Boolean): St
             if (result.kind.url) result.setupMs?.let { parts += stringResource(R.string.script_first_byte, oneDecimal(it / 1000.0, 2)) }
         }
     }
-    if (result.bytes > 0) parts += bytesText(result.bytes)
+    if (result.bytes >= StepResult.SHOWN_BYTES) parts += bytesText(result.bytes)
     if (cell) result.cell?.let { parts += cellTitle(it) }
     return parts.joinToString(" · ")
 }

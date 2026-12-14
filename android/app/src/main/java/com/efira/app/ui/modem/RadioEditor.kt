@@ -91,6 +91,7 @@ internal fun RadioEditor(modem: ModemMonitor, slot: Int, bottom: Dp) {
     var still by remember(slot) { mutableStateOf<String?>(null) }
     val status by modem.restart.collectAsStateWithLifecycle()
     val running = status?.running == true
+    val blocked = restartBlock(modem)
 
     suspend fun reload() {
         state = runCatching { modem.radioRead(slot) }.onFailure { error = it.message ?: it.javaClass.simpleName }.getOrNull()
@@ -173,7 +174,7 @@ internal fun RadioEditor(modem: ModemMonitor, slot: Int, bottom: Dp) {
                     for (row in rows) when (row) {
                         is RadioSetting -> {
                             val waits = now.waiting[row.key]?.takeIf { row.key !in pending }
-                            SettingRow(row, pending[row.key] ?: now.choices.getValue(row.key), changed = row.key in pending, enabled = !busy, waits = waits, restarting = running, onRestart = ::restartModem) { choice ->
+                            SettingRow(row, pending[row.key] ?: now.choices.getValue(row.key), changed = row.key in pending, enabled = !busy, waits = waits, restarting = running, blocked = blocked, onRestart = ::restartModem) { choice ->
                                 pending = if (choice == now.choices[row.key]) pending - row.key else pending + (row.key to choice)
                             }
                             if (row.key == "lte_ca") {
@@ -217,6 +218,7 @@ internal fun RadioEditor(modem: ModemMonitor, slot: Int, bottom: Dp) {
             if (askedHere) RestartStatusLine(status)
             still?.let { Text(it, style = AppType.sm, color = colors.amber, modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp)) }
             if (failed == null && said != null) Text(said, style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 8.dp))
+            RestartBlockedLine(blocked.takeIf { restart && now.waiting.isEmpty() }, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp))
             FlowRow(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
@@ -227,7 +229,7 @@ internal fun RadioEditor(modem: ModemMonitor, slot: Int, bottom: Dp) {
                     AppButton(
                         stringResource(if (running) R.string.modem_restart_waiting else R.string.modem_radio_restart),
                         ::restartModem,
-                        kind = ButtonKind.OUTLINE, height = 36.dp, enabled = !busy && !running, loading = running,
+                        kind = ButtonKind.OUTLINE, height = 36.dp, enabled = !busy && !running && blocked == null, loading = running,
                     )
                 }
                 AppButton(
@@ -271,10 +273,10 @@ internal fun RadioRow(
 @Composable
 private fun SettingRow(
     setting: RadioSetting, choice: RadioChoice, changed: Boolean, enabled: Boolean,
-    waits: RadioChoice? = null, restarting: Boolean = false, onRestart: () -> Unit = {}, onChoose: (RadioChoice) -> Unit,
+    waits: RadioChoice? = null, restarting: Boolean = false, blocked: String? = null, onRestart: () -> Unit = {}, onChoose: (RadioChoice) -> Unit,
 ) {
     val how = if (setting.live == null) R.string.modem_radio_after_restart else null
-    val below: (@Composable () -> Unit)? = waits?.let { { WaitsForRestart(it, enabled, restarting, onRestart) } }
+    val below: (@Composable () -> Unit)? = waits?.let { { WaitsForRestart(it, enabled, restarting, blocked, onRestart) } }
     if (RadioChoice.DEFAULT !in setting.choices) {
         OnOffRow(setting.title, how, choice == RadioChoice.ON, changed, enabled, below) { on -> onChoose(if (on) RadioChoice.ON else RadioChoice.OFF) }
         return
@@ -308,15 +310,16 @@ internal fun OnOffRow(title: String, how: Int?, on: Boolean, changed: Boolean, e
 }
 
 @Composable
-private fun WaitsForRestart(waits: RadioChoice, enabled: Boolean, restarting: Boolean, onRestart: () -> Unit) {
+private fun WaitsForRestart(waits: RadioChoice, enabled: Boolean, restarting: Boolean, blocked: String?, onRestart: () -> Unit) {
     Text(
         stringResource(if (waits == RadioChoice.ON) R.string.modem_radio_waits_on else R.string.modem_radio_waits_off),
         style = DescriptionStyle, color = appColors.amber, modifier = Modifier.padding(top = 1.dp),
     )
     AppButton(
         stringResource(if (restarting) R.string.modem_restart_waiting else R.string.modem_radio_restart), onRestart,
-        Modifier.padding(top = 8.dp), kind = ButtonKind.OUTLINE, height = 32.dp, enabled = enabled && !restarting, loading = restarting,
+        Modifier.padding(top = 8.dp), kind = ButtonKind.OUTLINE, height = 32.dp, enabled = enabled && !restarting && blocked == null, loading = restarting,
     )
+    RestartBlockedLine(blocked, Modifier.padding(top = 6.dp))
 }
 
 /**

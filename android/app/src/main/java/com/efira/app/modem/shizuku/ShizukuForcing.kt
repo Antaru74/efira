@@ -17,6 +17,7 @@ import com.efira.app.modem.PlmnLock
 import com.efira.app.modem.RadioCell
 import com.efira.app.modem.Rat
 import com.efira.app.modem.SeenBands
+import com.efira.app.modem.SeenChannels
 import com.efira.app.modem.SimSlots
 import com.efira.app.modem.UsageSetting
 import com.efira.app.modem.qc.LTE_BANDS
@@ -58,12 +59,13 @@ class ShizukuForcing internal constructor(
     context: Context,
     private val scope: CoroutineScope,
     private val seenBands: SeenBands,
+    private val seenChannels: SeenChannels,
     private val cells: suspend (slot: Int, fresh: Boolean) -> List<RadioCell>?,
     private val lender: Lender,
 ) {
     /** Through Shizuku. */
-    constructor(context: Context, scope: CoroutineScope, seenBands: SeenBands, cells: suspend (slot: Int, fresh: Boolean) -> List<RadioCell>?) :
-        this(context, scope, seenBands, cells, ShizukuLender)
+    constructor(context: Context, scope: CoroutineScope, seenBands: SeenBands, seenChannels: SeenChannels, cells: suspend (slot: Int, fresh: Boolean) -> List<RadioCell>?) :
+        this(context, scope, seenBands, seenChannels, cells, ShizukuLender)
 
     private val context = context.applicationContext
 
@@ -252,6 +254,7 @@ class ShizukuForcing internal constructor(
             },
             log = ::log,
             boot = { runCatching { android.provider.Settings.Global.getInt(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT) }.getOrNull() },
+            remembered = { sim, rat -> (registered(sim) ?: home(sim))?.let { seenChannels.of(it, rat) }.orEmpty() },
         )
         // Probed only for modems with AT commands: scanning every service takes a while.
         val at = if (chip == MEDIATEK || chip == UNISOC) OemAt(gate, chip == MEDIATEK, { simOf(it).subId }, ::log).takeIf { it.available } else null
@@ -377,20 +380,23 @@ class ShizukuForcing internal constructor(
         if (Rat.GSM !in state.missing || kept.bands(Rat.GSM) != null) with(Rat.GSM, EVERY_GSM)
     }
 
-    /** NR bands for radios that accept only eight: seen on this phone, then used in the SIM's home country. */
+    /** NR bands for radios that accept only eight: seen on this phone in this region, then used in the SIM's home country. */
     private fun fewNr(sim: Sim): List<Int> {
         val region = home(sim)?.take(3)?.toIntOrNull()?.let(BandRegion::of) ?: BandRegion.EUROPE
         fun byUse(bands: Set<Int>) = NR_BANDS_BY_USE.filter { it in bands && it < FR2_FIRST }
-        return (byUse(seenBands.of(BandFamily.NR)) + byUse(region.bands(BandFamily.NR))).distinct().take(SearchForcing.FEW)
+        return (byUse(seenBands.here(BandFamily.NR)) + byUse(region.bands(BandFamily.NR))).distinct().take(SearchForcing.FEW)
     }
 
-    /** UMTS bands listed first when 3G opens with a few: seen on this phone, then used in the SIM's home country. */
+    /** UMTS bands listed first when 3G opens with a few: seen on this phone in this region, then used in the SIM's home country. */
     private fun ownWcdma(sim: Sim): List<Int> {
         val region = home(sim)?.take(3)?.toIntOrNull()?.let(BandRegion::of) ?: BandRegion.EUROPE
-        return (seenBands.of(BandFamily.WCDMA).sorted() + region.bands(BandFamily.WCDMA).sorted()).distinct()
+        return (seenBands.here(BandFamily.WCDMA).sorted() + region.bands(BandFamily.WCDMA).sorted()).distinct()
     }
 
     // ── Reading ──
+
+    /** Android's band mode page is on the phone (looked up once: reads come often). */
+    private val bandMenu: Boolean by lazy { PhoneBandMenu.available(context) }
 
     private suspend fun read(way: Way, sim: Sim): Forcing {
         val state = types.read(sim)
@@ -446,9 +452,12 @@ class ShizukuForcing internal constructor(
                     via = via,
                     enDc = enDc,
                     usage = usages?.read(sim.subId),
-                    // The radio HAL accepts any standard band; bands seen on this phone come first.
-                    seen = hardware.keys.associateWith { seenBands.of(it) },
+                    // The radio HAL accepts any standard band; bands seen on this phone in this region come first.
+                    seen = hardware.keys.associateWith { seenBands.here(it) },
                     note = note(way.searches.strayBand(kept, seen)?.let { context.getString(R.string.shizuku_stray_band, it) }, strayChannel),
+                    androidBandMenu = way.phone.qualcomm && bandMenu,
+                    legacyBandsNote = context.getString(if (bandMenu) R.string.shizuku_legacy_bands_note else R.string.shizuku_legacy_bands_plain)
+                        .takeIf { way.phone.qualcomm && way.searches.oldQualcomm(sim) },
                 )
             }
             Kind.MEDIATEK -> {
@@ -505,7 +514,7 @@ class ShizukuForcing internal constructor(
                     pciLock = false,
                     via = via,
                     enDc = enDc,
-                    seen = if (open == null) mapOf(BandFamily.LTE to seenBands.of(BandFamily.LTE)) else emptyMap(),
+                    seen = if (open == null) mapOf(BandFamily.LTE to seenBands.here(BandFamily.LTE)) else emptyMap(),
                     note = note(strayChannel),
                 )
             }
@@ -538,7 +547,7 @@ class ShizukuForcing internal constructor(
         }
 
         suspend fun lockCell(rat: Rat, channel: Int, pcis: List<Int>): List<Remark> {
-            val band = (if (rat == Rat.LTE) lteBandForEarfcn(channel) else nrBandForArfcn(channel.toLong(), seenBands.of(BandFamily.NR)))
+            val band = (if (rat == Rat.LTE) lteBandForEarfcn(channel) else nrBandForArfcn(channel.toLong(), seenBands.here(BandFamily.NR)))
                 ?: throw Refusal(Remark(R.string.shizuku_channel_no_band, channel))
             val notes = way.mediatek?.lockCell(sim, rat, channel, pcis, band, known) ?: searches.lockChannel(sim, rat, channel, band, pcis.isNotEmpty(), known)
             remember(sim, if (rat == Rat.LTE) LTE else NR, CellLock(channel, pcis.firstOrNull() ?: -1))
@@ -712,6 +721,16 @@ class ShizukuForcing internal constructor(
     /** Opens Samsung's band menu (*#2263#): through Shizuku where it runs, else through Samsung's telecom only. */
     suspend fun openSamsungMenu(): String? = try {
         SamsungBandMenu.open(context, shizuku = ShizukuAccess.allowed())
+        null
+    } catch (failure: CancellationException) {
+        throw failure
+    } catch (failure: Exception) {
+        context.say(failure)
+    }
+
+    /** Opens Android's band mode page ([PhoneBandMenu]); returns what went wrong, if anything. */
+    suspend fun openBandMenu(): String? = try {
+        PhoneBandMenu.open(context, shizuku = ShizukuAccess.allowed())
         null
     } catch (failure: CancellationException) {
         throw failure

@@ -6,6 +6,7 @@ import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.qc.QcLogRaw
 import com.efira.app.modem.sec.SdmDecode
 import com.efira.app.modem.sec.SdmRaw
+import com.efira.app.modem.sec.SdmState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -18,6 +19,9 @@ import java.io.File
  * the network enquiries are UPER-encoded from 36.331 / 38.331.
  */
 class CapabilityBandsTest {
+    /** What the Shannon decoder keeps between readings and packets: each test its own. */
+    private val sdm = SdmState()
+
     private val decoder = MessageDecoder { File("src/main/assets", it).inputStream() }
 
     private fun hex(text: String) = ByteArray(text.length / 2) { text.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
@@ -57,7 +61,7 @@ class CapabilityBandsTest {
         val pdu = hex(javaClass.getResourceAsStream("/modem/capability/pixel9_lte_ue_capability.hex")!!.bufferedReader().readText().trim())
         // Fragment 1 of 1, message id 7, UL-DCCH (4), uplink (1), length.
         val payload = byteArrayOf(1, 1, 7, 4, 1, (pdu.size and 0xFF).toByte(), (pdu.size shr 8).toByte()) + pdu
-        val message = SdmDecode.log(QcLogRaw(5, 1_000, 1, SdmRaw.signalCode(0x02, 0x54), payload)) as L3Message
+        val message = SdmDecode.log(QcLogRaw(5, 1_000, 1, SdmRaw.signalCode(0x02, 0x54), payload), sdm) as L3Message
         assertEquals(L3Layer.LTE_RRC, message.layer)
         assertEquals("UE Capability Information", message.name)
         assertEquals(true, message.uplink)
@@ -66,7 +70,7 @@ class CapabilityBandsTest {
         assertEquals(30, tracker.snapshot().getValue(0).reportedLte!!.size)
         assertEquals(listOf(66, 71, 75), tracker.snapshot().getValue(0).reportedLte!!.takeLast(3))
         // On older modems 0x54 carries the RRC version: no message.
-        assertNull(SdmDecode.log(QcLogRaw(6, 1_000, 1, SdmRaw.signalCode(0x02, 0x54), byteArrayOf(1))))
+        assertNull(SdmDecode.log(QcLogRaw(6, 1_000, 1, SdmRaw.signalCode(0x02, 0x54), byteArrayOf(1)), sdm))
     }
 
     @Test

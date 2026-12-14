@@ -51,6 +51,7 @@ private enum class ShareKind {
     SUMMARY, MESSAGE, TEXT, TABLE, PAGE,
     LINK, // a link on efira.app (links/ComboLink)
     LOGS,
+    HEX, // a UE Capability Information's containers as one message (ComboSent.message)
 }
 
 /** A share result: text for a message, or a file with its MIME type and a caption. */
@@ -151,6 +152,7 @@ private fun title(kind: ShareKind): String = stringResource(
         ShareKind.PAGE -> R.string.modem_caps_share_page
         ShareKind.LINK -> R.string.combo_link
         ShareKind.LOGS -> R.string.modem_caps_share_logs
+        ShareKind.HEX -> R.string.modem_caps_share_hex
     },
 )
 
@@ -164,6 +166,7 @@ private fun hint(kind: ShareKind, files: Boolean): String = stringResource(
         ShareKind.PAGE -> R.string.modem_caps_share_page_hint
         ShareKind.LINK -> R.string.combo_link_hint
         ShareKind.LOGS -> if (files) R.string.modem_caps_share_files_hint else R.string.modem_caps_share_logs_hint
+        ShareKind.HEX -> R.string.modem_caps_share_hex_hint
     },
 )
 
@@ -214,6 +217,7 @@ private class Maker(
     fun offers(kind: ShareKind): Boolean = when (kind) {
         ShareKind.TEXT -> !set.empty || set.unknown.isNotEmpty()
         ShareKind.LOGS -> sources.isNotEmpty() || set.raw.isNotEmpty()
+        ShareKind.HEX -> source.sent?.message != null
         else -> !set.empty
     }
 
@@ -232,6 +236,7 @@ private class Maker(
         ShareKind.PAGE -> ComboShareText.page(context.assets.open("combo_page.html").use { it.readBytes().decodeToString() }, source, parts, filter)
         ShareKind.LOGS -> ComboShareText.logs(source, set)
         ShareKind.LINK -> ComboShareText.upload(source, parts, filter)
+        ShareKind.HEX -> source.sent?.message?.let(ComboShareText::messageHex).orEmpty()
     }
 
     /** Builds the option: a message, or a file written where the FileProvider serves files. Blocking. */
@@ -244,7 +249,7 @@ private class Maker(
         // Only the newest share is kept: the receiving app has read the previous one by now.
         dir.listFiles()?.forEach { it.delete() }
         val logs = kind == ShareKind.LOGS
-        val name = ComboShareText.fileName(source.model, set.at, parts, what, if (logs) "modem-logs" else null, source.sent != null)
+        val name = ComboShareText.fileName(source.model, set.at, parts, what, if (logs) "modem-logs" else if (kind == ShareKind.HEX) "hex" else null, source.sent != null)
         if (logs && sources.isNotEmpty()) {
             val file = File(dir, "$name.zip")
             ZipOutputStream(file.outputStream().buffered()).use { zip ->

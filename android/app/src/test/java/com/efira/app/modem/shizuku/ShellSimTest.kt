@@ -1,5 +1,6 @@
 package com.efira.app.modem.shizuku
 
+import com.efira.app.modem.qc.SimEmergencyNumber
 import com.efira.app.modem.qc.SimFiles
 import com.efira.app.modem.qc.SimLocation
 import com.efira.app.modem.qc.SimPlmn
@@ -21,6 +22,8 @@ class ShellSimTest {
         private val onChannel: Map<String, ByteArray>? = null,
         /** The answer to GET IDENTITY on a channel, without the status bytes; null: the card refuses it. */
         private val identity: ByteArray? = null,
+        /** Linear files' records by path and file ID, as [files] names them. */
+        private val linear: Map<String, List<ByteArray>> = emptyMap(),
     ) : ShellSim.Card {
         val asked = ArrayList<String>()
         var opened: String? = null
@@ -66,6 +69,14 @@ class ShellSimTest {
                     else -> byteArrayOf(0x6D, 0x00)
                 }
             }
+            linear[name]?.let { records ->
+                val length = records.first().size
+                return when (command) {
+                    192 -> ByteArray(15).also { it[2] = ((records.size * length) shr 8).toByte(); it[3] = (records.size * length).toByte(); it[13] = 1; it[14] = length.toByte() } + done
+                    178 -> records[p1 - 1] + done
+                    else -> byteArrayOf(0x6D, 0x00)
+                }
+            }
             val file = files[name] ?: return byteArrayOf(0x6A, 0x82.toByte())
             return when (command) {
                 192 -> ByteArray(15).also { it[2] = (file.size shr 8).toByte(); it[3] = file.size.toByte() } + done
@@ -96,8 +107,11 @@ class ShellSimTest {
                 "3F007FFF5FC0/4F0A" to bytes("F0 FF FF FF"),
             ),
             listOf(bytes("61 0E 4F 07 A0 00 00 00 87 10 02 50 04 55 53 49 4D FF")),
+            // EF.ECC: 112 named "SOS" for police, then an unused record.
+            linear = mapOf("3F007FFF/6FB7" to listOf(bytes("11 F2 FF 53 4F 53 FF 01"), bytes("FF FF FF FF FF FF FF FF"))),
         )
         val sim = ShellSim.read(card)!!
+        assertEquals(listOf(SimEmergencyNumber("112", "SOS", 1)), sim.emergency)
         // DF.5GS files are read under their directory.
         assertEquals(listOf(SuciScheme(1, 50), SuciScheme(0, null)), sim.suciSchemes)
         assertEquals("0", sim.routingIndicator)
@@ -126,8 +140,17 @@ class ShellSimTest {
 
     @Test
     fun aRadioThatWantsTheOldGsmDirectoryIsReadThroughIt() {
-        val card = Card(mapOf("3F007F20/6F07" to bytes("08 29 26 70 10 32 54 76 98"), "3F007F20/6F46" to bytes("01 46 4F 4E 49 43"), "3F007F205FC0/4F01" to bytes("00 0B F2 62 F2 30 C3 88 1A E6 D7 F1 D0 62 F2 30 00 00 2A 00")), listOf(ByteArray(4)))
+        val card = Card(
+            mapOf(
+                "3F007F20/6F07" to bytes("08 29 26 70 10 32 54 76 98"), "3F007F20/6F46" to bytes("01 46 4F 4E 49 43"),
+                "3F007F205FC0/4F01" to bytes("00 0B F2 62 F2 30 C3 88 1A E6 D7 F1 D0 62 F2 30 00 00 2A 00"),
+                // A GSM SIM's EF.ECC: bare 3-byte codes, FF where unused.
+                "3F007F20/6FB7" to bytes("11 F2 FF 19 F1 FF FF FF FF"),
+            ),
+            listOf(ByteArray(4)),
+        )
         val sim = ShellSim.read(card)!!
+        assertEquals(listOf(SimEmergencyNumber("112", null, null), SimEmergencyNumber("911", null, null)), sim.emergency)
         assertEquals("262070123456789", sim.imsi)
         assertEquals("FONIC", sim.spn)
         assertEquals(listOf("5GS"), sim.locations.map { it.domain })

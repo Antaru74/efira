@@ -5,6 +5,7 @@
     <string name="modem_map_cell">Cell</string>
     <string name="modem_map_handover">Handover</string>
     <string name="modem_map_handover_marks">Handovers</string>
+    <string name="modem_map_idle">No traffic</string>
     <string name="modem_map_labels">Labels</string>
     <string name="modem_map_label_values">Values</string>
     <string name="modem_map_label_down">DL</string>

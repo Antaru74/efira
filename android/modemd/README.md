@@ -7,7 +7,7 @@ app over a local socket (`efira_*`) and sends what it read as compact records; t
 |---|---|---|
 | `efira-diagd.c` | Qualcomm | DIAG logs and events: as one more consumer of the vendor's diag library, else in the modem's own memory-device session (`/dev/diag` or the vendor's diag router), or as command packets over QRTR |
 | `efira-qmid.c` | Qualcomm | QMI: passes the app's requests to the modem's services and their answers back, byte for byte (scans, locks, radio settings are built and read by the app) |
-| `efira-sdmd.c` | Samsung Shannon (Exynos, Google Tensor) | The diagnostic monitor on `/dev/umts_dm0`, in Samsung's SDM framing |
+| `efira-sdmd.c` | Samsung Shannon (Exynos, Google Tensor) | The diagnostic monitor on `/dev/umts_dm0`, in Samsung's SDM framing; over the same port, the modem's service menu for phones without the radio HAL's (keys only: no number entry) |
 | `efira-mtkd.c` | MediaTek Dimensity and Helio | The modem's log: through the vendor's `md_monitor` where it is, else through the phone's own logger |
 | `eng/` → `efira-engd.dex` | Samsung Shannon | The modem's service menu, through the radio HAL |
 

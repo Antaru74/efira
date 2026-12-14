@@ -18,7 +18,7 @@ import com.efira.app.modem.qc.ComboBand
  * - `<CARRIER>_<n>.binarypb`, EN-DC and NR CA [CarrierCapa]: version (1), carrier number (2 [carrier_category_id]),
  *   groups (3 [combo_list]: shared features (1 [combo_params]: bandwidth combination sets of the NR part (1), of
  *   intra-band EN-DC (2, only there) and of the LTE part (3), power class (4), intra-band EN-DC (5)), combinations
- *   (2 [combo_info_list]: bands (1), the hardware variants it is for (2 [hw_info]: reportedly a bit each on an Exynos
+ *   (2 [combo_info_list]: bands (1), the hardware variants it is for (2 [hw_info]: a bit each on an Exynos
  *   5300; 0 in every Exynos 5400 file))), the per-carrier downlink (6) and uplink (7) feature sets the bands point at,
  *   and the same kind of number as the LTE file's last (9 [integrity_protection_field]). A band (1: band, NR + 10000;
  *   2, 3: downlink and uplink class, 1 = A, 0 = none; 4, 5: for LTE the 3GPP FeatureSetEUTRA downlink and uplink ids
@@ -37,14 +37,35 @@ import com.efira.app.modem.qc.ComboBand
  * ([holding]). Its logcat (tag shamp, gone within minutes) says the same: "[UECAP] Requested file name
  * PLATFORM_11376227466629817631.binarypb", the bands, "Passed: 44 SA, 500 ENDC. Skipped: … 1176 Budget". The LTE file
  * isn't requested there: the phone doesn't say which one the modem reads.
+ *
+ * An Exynos 5300 has neither the numbered names nor the carrier map nor an LTE file: one `<CARRIER>.binarypb` per
+ * carrier serves the whole phone series ([perSeries]). Its combinations carry the hardware variants they are for (13
+ * bits in use), the modem keeps those of its own, and shared_modem_platform passes the file on without looking at them.
  */
 object UeCapConfig {
     /** A file's version and carrier number (NR files; LTE files carry only the version). */
     class Header(val version: Long, val id: Long?)
 
-    /** An EN-DC / NR CA file: combinations with LTE, those without, and each one's exact form ([keys]). */
-    class NrFile(val version: Long, val id: Long, val endc: List<CaCombo>, val nrca: List<CaCombo>, val keys: Set<String>) {
+    /**
+     * An EN-DC / NR CA file: combinations with LTE, those without, and each one's exact form ([keys]). [endcVariants] and
+     * [nrcaVariants] hold each combination's hardware variants ([hw_info]), in the lists' order.
+     */
+    class NrFile(
+        val version: Long,
+        val id: Long,
+        val endc: List<CaCombo>,
+        val nrca: List<CaCombo>,
+        val keys: Set<String>,
+        val endcVariants: List<Long> = emptyList(),
+        val nrcaVariants: List<Long> = emptyList(),
+    ) {
         val size: Int get() = endc.size + nrca.size
+
+        /** The EN-DC and NR CA combinations of hardware variant [bit] (an Exynos 5300 file's). */
+        fun variant(bit: Int): Pair<List<CaCombo>, List<CaCombo>> {
+            fun List<CaCombo>.of(variants: List<Long>) = filterIndexed { i, _ -> (variants.getOrElse(i) { 0L } shr bit) and 1L == 1L }
+            return endc.of(endcVariants) to nrca.of(nrcaVariants)
+        }
     }
 
     class LteFile(val version: Long, val combos: List<CaCombo>)
@@ -72,6 +93,12 @@ object UeCapConfig {
     fun carrierOf(fileName: String): String? = NAME.matchEntire(fileName)?.groupValues?.get(1)
 
     private val NAME = Regex("""([A-Za-z0-9_]+?)_(\d+)\.binarypb""")
+
+    /**
+     * Whether files named [names] serve a whole phone series (Exynos 5300: no file named `<CARRIER>_<n>`): which of
+     * their combinations are this phone's depends on a hardware bit that nothing on the phone names.
+     */
+    fun perSeries(names: Collection<String>): Boolean = names.any { it.endsWith(".binarypb") } && names.none { carrierOf(it) != null }
 
     /** Reads the leading fields from a file's first bytes; null if it doesn't start like one. */
     fun header(start: ByteArray): Header? {
@@ -133,7 +160,7 @@ object UeCapConfig {
     private fun readNr(bytes: ByteArray): NrFile {
         var version = 0L
         var id = 0L
-        val groups = ArrayList<List<List<Component>>>()
+        val groups = ArrayList<List<Pair<List<Component>, Long>>>()
         val down = ArrayList<PerCc>()
         val up = ArrayList<PerCc>()
         val top = Proto(bytes, 0, bytes.size)
@@ -147,25 +174,38 @@ object UeCapConfig {
         }
         val endc = ArrayList<CaCombo>()
         val nrca = ArrayList<CaCombo>()
+        val endcVariants = ArrayList<Long>()
+        val nrcaVariants = ArrayList<Long>()
         val keys = HashSet<String>()
-        for (group in groups) for (components in group) {
+        for (group in groups) for ((components, variants) in group) {
             if (components.isEmpty()) continue
             val bands = components.map { band(it, down, up) }.sortedBy { it.nr }
-            if (bands.any { !it.nr }) endc += CaCombo(bands) else nrca += CaCombo(bands)
+            if (bands.any { !it.nr }) {
+                endc += CaCombo(bands)
+                endcVariants += variants
+            } else {
+                nrca += CaCombo(bands)
+                nrcaVariants += variants
+            }
             keys += components.joinToString(";") { key(it, down, up) }
         }
         require(endc.isNotEmpty() || nrca.isNotEmpty() || groups.isEmpty())
-        return NrFile(version, id, endc, nrca, keys)
+        return NrFile(version, id, endc, nrca, keys, endcVariants, nrcaVariants)
     }
 
-    private fun readGroup(group: Proto): List<List<Component>> {
-        val combos = ArrayList<List<Component>>()
+    /** A group's combinations, each with its hardware variants ([hw_info], 0 where the file gives none). */
+    private fun readGroup(group: Proto): List<Pair<List<Component>, Long>> {
+        val combos = ArrayList<Pair<List<Component>, Long>>()
         while (group.next()) {
             if (group.field != 2 || group.wire != 2) continue
             val combo = group.sub()
             val components = ArrayList<Component>()
-            while (combo.next()) if (combo.field == 1 && combo.wire == 2) components += readComponent(combo.sub())
-            combos += components
+            var variants = 0L
+            while (combo.next()) when {
+                combo.field == 1 && combo.wire == 2 -> components += readComponent(combo.sub())
+                combo.field == 2 && combo.wire == 0 -> variants = variants or combo.value
+            }
+            combos += components to variants
         }
         return combos
     }

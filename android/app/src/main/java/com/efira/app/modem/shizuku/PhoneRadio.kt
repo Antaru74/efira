@@ -212,6 +212,8 @@ internal object GsmBands {
 
     val all: List<Int> get() = numbered.keys.toList()
 
+    const val DCS_1800 = GeranBand.BAND_DCS1800
+
     fun numbers(names: Collection<Int>): List<Int> = names.flatMap { numbered[it].orEmpty() }
 
     /** A name counts when any of its numbers is listed. */

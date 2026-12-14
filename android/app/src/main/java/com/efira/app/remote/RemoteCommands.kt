@@ -417,29 +417,31 @@ class RemoteCommands : BroadcastReceiver() {
         val tests = app.services.speedTests
         val provider = intent.getStringExtra("provider").orEmpty()
         val search = text(intent, "search").orEmpty().trim()
-        // LibreSpeed ping per server, ms, when measured (null: no answer).
+        // Ping per listed server, ms, when measured (null: no answer).
         val pings = HashMap<String, Double?>()
+
+        suspend fun withPings(all: List<SpeedServer>): List<SpeedServer> = if (intent.getBooleanExtra("ping", false)) {
+            // Nearest first, as on the phone (each ping over the phone's current network).
+            pings += coroutineScope { all.map { async { it.id to tests.listPing(it) } }.awaitAll() }
+            all.sortedBy { pings[it.id] ?: Double.MAX_VALUE }
+        } else {
+            for (server in all) tests.listPingKept(server.id)?.let { pings[server.id] = it.getOrNull() }
+            all
+        }
+
         val list: List<SpeedServer> = when (provider) {
             "", "phone" -> tests.servers.value
             SpeedServer.CLOUDFLARE_ID -> listOf(SpeedServer.CLOUDFLARE)
-            ServerKind.LIBRESPEED.key -> {
-                val all = tests.libreSpeedServers().filter { search.isEmpty() || it.name.contains(search, true) || it.location?.contains(search, true) == true }
-                if (intent.getBooleanExtra("ping", false)) {
-                    // Nearest first, as on the phone (each ping over the phone's current network).
-                    pings += coroutineScope { all.map { async { it.id to tests.libreSpeedPing(it) } }.awaitAll() }
-                    all.sortedBy { pings[it.id] ?: Double.MAX_VALUE }
-                } else {
-                    for (server in all) tests.libreSpeedPingKept(server.id)?.let { pings[server.id] = it.getOrNull() }
-                    all
-                }
-            }
+            ServerKind.LIBRESPEED.key ->
+                withPings(tests.libreSpeedServers().filter { search.isEmpty() || it.name.contains(search, true) || it.location?.contains(search, true) == true })
             else -> {
                 val found = SpeedProviders.all.firstOrNull { it.kind.key == provider } ?: throw Refused("no_provider", "no speed test provider $provider")
-                try {
+                val all = try {
                     tests.providerServers(found, search)
                 } catch (e: java.io.IOException) {
                     throw Refused("list_failed", e.message ?: "the list did not come")
                 }
+                if (found.pingsList) withPings(all) else all
             }
         }
         list.forEach { remember(it) }

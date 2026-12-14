@@ -27,6 +27,8 @@ import com.efira.app.modem.qc.Qam1024Limit
  *   and 256-QAM on all); else 256-QAM. supportedModulationOrderDL in feature sets tops out at qam256 and is the same
  *   for every band, so it is not read. A DL feature set's scalingFactor-1024QAM-FR1-r17 (featureSetsDownlink-v1700)
  *   is the band's rate factor on 1024-QAM.
+ * - A network may ask for each RAT in a separate enquiry: then the EN-DC answer's feature sets are in the nr and eutra
+ *   answers, which [of] takes from the rest of the exchange ([CapabilityExchange]).
  * - LTE DL modulation: 1024-QAM where the band carries dl-1024QAM-r15 within the combination — LTE CA in the -v1530
  *   lists beside supportedBandCombination-r10, -Add-r11 and -Reduced-r13 (same order, a band list per combination),
  *   EN-DC in featureSetsDL-v1550 beside featureSetsDL-r15. The limit across carriers (TS 36.306 4.3.5.31): scaling
@@ -51,18 +53,58 @@ object CapabilityCombos {
         val qam1024TwoLayers: List<Int> = emptyList(),
         /** LTE bands with DL 1024-QAM in at least one combination (dl-1024QAM-r15). */
         val qam1024Lte: List<Int> = emptyList(),
+        /** The message's own containers by RAT ("eutra", "nr", "eutra-nr"), in its order. */
+        val rats: List<String> = emptyList(),
+        /** Other answers of the exchange whose containers the lists also use, nearest first. */
+        val joined: List<Joined> = emptyList(),
     ) {
         val empty: Boolean get() = lte.isNullOrEmpty() && endc.isNullOrEmpty() && nrca.isNullOrEmpty()
     }
 
+    /**
+     * Another UE Capability Information of the exchange ([CapabilityExchange]). Its tree is decoded only when the
+     * RATs it names ([CapabilityExchange.rats]) include one still missing.
+     */
+    class Answer(val message: L3Message, decode: () -> AsnNode?) {
+        val tree: AsnNode? by lazy(LazyThreadSafetyMode.NONE, decode)
+    }
+
+    /**
+     * Containers taken from another answer: its [message], their RATs ("nr") and names as in [Overview.containers]
+     * ("NR Rel-17").
+     */
+    class Joined(val message: L3Message, val rats: List<String>, val names: List<String>)
+
     /** True for the phone's UE Capability Information, the only message with an overview. */
     fun isCapability(message: L3Message): Boolean = message.uplink != false && message.name == "UE Capability Information"
 
-    /** Overview of a decoded UE Capability Information; null if the tree has no capability container. */
-    fun of(tree: AsnNode): Overview? {
-        val containers = ArrayList<Pair<String, AsnNode>>()
-        collect(tree, containers)
-        if (containers.isEmpty()) return null
+    /**
+     * Overview of a decoded UE Capability Information; null if the tree has no capability container. A RAT the message
+     * lacks is taken from the nearest of [others] that has it ([CapabilityExchange]) with the same band filter
+     * (appliedFreqBandListFilter; an eutra container has none and is taken as it is): EN-DC's feature sets are in the
+     * nr and eutra containers, and the lists of every container taken are shown.
+     */
+    fun of(tree: AsnNode, others: List<Answer> = emptyList()): Overview? {
+        val own = ArrayList<Pair<String, AsnNode>>()
+        collect(tree, own)
+        if (own.isEmpty()) return null
+        val containers = ArrayList(own)
+        val joined = ArrayList<Joined>()
+        var filter = own.firstNotNullOfOrNull { bandFilter(it.second) }
+        for (answer in others) {
+            if (CapabilityExchange.rats(answer.message)?.none { it in JOINED_RATS && containers.none { have -> have.first == it } } == true) continue
+            val tree = answer.tree ?: continue
+            val taken = ArrayList<Pair<String, AsnNode>>()
+            for ((rat, container) in containers(tree)) {
+                if (rat !in JOINED_RATS || containers.any { it.first == rat }) continue
+                val theirs = bandFilter(container)
+                if (filter != null && theirs != null && theirs != filter) continue
+                if (filter == null) filter = theirs
+                containers += rat to container
+                taken += rat to container
+            }
+            if (taken.isNotEmpty()) joined += Joined(answer.message, taken.map { it.first }, taken.map { (rat, container) -> name(rat, container) })
+        }
         val eutra = containers.firstOrNull { it.first == "eutra" }?.second
         val nr = containers.firstOrNull { it.first == "nr" }?.second
         val mrdc = containers.firstOrNull { it.first == "eutra-nr" }?.second
@@ -85,15 +127,7 @@ object CapabilityCombos {
             lte = lte,
             endc = endc,
             nrca = nrca,
-            containers = containers.map { (rat, container) ->
-                val release = container.child("accessStratumRelease")?.value?.removePrefix("rel")?.let { " Rel-$it" }.orEmpty()
-                when (rat) {
-                    "eutra" -> "LTE$release"
-                    "nr" -> "NR$release"
-                    "eutra-nr" -> "EN-DC"
-                    else -> rat
-                }
-            },
+            containers = own.map { (rat, container) -> name(rat, container) },
             requestedLte = requestedLte.sorted(),
             requestedNr = requestedNr.sorted(),
             categoryDl = eutra?.let { category(it, ul = false) },
@@ -101,8 +135,29 @@ object CapabilityCombos {
             qam1024 = qam.full.sorted(),
             qam1024TwoLayers = qam.twoLayers.sorted(),
             qam1024Lte = (lte.orEmpty() + endc.orEmpty()).asSequence().flatMap { it.bands }.filter { !it.nr && 1024 in it.dlQam }.map { it.band }.distinct().sorted().toList(),
+            rats = own.map { it.first },
+            joined = joined,
         )
     }
+
+    /** RATs whose containers are taken from other answers: the ones with combinations. */
+    private val JOINED_RATS = setOf("eutra", "nr", "eutra-nr")
+
+    /** "LTE Rel-15", "NR Rel-17", "EN-DC". */
+    private fun name(rat: String, container: AsnNode): String {
+        val release = container.child("accessStratumRelease")?.value?.removePrefix("rel")?.let { " Rel-$it" }.orEmpty()
+        return when (rat) {
+            "eutra" -> "LTE$release"
+            "nr" -> "NR$release"
+            "eutra-nr" -> "EN-DC"
+            else -> rat
+        }
+    }
+
+    /** The bands a container was filtered by, in the network's order ("B3", "n78"); null where it names none. */
+    private fun bandFilter(container: AsnNode): List<String>? = container.find("appliedFreqBandListFilter")?.children?.mapNotNull { entry ->
+        entry.child("bandInformationNR")?.child("bandNR")?.int()?.let { "n$it" } ?: entry.child("bandInformationEUTRA")?.child("bandEUTRA")?.int()?.let { "B$it" }
+    }?.takeIf { it.isNotEmpty() }
 
     /** Capability containers in a decoded UE Capability Information: RAT ("eutra", "nr", "eutra-nr") and capability. */
     fun containers(tree: AsnNode): List<Pair<String, AsnNode>> = ArrayList<Pair<String, AsnNode>>().also { collect(tree, it) }

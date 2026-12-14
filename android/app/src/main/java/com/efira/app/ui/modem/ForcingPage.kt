@@ -114,7 +114,8 @@ import kotlinx.coroutines.withContext
 
 /** What the page is editing; null shows the list. */
 private sealed class Editing {
-    data class Bands(val family: BandFamily) : Editing()
+    /** A band list in full; [start] is the choice it opens with, else the held lock. */
+    data class Bands(val family: BandFamily, val start: Set<Int>? = null) : Editing()
     data object Cells : Editing()
     data object NrCells : Editing()
 
@@ -303,6 +304,8 @@ internal fun ForcingPage(modem: ModemMonitor, sim: ResolvedSim?, sims: List<Reso
     }
     // The slot the restart page was opened for, kept while the SIM drops out during the restart.
     var restartSlot by remember { mutableStateOf<Int?>(null) }
+    // What waits for a modem restart waits for the phone's here.
+    val phoneRestart = restartBlock(modem) != null
     // On open or SIM change, read afresh after any read in progress; an open editor shows the new SIM's values.
     LaunchedEffect(ready, slot) {
         if (ready && slot != null) {
@@ -378,7 +381,7 @@ internal fun ForcingPage(modem: ModemMonitor, sim: ResolvedSim?, sims: List<Reso
                     when {
                         // Full-height editors with their own scrolling, buttons pinned above the floating bar.
                         ready && state != null && shown is Editing.Bands ->
-                            BandsEditor(state, shown.family, choice, busy, bottom) { run(ForcingCommand.Bands(shown.family, it)) }
+                            BandsEditor(state, shown.family, shown.start, choice, busy, bottom) { run(ForcingCommand.Bands(shown.family, it)) }
                         ready && state != null && shown is Editing.Radio ->
                             // Pixel Shannon: combination-file rows; otherwise Qualcomm NV items.
                             if (com.efira.app.modem.sec.ShannonSource.likely()) ShannonPrefsEditor(modem, slot ?: 0, bottom) else RadioEditor(modem, slot ?: 0, bottom)
@@ -445,7 +448,10 @@ internal fun ForcingPage(modem: ModemMonitor, sim: ResolvedSim?, sims: List<Reso
                                         shown == null -> Overview(
                                             state, radio = rooted && !com.efira.app.modem.mtk.MediatekSource.likely() &&
                                                 (!com.efira.app.modem.sec.ShannonSource.likely() || com.efira.app.modem.sec.ShannonNv.pixel),
-                                            samsung = { SamsungMenuRow(modem) },
+                                            samsung = {
+                                                SamsungMenuRow(modem)
+                                                if (state.androidBandMenu) AndroidMenuRow(modem)
+                                            },
                                             choice = choice, busy = busy, onBands = { family, bands -> run(ForcingCommand.Bands(family, bands)) },
                                             onTechnologies = { run(ForcingCommand.Technologies(it)) },
                                             onMode = { run(ForcingCommand.Mode(it)) },
@@ -459,6 +465,7 @@ internal fun ForcingPage(modem: ModemMonitor, sim: ResolvedSim?, sims: List<Reso
                                             },
                                             calls = calls,
                                             onCalling = { kind, on -> setCalling(kind, on) },
+                                            phoneRestart = phoneRestart,
                                         ) {
                                             editing = it
                                             error = null
@@ -473,7 +480,7 @@ internal fun ForcingPage(modem: ModemMonitor, sim: ResolvedSim?, sims: List<Reso
                                             CellsEditor(
                                                 state, sim, busy, Rat.LTE, { earfcn, pcis -> run(ForcingCommand.LockCells(earfcn, pcis)) }, known = known,
                                                 // Shannon's PCI lock is shared: with two SIMs it hits both.
-                                                sharedPci = state.lockOnRestart && sims.size > 1,
+                                                sharedPci = state.lockOnRestart && sims.size > 1, phoneRestart = phoneRestart,
                                             ) { run(ForcingCommand.ReleaseCells) }
                                         }
                                         shown is Editing.NrCells -> CellsEditor(state, sim, busy, Rat.NR, { arfcn, pcis -> run(ForcingCommand.LockNrCell(arfcn, pcis.firstOrNull())) }) { run(ForcingCommand.ReleaseNrCell) }
@@ -540,14 +547,20 @@ private fun pcs1900(state: Forcing, sim: ResolvedSim?, channel: Int): Boolean {
 
 private fun bandNames(family: BandFamily, bands: Collection<Int>): String = bands.sorted().joinToString(", ") { family.prefix + it }
 
+/** A lock's bands; one keeping [BandGroups.most] of [open] is named by the bands it leaves out. */
+private fun bandSummary(family: BandFamily, allowed: Set<Int>, open: Set<Int>): String {
+    val left = open - allowed
+    return if (left.isNotEmpty() && open.containsAll(allowed) && BandGroups.most(allowed, open)) "All except " + bandNames(family, left) else bandNames(family, allowed)
+}
+
 /**
- * What band lists show first: the [region]'s bands, the ones this phone has used ([seenBands] since install; without
- * root also the modem's [Forcing.seen]) and the ones held now.
+ * What band lists show first: the [region]'s bands, the ones this phone has used there ([seenBands] since install;
+ * without root also the modem's [Forcing.seen]) and the ones held now.
  */
 private class BandChoice(val region: BandRegion, private val seenBands: com.efira.app.modem.SeenBands) {
     fun seen(state: Forcing, family: BandFamily): Set<Int> {
         val kept = if (family == BandFamily.NR_SA || family == BandFamily.NR_NSA) BandFamily.NR else family
-        return state.seen[family].orEmpty() + seenBands.of(kept)
+        return state.seen[family].orEmpty() + seenBands.of(region, kept)
     }
 
     fun groups(
@@ -597,9 +610,24 @@ private fun regionTitle(region: BandRegion): String = stringResource(
     },
 )
 
+/** [Forcing.legacyBandsNote] in a 2G or 3G band editor, before a lock is made. The last text stays while it folds. */
+@Composable
+private fun LegacyBandsNote(state: Forcing, family: BandFamily, modifier: Modifier) {
+    val note = state.legacyBandsNote?.takeIf { family == BandFamily.GSM || family == BandFamily.WCDMA }
+    val last = remember { arrayOfNulls<String>(1) }
+    if (note != null) last[0] = note
+    AnimatedVisibility(
+        note != null,
+        enter = fadeIn(tween(VALUE_MS)) + expandVertically(tween(VALUE_MS)),
+        exit = fadeOut(tween(VALUE_MS)) + shrinkVertically(tween(VALUE_MS)),
+    ) {
+        Text(note ?: last[0].orEmpty(), style = AppType.xs, color = appColors.amber, modifier = modifier)
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun BandQuickRow(state: Forcing, family: BandFamily, choice: BandChoice, open: Boolean, busy: Boolean, onToggle: () -> Unit, onFull: () -> Unit, onApply: (Set<Int>) -> Unit) {
+private fun BandQuickRow(state: Forcing, family: BandFamily, choice: BandChoice, open: Boolean, busy: Boolean, onToggle: () -> Unit, onFull: (Set<Int>?) -> Unit, onApply: (Set<Int>) -> Unit) {
     val colors = appColors
     val forced = state.forced(family)
     val allowed = state.allowed(family)
@@ -611,26 +639,51 @@ private fun BandQuickRow(state: Forcing, family: BandFamily, choice: BandChoice,
             Column(Modifier.weight(1f)) {
                 Text("Preferred ${family.title} band", style = AppType.smMedium, color = colors.foreground)
                 // An empty list means the technology is off (that is how Shannon turns one off).
-                RowValue(if (forced) bandNames(family, allowed).ifEmpty { "Off" } else "All", forced)
+                RowValue(if (forced) bandSummary(family, allowed, state.open(family)).ifEmpty { "Off" } else "All", forced)
             }
             FoldArrow(open, colors.mutedForeground, 16.dp)
         }
         com.efira.app.ui.filters.Reveal(open) {
             // Starts from the held lock; with no lock, empty, so a tap picks the band to keep to.
-            var chosen by remember(state, family) { mutableStateOf(if (forced) allowed else emptySet()) }
-            val main = remember(state, family, choice.region) { choice.groups(state, family).main }
+            val start = if (forced) allowed else emptySet()
+            var chosen by remember(state, family) { mutableStateOf(start) }
+            var wave by remember(state, family) { mutableStateOf(false) }
+            val all = state.hardware[family].orEmpty()
+            val groups = remember(state, family, choice.region) { choice.groups(state, family) }
+            val main = groups.main
+            LegacyBandsNote(state, family, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp))
+            // All and Invert take every band of the modem, as in the full list: those folded away here too.
+            Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (groups.rest.isNotEmpty()) Text(regionTitle(choice.region), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.weight(1f))
+                else Spacer(Modifier.weight(1f))
+                AllInvert(
+                    { if (!busy) { wave = true; chosen = state.open(family) } },
+                    { if (!busy) { wave = true; chosen = all - chosen } },
+                )
+            }
+            val step = if (wave) waveStep(main.size) else 0
             FlowRow(
                 Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                for (band in main) BandChip(family, band, band in chosen) { if (!busy) chosen = if (band in chosen) chosen - band else chosen + band }
+                main.forEachIndexed { i, band ->
+                    BandChip(family, band, band in chosen, i * step) {
+                        if (!busy) {
+                            wave = false
+                            chosen = if (band in chosen) chosen - band else chosen + band
+                        }
+                    }
+                }
             }
             Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 12.dp, top = 4.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                // The full list opens with the choice made here, if any.
                 Row(
-                    Modifier.height(40.dp).pressable(onFull, shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp), pressedScale = 0.97f).padding(horizontal = 12.dp),
+                    Modifier.height(40.dp).pressable({ onFull(chosen.takeIf { it != start }) }, shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp), pressedScale = 0.97f)
+                        .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(stringResource(R.string.modem_bands_full_list), style = AppType.smMedium, color = colors.primary)
+                    TickedBeyond(remember(chosen, main) { chosen.count { it !in main } })
                     AppIcon(R.drawable.ic_arrow_right, tint = colors.primary, size = 14.dp, modifier = Modifier.padding(start = 2.dp))
                 }
                 Spacer(Modifier.weight(1f))
@@ -640,6 +693,26 @@ private fun BandQuickRow(state: Forcing, family: BandFamily, choice: BandChoice,
                 }
                 AppButton(stringResource(R.string.modem_forcing_lock), { onApply(chosen) }, height = 34.dp, enabled = !busy && chosen.isNotEmpty() && chosen != allowed)
             }
+        }
+    }
+}
+
+/** "+N": bands ticked that the chips above don't show. The last number stays while it folds. */
+@Composable
+private fun TickedBeyond(count: Int) {
+    val last = remember { intArrayOf(0) }
+    if (count > 0) last[0] = count
+    AnimatedVisibility(
+        count > 0,
+        enter = fadeIn(tween(VALUE_MS)) + expandHorizontally(tween(VALUE_MS), expandFrom = Alignment.Start),
+        exit = fadeOut(tween(VALUE_MS)) + shrinkHorizontally(tween(VALUE_MS), shrinkTowards = Alignment.Start),
+    ) {
+        AnimatedContent(
+            if (count > 0) count else last[0],
+            transitionSpec = { fadeIn(tween(VALUE_MS)) togetherWith fadeOut(tween(VALUE_MS)) using SizeTransform(clip = false) },
+            label = "bands-beyond",
+        ) { shown ->
+            Text("+$shown", style = AppType.xs, color = appColors.mutedForeground, modifier = Modifier.padding(start = 6.dp))
         }
     }
 }
@@ -740,6 +813,8 @@ private fun Overview(
     /** The SIM's calling switches the phone reported; empty if none. */
     calls: Map<SimControl.CallKind, Boolean>,
     onCalling: (SimControl.CallKind, Boolean) -> Unit,
+    /** Pending locks wait for the phone's restart: the modem can't be restarted alone. */
+    phoneRestart: Boolean,
     onEdit: (Editing) -> Unit,
 ) {
     val colors = appColors
@@ -767,7 +842,7 @@ private fun Overview(
                 BandQuickRow(
                     state, family, choice, open == key, busy,
                     onToggle = { open = if (open == key) null else key },
-                    onFull = { onEdit(Editing.Bands(family)) },
+                    onFull = { start -> onEdit(Editing.Bands(family, start)) },
                     onApply = { onBands(family, it) },
                 )
             }
@@ -810,7 +885,7 @@ private fun Overview(
         }
         // Shannon takes up and releases locks only at modem start: say so while one is pending.
         if (state.lockPending) {
-            Text(stringResource(R.string.modem_forcing_lock_pending), style = AppType.xs, color = colors.amber, modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 8.dp))
+            Text(stringResource(if (phoneRestart) R.string.modem_forcing_lock_pending_phone else R.string.modem_forcing_lock_pending), style = AppType.xs, color = colors.amber, modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 8.dp))
         }
         // Manual network selection and usage setting, where the modem reports them.
         if (state.usage != null || state.plmn != null) {
@@ -834,7 +909,7 @@ private fun Overview(
             samsung()
             ForcingRow("Restart modem", null, false) { onEdit(Editing.Restart) }
         }
-        Text(stringResource(if (state.via != null) R.string.shizuku_forcing_note else R.string.modem_forcing_note), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 10.dp))
+        Text(stringResource(if (state.via != null && !state.viaModemMenu) R.string.shizuku_forcing_note else R.string.modem_forcing_note), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 10.dp))
         state.via?.let { Text(it, style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 4.dp)) }
     }
 }
@@ -1204,13 +1279,15 @@ private fun RestartEditor(modem: ModemMonitor, slot: Int) {
         stringResource(if (modem.forcingViaShizuku || modem.forcingByAndroid.value) R.string.shizuku_restart_hint else if (shannon) R.string.modem_restart_hint_shannon else R.string.modem_restart_hint),
         style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp),
     )
+    val blocked = restartBlock(modem)
+    RestartBlockedLine(blocked, Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp))
     RestartStatusLine(status)
     val running = status?.running == true
     Actions {
         AppButton(
             stringResource(if (running) R.string.modem_restart_waiting else R.string.modem_radio_restart),
             { modem.startRestart(slot) },
-            height = 36.dp, enabled = !running, loading = running,
+            height = 36.dp, enabled = !running && blocked == null, loading = running,
         )
     }
 }
@@ -1339,10 +1416,10 @@ private fun TechnologiesRow(state: Forcing, open: Boolean, busy: Boolean, onTogg
 }
 
 @Composable
-private fun BandsEditor(state: Forcing, family: BandFamily, choice: BandChoice, busy: Boolean, bottom: Dp, onApply: (Set<Int>) -> Unit) {
+private fun BandsEditor(state: Forcing, family: BandFamily, start: Set<Int>?, choice: BandChoice, busy: Boolean, bottom: Dp, onApply: (Set<Int>) -> Unit) {
     val colors = appColors
     val all = state.hardware[family].orEmpty()
-    var chosen by remember(state, family) { mutableStateOf(state.allowed(family)) }
+    var chosen by remember(state, family) { mutableStateOf(start ?: state.allowed(family)) }
     val groups = remember(state, family, choice.region) { choice.groups(state, family) }
     val first = groups.main
     val rest = groups.rest
@@ -1367,6 +1444,7 @@ private fun BandsEditor(state: Forcing, family: BandFamily, choice: BandChoice, 
 
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 6.dp)) {
+            LegacyBandsNote(state, family, Modifier.padding(start = 4.dp, end = 4.dp, bottom = 8.dp))
             // All and Invert over the bands, as in a template, not down by Apply.
             Row(Modifier.fillMaxWidth().padding(start = 4.dp, top = 2.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (rest.isNotEmpty()) Text(regionTitle(choice.region), style = AppType.smMedium, color = colors.mutedForeground, modifier = Modifier.weight(1f))
@@ -1532,6 +1610,7 @@ private fun CellsEditor(
     onLock: (Int, List<Int>) -> Unit,
     known: List<com.efira.app.modem.qc.KnownCell> = emptyList(),
     sharedPci: Boolean = false,
+    phoneRestart: Boolean = false,
     onRelease: () -> Unit,
 ) {
     val colors = appColors
@@ -1617,17 +1696,20 @@ private fun CellsEditor(
     // while one is pending.
     if ((state.lockOnRestart || state.channelRestart) && !older) {
         val restartTone by animateColorAsState(if (state.lockPending) colors.amber else colors.mutedForeground, tween(VALUE_MS), label = "restart hint")
-        Text(
-            stringResource(
-                when {
-                    state.lockPending -> R.string.modem_forcing_lock_pending
-                    state.lockOnRestart -> R.string.modem_forcing_lock_restart_hint
-                    else -> R.string.modem_forcing_channel_restart_hint
-                },
-            ),
-            style = AppType.xs, color = restartTone,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp),
-        )
+        val restartHint = when {
+            state.lockPending -> if (phoneRestart) R.string.modem_forcing_lock_pending_phone else R.string.modem_forcing_lock_pending
+            state.lockOnRestart -> R.string.modem_forcing_lock_restart_hint
+            phoneRestart -> R.string.modem_forcing_channel_phone_hint
+            else -> R.string.modem_forcing_channel_restart_hint
+        }
+        AnimatedContent(
+            restartHint,
+            Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp),
+            transitionSpec = { fadeIn(tween(VALUE_MS)) togetherWith fadeOut(tween(VALUE_MS)) using SizeTransform(clip = false) },
+            label = "restart-hint",
+        ) { hint ->
+            Text(stringResource(hint), style = AppType.xs, color = restartTone)
+        }
     }
     if (sharedPci) {
         Text(stringResource(R.string.modem_forcing_cells_shared_pci), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp))
@@ -1960,6 +2042,16 @@ private fun SamsungMenuRow(modem: ModemMonitor) {
     var failure by remember { mutableStateOf<String?>(null) }
     ForcingRow("Samsung band menu", failure?.let { stringResource(R.string.modem_forcing_failed, it) } ?: "*#2263#", failure != null) {
         scope.launch { failure = modem.shizuku.openSamsungMenu() }
+    }
+}
+
+/** Android's band mode page, where the forcing path found it helps ([Forcing.androidBandMenu]). */
+@Composable
+private fun AndroidMenuRow(modem: ModemMonitor) {
+    val scope = rememberCoroutineScope()
+    var failure by remember { mutableStateOf<String?>(null) }
+    ForcingRow("Android band menu", failure?.let { stringResource(R.string.modem_forcing_failed, it) } ?: stringResource(R.string.shizuku_android_band_menu), failure != null) {
+        scope.launch { failure = modem.shizuku.openBandMenu() }
     }
 }
 

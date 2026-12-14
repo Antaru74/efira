@@ -127,7 +127,7 @@ class QcDecodeTest {
             QmiReads.LOC to frames.getValue(QmiReads.LOC),
         )
         val n78 = """{"cc":0,"pcell":null,"pci":625,"arfcn":628800,"dl_arfcn":630000,"band":78,"bw":80,"rsrp":-119.8,"sinr":1.67}"""
-        val n3 = """{"cc":1,"pcell":null,"pci":598,"arfcn":372750,"dl_arfcn":373020,"ul_arfcn":354020,"band":3,"bw":20,"rsrp":-107.7,"sinr":8.8,"ssb":2}"""
+        val n3 = """{"cc":1,"pcell":null,"pci":598,"arfcn":372750,"dl_arfcn":373020,"ul_arfcn":354020,"band":3,"bw":20,"rsrp":-107.7,"sinr":8.8,"ssb":2,"tb":0,"mbps":0.0,"ul_mbps":0.003,"ul_tb":5}"""
         val anchor = """{"slot":0,"earfcn":1500,"pci":51,"state":2,"tb":16,"cqi0":10.6,"ul_pucch":-0.69}"""
         fun round(lte: String = anchor, nr: String = "$n78,$n3", rrc: String = "CONNECTED") =
             """{"ok":true,"ms":1000,"nr_rrc":"$rrc","carriers":[$lte],"nr":[$nr]}"""
@@ -166,6 +166,18 @@ class QcDecodeTest {
         lteAlone(sim(round(rrc = "IDLE"), lteOnly))
         lteAlone(sim(round(nr = """{"cc":0,"pcell":null,"pci":598,"arfcn":372750,"rsrp":-107.7}"""), lteOnly))
         lteAlone(sim(round(nr = ""), lteOnly))
+        // A leg gone with an LTE handover that B825 still names as CONNECTED (SM8550): first the helper's held levels
+        // without a block or a channel report, then the configured cell alone. Neither stays among the diagnostics'
+        // carriers, which the pages read NSA from. A channel report alone is a live leg.
+        for (gone in listOf(
+            """{"cc":0,"pcell":null,"pci":917,"arfcn":466090,"dl_arfcn":466000,"ul_arfcn":466000,"band":40,"bw":20,"rsrp":-112.36,"sinr":3.08,"ssb":0,"tb":0,"mbps":0.0,"ul_pucch":23.0}""",
+            """{"cc":7,"pcell":null,"pci":917,"arfcn":466090,"dl_arfcn":466000,"ul_arfcn":466000,"band":40,"bw":20,"tb":0,"mbps":0.0}""",
+        )) {
+            val lte = sim(round(nr = gone), lteOnly)
+            lteAlone(lte)
+            assertTrue(lte.diag!!.nr.isEmpty())
+        }
+        assertEquals(NetworkMode.NR_NSA, sim(round(nr = """{"cc":0,"pcell":true,"pci":517,"arfcn":431070,"dl_arfcn":432000,"band":1,"rsrp":-77.56,"cqi":15,"ri":2,"tb":0,"mbps":0.0}"""), lteOnly).mode)
     }
 
     @Test

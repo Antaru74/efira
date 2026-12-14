@@ -427,6 +427,12 @@ data class Script(
     /** Number of non-group steps, nested ones included. */
     val leafCount: Int get() = countLeaves(steps)
 
+    /** [limitMb] in bytes, decimal as operators count; 0: no limit. */
+    val limitBytes: Long get() = limitMb.toLong() * 1_000_000
+
+    /** True once [moved] bytes reach the limit: the run then ends. */
+    fun overLimit(moved: Long): Boolean = limitBytes in 1..moved
+
     fun toJson(withId: Boolean = true): JsonObject = buildJsonObject {
         if (withId) put("id", id)
         put("name", name)
@@ -485,6 +491,7 @@ data class StepResult(
     val upBps: Double? = null,
     /** ECHO: return rate. */
     val backBps: Double? = null,
+    /** Data moved; PING: requests and replies with their IP and ICMP headers. */
     val bytes: Long = 0,
     val pingMs: Double? = null,
     val jitterMs: Double? = null,
@@ -538,6 +545,9 @@ data class StepResult(
     }
 
     companion object {
+        /** Smallest [bytes] shown: less rounds to 0.0 MB (a short ping moves a few KB). */
+        const val SHOWN_BYTES = 50_000L
+
         fun fromJson(json: JsonObject): StepResult? {
             val kind = StepKind.ofKey(json["kind"]?.jsonPrimitive?.content) ?: return null
             fun d(key: String) = json[key]?.jsonPrimitive?.doubleOrNull
@@ -768,7 +778,6 @@ class Scripts(
         job = scope.launch(Dispatchers.Default) {
             wake?.acquire(WAKE_MAX_MS)
             val run = Run(script, AtomicLong())
-            val limit = script.limitMb.toLong() * 1_000_000
             var end = RunEnd.DONE
             var detail: String? = null
             ModemJournal.add("Script «${script.name}» started")
@@ -781,7 +790,7 @@ class Scripts(
                         while (true) {
                             delay(LIMIT_STEP_MS)
                             val bytes = run.moved.get()
-                            if (limit in 1..bytes) throw LimitReached()
+                            if (script.overLimit(bytes)) throw LimitReached()
                             if (++ticks % SHOW_EVERY == 0) _state.update { it.copy(bytes = bytes) }
                         }
                     }
@@ -915,7 +924,7 @@ class Scripts(
                     StepKind.DOWNLOAD, StepKind.UPLOAD -> transfer(key, step, client, run.moved, blank)
                     StepKind.SPEEDTEST -> speedtest(key, step, client, run.moved, blank)
                     StepKind.HTTP_GET, StepKind.HTTP_POST, StepKind.FTP_DOWNLOAD, StepKind.FTP_UPLOAD -> urlTransfer(key, step, network, client, run.moved, blank)
-                    StepKind.PING -> ping(key, step, network, blank)
+                    StepKind.PING -> ping(key, step, network, run.moved, blank)
                     StepKind.IPERF -> iperf(key, step, network, run.moved, blank)
                     StepKind.ECHO -> echo(key, step, network, run.moved, blank)
                     else -> blank
@@ -994,6 +1003,7 @@ class Scripts(
         val server = step.server ?: throw IOException("no server")
         val upload = step.kind == StepKind.UPLOAD
         if (upload && !server.kind.uploads) throw IOException("${server.name} takes no uploads")
+        server.kind.provider?.takeUnless { it.inScripts }?.let { throw IOException("${context.getString(it.label)} servers take no tests from scripts") }
         val meter = Meter(client, server, step.streams, moved)
         try {
             val ms = step.seconds * 1000L
@@ -1009,6 +1019,7 @@ class Scripts(
 
     private suspend fun speedtest(key: String, step: ScriptStep, client: OkHttpClient, moved: AtomicLong, blank: StepResult): StepResult {
         val server = step.server ?: throw IOException("no server")
+        server.kind.provider?.takeUnless { it.inScripts }?.let { throw IOException("${context.getString(it.label)} servers take no tests from scripts") }
         val meter = Meter(client, server, step.streams, moved)
         try {
             updateActive(key) { it.copy(phase = Phase.PING) }
@@ -1053,7 +1064,7 @@ class Scripts(
         try {
             if (urls.isEmpty()) throw IOException("no address")
             val transfer = UrlTransfer(
-                client, network.socketFactory, { host -> network.getAllByName(host).toList() },
+                client, network.socketFactory, resolver(network),
                 urls, step.kind.uploads, step.seconds, step.streams, step.stall, moved,
                 onConnect = { ModemJournal.event("${name}_Connect", "${System.currentTimeMillis() - started} ms", slot) },
                 onFirstData = { ModemJournal.event("${name}_FirstData", "${System.currentTimeMillis() - started} ms", slot) },
@@ -1069,11 +1080,15 @@ class Scripts(
         }
     }
 
+    /** Host lookups on [network] without the addresses Android closes to the app there ([LocalNetwork]). */
+    private fun resolver(network: android.net.Network): (String) -> List<java.net.InetAddress> =
+        { host -> LocalNetwork.open(context, network, network.getAllByName(host).toList()) }
+
     /** The data SIM slot (from 0), −1 if unknown. */
     private fun dataSlot(): Int = runCatching { tests.dataSim().second }.getOrDefault(-1)
 
     /** Runs a ping step, logging Ping_Start, then Ping_End (with replies) or Ping_Failure (none, or an error). */
-    private suspend fun ping(key: String, step: ScriptStep, network: android.net.Network, blank: StepResult): StepResult {
+    private suspend fun ping(key: String, step: ScriptStep, network: android.net.Network, moved: AtomicLong, blank: StepResult): StepResult {
         if (step.host.isBlank()) throw IOException("no host")
         val request = IcmpPing.Request(step.host.trim(), step.count, step.intervalMs.toLong(), step.size, step.timeoutMs)
         val slot = dataSlot()
@@ -1081,7 +1096,7 @@ class Scripts(
         var sent = 0
         var received = 0
         val stats = try {
-            IcmpPing.run(network, request) { seq, ms ->
+            IcmpPing.run(context, network, request, moved) { seq, ms ->
                 sent = seq
                 if (ms != null) received++
                 updateActive(key) { it.copy(pingMs = ms ?: it.pingMs, sent = sent, received = received, progress = seq.toFloat() / step.count) }
@@ -1098,13 +1113,13 @@ class Scripts(
         return blank.copy(
             target = stats.address.takeIf { it != step.host.trim() }?.let { "${step.host.trim()} ($it)" } ?: blank.target,
             pingMs = stats.avgMs, jitterMs = stats.jitterMs, minMs = stats.minMs, maxMs = stats.maxMs,
-            sent = stats.sent.toLong(), received = stats.received.toLong(),
+            sent = stats.sent.toLong(), received = stats.received.toLong(), bytes = stats.bytes,
         )
     }
 
     private suspend fun iperf(key: String, step: ScriptStep, network: android.net.Network, moved: AtomicLong, blank: StepResult): StepResult {
         if (step.host.isBlank()) throw IOException("no host")
-        val resolve = { host: String -> network.getAllByName(host).toList() }
+        val resolve = resolver(network)
         val bind = { socket: java.net.DatagramSocket -> network.bindSocket(socket) }
         val tick = { bps: Double, progress: Float -> updateActive(key) { it.copy(liveBps = bps, progress = progress) } }
         val result = if (step.version == 2) {
@@ -1121,7 +1136,7 @@ class Scripts(
     private suspend fun echo(key: String, step: ScriptStep, network: android.net.Network, moved: AtomicLong, blank: StepResult): StepResult {
         if (step.host.isBlank()) throw IOException("no host")
         val test = EchoTest(
-            network.socketFactory, { host -> network.getAllByName(host).toList() }, step.host.trim(), step.port, step.udp,
+            network.socketFactory, resolver(network), step.host.trim(), step.port, step.udp,
             step.kbps * 1000L, step.seconds, step.size, moved, { socket -> network.bindSocket(socket) },
         )
         val result = test.run { bps, progress, rtt -> updateActive(key) { it.copy(liveBps = bps, progress = progress, pingMs = rtt ?: it.pingMs) } }
@@ -1249,7 +1264,7 @@ class Scripts(
         result.setupMs?.let { parts += (if (result.kind.call) "setup " else "first byte ") + "${String.format(Locale.US, "%.2f", it / 1000.0)} s" }
         result.talkMs?.let { parts += "talk ${String.format(Locale.US, "%.1f", it / 1000.0)} s" }
         result.backMs?.let { parts += "data back in ${String.format(Locale.US, "%.1f", it / 1000.0)} s" }
-        if (result.bytes > 0) parts += "${megabytes(result.bytes)} MB"
+        if (result.bytes >= StepResult.SHOWN_BYTES) parts += "${megabytes(result.bytes)} MB"
         return parts.joinToString(", ").ifEmpty { "done" }
     }
 

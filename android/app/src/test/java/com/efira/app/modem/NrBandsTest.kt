@@ -214,4 +214,39 @@ class NrBandsTest {
         assertEquals(listOf<Int?>(60, 20) to listOf<Int?>(60_000, 20_000), widths(null))
         assertEquals(listOf<Int?>(60, 20) to listOf<Int?>(60_000, 20_000), widths(NrFrame(pcell = NrDuplexing(78, emptyList()))))
     }
+
+    /**
+     * Carrier and cell widths after [withNrWidths] where the PCell and its SCell share a PCI: Jio n78, PCell 634080
+     * (100 MHz) and SCell 632736 (30 MHz), both PCI 302, as the modem gave them. [pcellNamed]: whether the modem named the
+     * PCell (B823); without it the carriers' "pcell" is null.
+     */
+    private fun samePci(frame: NrFrame, pcellNamed: Boolean = true): Pair<List<Int?>, List<Int?>> {
+        val nr = listOf(
+            """{"cc":0,"pcell":${if (pcellNamed) true else null},"pci":302,"arfcn":634080,"band":78,"bw":100}""",
+            """{"cc":1,"pcell":${if (pcellNamed) false else null},"pci":302,"arfcn":632736,"band":78,"bw":30}""",
+        )
+        val diag = com.efira.app.modem.qc.DiagStats.parse(org.json.JSONObject("""{"ok":true,"ms":1000,"carriers":[],"nr":[${nr.joinToString(",")}]}"""))
+        val primary = RadioCell(rat = Rat.NR, role = CellRole.PRIMARY, mcc = "405", mnc = "862", pci = 302, arfcn = 634080, band = 78, bandwidthKhz = 100_000)
+        val scell = RadioCell(rat = Rat.NR, role = CellRole.SECONDARY, pci = 302, arfcn = 632736, band = 78, bandwidthKhz = 30_000)
+        val sim = SimRadio(1, 0, "Jio", NetworkMode.NR_SA, listOf(primary, scell), diag = diag)
+        val after = ResolvedSim(sim, null, ResolvedCell(primary, null), listOf(ResolvedCell(scell, null)), emptyList()).withNrWidths(frame)
+        assertEquals(after.sim.cells.first { it.role == CellRole.SECONDARY }.bandwidthKhz, after.secondary.single().cell.bandwidthKhz)
+        return after.sim.diag!!.nr.map { it.bandwidthMhz } to after.sim.cells.map { it.bandwidthKhz }
+    }
+
+    @Test
+    fun anScellSharingThePcellsPciKeepsItsOwnWidth() {
+        val sib1 = NrFrame(pci = 302, pcell = NrDuplexing(78, emptyList(), widthMhz = 100))
+        val scell = NrDuplexing(78, emptyList(), widthMhz = 30, pci = 302, ssbArfcn = 632736)
+        val both = listOf<Int?>(100, 30) to listOf<Int?>(100_000, 30_000)
+        // The SCell's own width from its sCellConfigCommon, not the PCell's from SIB1.
+        assertEquals(both, samePci(sib1.copy(scells = mapOf(1 to scell))))
+        // Also where the modem named no PCell: the SSB channel tells the cells apart.
+        assertEquals(both, samePci(sib1.copy(scells = mapOf(1 to scell)), pcellNamed = false))
+        // An SCell configured without an SSB channel is still not the PCell.
+        assertEquals(both, samePci(sib1.copy(scells = mapOf(1 to scell.copy(ssbArfcn = null)))))
+        // RRC told only the PCell's width: the SCell keeps the modem's.
+        assertEquals(both, samePci(sib1))
+        assertEquals(listOf<Int?>(90, 30) to listOf<Int?>(90_000, 30_000), samePci(sib1.copy(pcell = NrDuplexing(78, emptyList(), widthMhz = 90))))
+    }
 }

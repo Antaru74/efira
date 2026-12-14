@@ -66,6 +66,7 @@ import com.efira.app.ui.settings.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableFloatStateOf
@@ -123,6 +124,7 @@ import com.efira.app.speedtest.Failure
 import com.efira.app.speedtest.Meter
 import com.efira.app.speedtest.Phase
 import com.efira.app.speedtest.ProbeFailure
+import com.efira.app.speedtest.DailyTests
 import com.efira.app.speedtest.DialFigures
 import com.efira.app.speedtest.ServerKind
 import com.efira.app.speedtest.SpeedProvider
@@ -207,6 +209,7 @@ internal fun SpeedTestScreen(
     val options by tests.options.collectAsStateWithLifecycle()
     val history by tests.history.collectAsStateWithLifecycle()
     val both by tests.both.collectAsStateWithLifecycle()
+    val providerTests by tests.providerTests.collectAsStateWithLifecycle()
     val server = servers.firstOrNull { it.id == selectedId } ?: SpeedServer.CLOUDFLARE
     val unit = options.unit
     var serversOpen by remember { mutableStateOf(false) }
@@ -253,7 +256,22 @@ internal fun SpeedTestScreen(
                     Column(Modifier.weight(1f)) {
                         Text(stringResource(R.string.speed_server), style = AppType.xs, color = colors.mutedForeground)
                         Text(shown.name, style = AppType.smSemibold, color = colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(serverLine(shown, state.where.takeIf { state.server?.id == shown.id }), style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        androidx.compose.animation.AnimatedContent(
+                            serverLine(shown, state.where.takeIf { state.server?.id == shown.id }),
+                            transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(220)) },
+                            label = "server line",
+                        ) { line ->
+                            Text(line, style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        // Providers with tests a day ([SpeedProvider.testsPerDay]).
+                        val limited = shown.kind.provider?.takeIf { it.testsPerDay != null }
+                        AnimatedVisibility(
+                            limited != null,
+                            enter = fadeIn(tween(220)) + expandVertically(tween(260, easing = FastOutSlowInEasing)),
+                            exit = fadeOut(tween(160)) + shrinkVertically(tween(220, easing = FastOutSlowInEasing)),
+                        ) {
+                            if (limited != null) DailyTestsLine(limited.testsPerDay ?: 0, providerTests[limited.kind.key].orEmpty())
+                        }
                     }
                     if (!state.running) AppIcon(R.drawable.ic_arrow_right, tint = colors.mutedForeground, size = 16.dp)
                 }
@@ -284,9 +302,31 @@ internal fun SpeedTestScreen(
                         }
                     }
                 }
-                failureText(state)?.let { text ->
-                    Hairline(colors.border.copy(alpha = colors.border.alpha * 0.6f))
-                    Text(text, style = AppType.sm, color = if (state.failure == Failure.STOPPED) colors.mutedForeground else colors.destructive, modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp))
+                // The last failure, kept while it fades out.
+                val failure = failureText(state)
+                val kept = remember { arrayOfNulls<Pair<String, Failure?>>(1) }
+                if (failure != null) kept[0] = failure to state.failure
+                val last = kept[0]
+                AnimatedVisibility(
+                    failure != null,
+                    enter = fadeIn(tween(220)) + expandVertically(tween(260, easing = FastOutSlowInEasing), expandFrom = Alignment.Top),
+                    exit = fadeOut(tween(160)) + shrinkVertically(tween(220, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Top),
+                ) {
+                    if (last == null) return@AnimatedVisibility
+                    val (text, why) = last
+                    Column {
+                        Hairline(colors.border.copy(alpha = colors.border.alpha * 0.6f))
+                        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(text, style = AppType.sm, color = if (why == Failure.STOPPED) colors.mutedForeground else colors.destructive)
+                            // A 429 limits this server only.
+                            if (why == Failure.RATE_LIMITED) {
+                                AppButton(
+                                    stringResource(R.string.speed_pick_server), { serversOpen = true }, kind = ButtonKind.OUTLINE, icon = R.drawable.ic_server_stack,
+                                    height = 32.dp, iconGap = 8.dp, contentPadding = BUTTON_PADDING,
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -426,6 +466,8 @@ private fun RoundButton(icon: Int, description: String, onClick: () -> Unit) {
 
 @Composable
 private fun serverLine(server: SpeedServer, where: String?): String = when {
+    // A provider's server found at the start (the nearest, or one of a city).
+    server.kind.provider != null && where != null -> "$where · ${kindLabel(server.kind)}"
     server.listed -> "${server.location ?: server.base.host} · ${kindLabel(server.kind)}"
     server.builtIn && where != null -> stringResource(R.string.speed_cloudflare_at, where)
     server.builtIn -> stringResource(R.string.speed_cloudflare_nearest)
@@ -451,9 +493,50 @@ private fun failureText(state: SpeedTestState): String? {
         Failure.NO_CELLULAR -> stringResource(R.string.speed_no_cellular)
         Failure.NO_NETWORK -> stringResource(R.string.speed_no_network)
         Failure.VPN -> stringResource(R.string.speed_vpn)
+        Failure.RATE_LIMITED -> stringResource(R.string.speed_rate_limited)
+        Failure.DAILY_LIMIT -> {
+            val provider = state.server?.kind?.provider
+            val next = state.detail?.toLongOrNull()
+            stringResource(R.string.speed_daily_limit, provider?.let { stringResource(it.label) } ?: "—", provider?.testsPerDay ?: 0, next?.let { timeText(it) } ?: "—")
+        }
+        Failure.CONSENT -> stringResource(R.string.speed_consent_needed)
         Failure.SERVER, null -> stringResource(R.string.speed_server_failed, state.detail ?: "—")
     }
 }
+
+/** A time of day in the phone's format (14:05, 2:05 PM). */
+@Composable
+private fun timeText(epochMs: Long): String = android.text.format.DateFormat.getTimeFormat(LocalContext.current).format(java.util.Date(epochMs))
+
+/** Tests of the last 24 hours ([times]) against [limit], or when the next may start; read again every minute, as tests leave the 24 hours. */
+@Composable
+private fun DailyTestsLine(limit: Int, times: List<Long>) {
+    val colors = appColors
+    val now by produceState(System.currentTimeMillis(), times) {
+        while (true) {
+            value = System.currentTimeMillis()
+            kotlinx.coroutines.delay(60_000)
+        }
+    }
+    val used = DailyTests.recent(times, now).size
+    val next = DailyTests.nextAt(times, limit, now)
+    val text = if (next != null) stringResource(R.string.speed_tests_none_left, timeText(next)) else stringResource(R.string.speed_tests_used, used, limit)
+    val tint by animateColorAsState(
+        when {
+            next != null -> colors.destructive
+            limit - used <= DAILY_TESTS_FEW -> colors.amber
+            else -> colors.mutedForeground
+        },
+        tween(250),
+        label = "tests a day",
+    )
+    androidx.compose.animation.AnimatedContent(text, transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(220)) }, label = "tests a day text") { shown ->
+        Text(shown, style = AppType.xs, color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** Tests left from which the count warns. */
+private const val DAILY_TESTS_FEW = 5
 
 /** Also drawn by the modem map's TrackLabels. */
 @Composable
@@ -1523,6 +1606,8 @@ private fun ServersSheet(visible: Boolean, onDismiss: () -> Unit, servers: List<
     var browsing by remember { mutableStateOf<ServersPage?>(null) }
     // Kept after closing so the provider page can animate out.
     var listing by remember { mutableStateOf<SpeedProvider?>(null) }
+    // A pick waiting for its provider's terms ([ServersPage.CONSENT]).
+    var pending by remember { mutableStateOf<Pair<SpeedProvider, SpeedServer>?>(null) }
     var name by remember { mutableStateOf("") }
     var address by remember { mutableStateOf("") }
     var checking by remember { mutableStateOf(false) }
@@ -1531,13 +1616,14 @@ private fun ServersSheet(visible: Boolean, onDismiss: () -> Unit, servers: List<
         adding = false
         browsing = null
         error = null
+        pending = null
         onDismiss()
     }
     GlassModalSheet(visible, ::close, cornerRadius = 14.dp) {
         val page = browsing ?: if (adding) ServersPage.ADD else ServersPage.LIST
         androidx.compose.animation.AnimatedContent(
             page,
-            transitionSpec = { com.efira.app.ui.components.screenChange(forward = targetState != ServersPage.LIST) },
+            transitionSpec = { com.efira.app.ui.components.screenChange(forward = targetState.depth > initialState.depth) },
             label = "servers",
         ) { shown ->
         Column {
@@ -1545,7 +1631,24 @@ private fun ServersSheet(visible: Boolean, onDismiss: () -> Unit, servers: List<
             val provider = listing
             if (visible && provider != null) {
                 ProviderChoices(tests, provider, selectedId, onBack = { browsing = null }) { server ->
-                    tests.selectFrom(provider, server)
+                    if (tests.agreedTo(provider)) {
+                        tests.selectFrom(provider, server)
+                        tests.reset()
+                        close()
+                    } else {
+                        pending = provider to server
+                        browsing = ServersPage.CONSENT
+                    }
+                }
+            }
+            return@Column
+        }
+        if (shown == ServersPage.CONSENT) {
+            val pick = pending
+            if (visible && pick != null) {
+                ConsentPage(pick.first, onBack = { browsing = ServersPage.PROVIDER }) {
+                    tests.agree(pick.first)
+                    tests.selectFrom(pick.first, pick.second)
                     tests.reset()
                     close()
                 }
@@ -1572,8 +1675,8 @@ private fun ServersSheet(visible: Boolean, onDismiss: () -> Unit, servers: List<
                     close()
                 }
                 val cloudflare = SpeedServer.CLOUDFLARE
-                // The providers' lists first, then LibreSpeed, then Cloudflare.
-                for (provider in SpeedProviders.all) {
+                @Composable
+                fun providerChoice(provider: SpeedProvider) {
                     val picked = servers.firstOrNull { it.kind == provider.kind && it.id == selectedId }
                     ServerChoice(
                         stringResource(provider.label),
@@ -1587,6 +1690,8 @@ private fun ServersSheet(visible: Boolean, onDismiss: () -> Unit, servers: List<
                         opensList = true,
                     )
                 }
+                // The providers' lists first (but those listed after LibreSpeed), then LibreSpeed, then Cloudflare.
+                for (provider in SpeedProviders.all.filterNot { it.afterLibreSpeed }) providerChoice(provider)
                 val selectedLibreSpeed = servers.firstOrNull { it.id.startsWith(SpeedServer.LIBRESPEED_PREFIX) && it.id == selectedId }
                 ServerChoice(
                     stringResource(R.string.speed_kind_librespeed),
@@ -1596,6 +1701,7 @@ private fun ServersSheet(visible: Boolean, onDismiss: () -> Unit, servers: List<
                     onClick = { browsing = ServersPage.LIBRESPEED },
                     opensList = true,
                 )
+                for (provider in SpeedProviders.all.filter { it.afterLibreSpeed }) providerChoice(provider)
                 ServerChoice(cloudflare.name, serverLine(cloudflare, null), cloudflare.id == selectedId, onClick = { choose(cloudflare) })
                 for (server in servers.filterNot { it.builtIn }) {
                     ServerChoice(
@@ -1670,7 +1776,37 @@ private fun ServersSheet(visible: Boolean, onDismiss: () -> Unit, servers: List<
     }
 }
 
-private enum class ServersPage { LIST, PROVIDER, LIBRESPEED, ADD }
+/** The server sheet's pages; going to a deeper one slides forward. */
+private enum class ServersPage(val depth: Int) { LIST(0), PROVIDER(1), LIBRESPEED(1), ADD(1), CONSENT(2) }
+
+/** A provider's terms ([SpeedProvider.consent]), agreed to before its servers are first picked. */
+@Composable
+private fun ConsentPage(provider: SpeedProvider, onBack: () -> Unit, onAgree: () -> Unit) {
+    val colors = appColors
+    val uri = androidx.compose.ui.platform.LocalUriHandler.current
+    BackHandler(onBack = onBack)
+    Column {
+        Row(Modifier.padding(start = 6.dp, end = 12.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            RoundButton(R.drawable.ic_arrow_left, stringResource(R.string.action_back), onBack)
+            Text(stringResource(provider.label), style = AppType.base, color = colors.foreground)
+        }
+        Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            provider.consent?.let { Text(stringResource(it), style = AppType.sm, color = colors.foreground) }
+            provider.consentLink?.let { link ->
+                Text(
+                    stringResource(R.string.speed_consent_link),
+                    style = AppType.smMedium,
+                    color = colors.primary,
+                    modifier = Modifier.pressable({ uri.openUri(link) }, shape = RoundedCornerShape(6.dp), pressedScale = 0.98f).padding(vertical = 4.dp),
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AppButton(stringResource(R.string.action_back), onBack, kind = ButtonKind.OUTLINE, height = 38.dp)
+                AppButton(stringResource(R.string.speed_consent_agree), onAgree, height = 38.dp)
+            }
+        }
+    }
+}
 
 @Composable
 private fun ServerChoice(
@@ -1721,7 +1857,11 @@ private fun ServerChoice(
     }
 }
 
-/** Searches [provider]'s servers on the provider's side and keeps the order it returns. */
+/**
+ * Searches [provider]'s servers on the provider's side and keeps the order it returns; with [SpeedProvider.pingsList]
+ * each is pinged when its list comes (unless pinged minutes ago) and the rows reorder, nearest first, once all have
+ * answered or timed out.
+ */
 @Composable
 private fun ProviderChoices(tests: SpeedTests, provider: SpeedProvider, selectedId: String, onBack: () -> Unit, onSelect: (SpeedServer) -> Unit) {
     val keyboard = LocalSoftwareKeyboardController.current
@@ -1729,19 +1869,30 @@ private fun ProviderChoices(tests: SpeedTests, provider: SpeedProvider, selected
     var retry by remember { mutableIntStateOf(0) }
     var servers by remember { mutableStateOf<List<SpeedServer>?>(null) }
     var failed by remember { mutableStateOf(false) }
+    val pings = remember { ServerPings(tests) }
+    val listState = rememberLazyListState()
     val query = search.trim()
     LaunchedEffect(provider, query, retry) {
         servers = null
         failed = false
+        pings.sorted = false
         if (query.isNotEmpty()) delay(350)
-        try {
-            servers = tests.providerServers(provider, query)
+        val list = try {
+            tests.providerServers(provider, query)
         } catch (_: IOException) {
             failed = true
+            return@LaunchedEffect
         }
+        // A new list starts at its top: the scroll is kept for the reorder only.
+        listState.requestScrollToItem(0)
+        val asked = if (provider.pingsList) pings.kept(list) else emptyList()
+        servers = list
+        pings.ask(asked, listState)
     }
-    DirectoryPage(stringResource(provider.label), search, { search = it }, onBack) {
-        DirectoryBody(servers, failed, stringResource(provider.listError), onRetry = { retry++ }) { results ->
+    val shown = servers?.let { if (provider.pingsList) pings.order(it) else it }
+    val ms = stringResource(R.string.speed_ms)
+    DirectoryPage(stringResource(provider.label), search, { search = it }, onBack, note = provider.note?.let { stringResource(it) }) {
+        DirectoryBody(shown, failed, stringResource(provider.listError), onRetry = { retry++ }, listState = listState) { results ->
             items(results, key = { it.id }) { server ->
                 ServerChoice(
                     server.name, server.location ?: server.address, server.id == selectedId,
@@ -1749,6 +1900,7 @@ private fun ProviderChoices(tests: SpeedTests, provider: SpeedProvider, selected
                         keyboard?.hide()
                         onSelect(server)
                     },
+                    value = if (provider.pingsList) pings.label(server, ms) else null,
                     modifier = Modifier.animateItem(),
                 )
             }
@@ -1767,9 +1919,7 @@ private fun LibreSpeedChoices(tests: SpeedTests, selectedId: String, onBack: () 
     var retry by remember { mutableIntStateOf(0) }
     var servers by remember { mutableStateOf<List<SpeedServer>?>(null) }
     var failed by remember { mutableStateOf(false) }
-    // Ping by server ID, ms: null if no answer, absent while pending.
-    val pings = remember { mutableStateMapOf<String, Double?>() }
-    var sorted by remember { mutableStateOf(false) }
+    val pings = remember { ServerPings(tests) }
     val listState = rememberLazyListState()
     LaunchedEffect(retry) {
         servers = null
@@ -1780,43 +1930,66 @@ private fun LibreSpeedChoices(tests: SpeedTests, selectedId: String, onBack: () 
             failed = true
             return@LaunchedEffect
         }
-        for (server in list) tests.libreSpeedPingKept(server.id)?.let { pings[server.id] = it.getOrNull() }
-        val asked = list.filterNot { it.id in pings }
-        sorted = asked.isEmpty()
+        val asked = pings.kept(list)
         servers = list
-        if (asked.isNotEmpty()) {
-            coroutineScope { for (server in asked) launch { pings[server.id] = tests.libreSpeedPing(server) } }
-            // Pin the scroll position, or the list would follow the first row to wherever sorting moves it.
-            listState.requestScrollToItem(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
-            sorted = true
-        }
+        pings.ask(asked, listState)
     }
     val query = search.trim()
     val shown = servers?.let { all ->
         val found = if (query.isEmpty()) all else all.filter { server ->
             listOfNotNull(server.name, server.location, server.base.host).any { it.contains(query, ignoreCase = true) }
         }
-        if (sorted) found.sortedWith(compareBy<SpeedServer, Double?>(nullsLast()) { pings[it.id] }) else found
+        pings.order(found)
     }
     val ms = stringResource(R.string.speed_ms)
     DirectoryPage(stringResource(R.string.speed_kind_librespeed), search, { search = it }, onBack, note = stringResource(R.string.speed_librespeed_note)) {
         DirectoryBody(shown, failed, stringResource(R.string.speed_librespeed_error), onRetry = { retry++ }, listState = listState) { results ->
             items(results, key = { it.id }) { server ->
-                val ping = when {
-                    server.id !in pings -> "…"
-                    else -> pings[server.id]?.let { "${msText(it)} $ms" } ?: "—"
-                }
                 ServerChoice(
                     server.name, server.location ?: server.address, server.id == selectedId,
                     onClick = {
                         keyboard?.hide()
                         onSelect(server)
                     },
-                    value = ping,
+                    value = pings.label(server, ms),
                     modifier = Modifier.animateItem(),
                 )
             }
         }
+    }
+}
+
+/** Pings of a server list's rows ([SpeedTests.listPing]), and the list's order by them once all are in. */
+@Stable
+private class ServerPings(private val tests: SpeedTests) {
+    /** Ping by server ID, ms: null if no answer, absent while pending. */
+    private val ms = mutableStateMapOf<String, Double?>()
+
+    /** True once every row's ping is in: the rows then go nearest first. */
+    var sorted by mutableStateOf(false)
+
+    /** Takes the pings of the last minutes for [list] and returns the servers still to ask; sorted at once when none. */
+    fun kept(list: List<SpeedServer>): List<SpeedServer> {
+        for (server in list) tests.listPingKept(server.id)?.let { ms[server.id] = it.getOrNull() }
+        return list.filterNot { it.id in ms }.also { sorted = it.isEmpty() }
+    }
+
+    /** Pings [asked]; once all have answered or timed out, the rows move into order under [listState] as it stands. */
+    suspend fun ask(asked: List<SpeedServer>, listState: LazyListState) {
+        if (asked.isEmpty()) return
+        coroutineScope { for (server in asked) launch { ms[server.id] = tests.listPing(server) } }
+        // Pin the scroll position, or the list would follow the first row to wherever sorting moves it.
+        listState.requestScrollToItem(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
+        sorted = true
+    }
+
+    fun order(list: List<SpeedServer>): List<SpeedServer> =
+        if (sorted) list.sortedWith(compareBy<SpeedServer, Double?>(nullsLast()) { ms[it.id] }) else list
+
+    /** The row's ping: «…» while pending, a dash if no answer. */
+    fun label(server: SpeedServer, unit: String): String = when {
+        server.id !in ms -> "…"
+        else -> ms[server.id]?.let { "${msText(it)} $unit" } ?: "—"
     }
 }
 

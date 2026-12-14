@@ -11,6 +11,7 @@ import com.efira.app.modem.Sample
 import com.efira.app.modem.SimRadio
 import com.efira.app.modem.SourceKind
 import com.efira.app.modem.asn1.MessageDecoder
+import com.efira.app.modem.sec.SdmState
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -39,7 +40,7 @@ class IndoorLogTest {
     @Test
     fun stepsComeBackFromTheLog() {
         val file = File(temp(), "walk.mlog")
-        val live = ModemSession.live(file, meta, ModemProcessor(decoder))
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), SdmState())
         var at = 1_000_000L
         live.addIndoor(at, plan)
         for (second in 0 until 30) {
@@ -129,7 +130,7 @@ class IndoorLogTest {
     @Test
     fun theAnonymousCopyLeavesThePlanOut() {
         val file = File(temp(), "walk.mlog")
-        val live = ModemSession.live(file, meta, ModemProcessor(decoder))
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), SdmState())
         var at = 1_000_000L
         live.addIndoor(at, plan)
         for (second in 0 until 5) {

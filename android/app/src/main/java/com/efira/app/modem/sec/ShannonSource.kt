@@ -53,6 +53,12 @@ class ShannonSource(
     private val broadcast = UmtsBroadcast()
 
     /**
+     * Decoder state carried from reading to reading: the readings are decoded with it here, and the signalling of the
+     * log being written ([com.efira.app.modem.log.ModemSession.live] takes it), in one order.
+     */
+    val decoding = SdmState()
+
+    /**
      * Per slot: the 3G carrier (UARFCN) the SIM was on in the last round (null: not on 3G), and the time from which
      * heard broadcasts count for it: the round before the change was seen, since the phone reads a new cell's broadcast
      * before the modem's basic information names its carrier.
@@ -62,6 +68,9 @@ class ShannonSource(
     /** Time of the last round. */
     private var lastRoundAt = 0L
 
+    /** The modem clock last passed on (SdmRaw.CLOCK): its time and tick. */
+    private var clockSent: Pair<Long, Long>? = null
+
     /** The modem's interface version (major × 100 + minor) and firmware, as the helper read them at start. */
     @Volatile
     private var icd = 0
@@ -70,14 +79,19 @@ class ShannonSource(
     var firmware: String? = null
         private set
 
+    /** Elapsed time the helper's session started, and whether the modem has sent an item since. */
+    private var sessionAt = 0L
+    private var modemAnswered = false
+
     /** Emits a reading every [intervalMs], re-read each round since the setting can change. */
     fun readings(intervalMs: () -> Long = { 1_000 }): Flow<Reading> = flow {
         helper.ensure()
         hello()
+        fresh()
         try {
             while (true) {
                 val started = android.os.SystemClock.elapsedRealtime()
-                emit(read())
+                read()?.let { emit(it) }
                 delay((intervalMs() - (android.os.SystemClock.elapsedRealtime() - started)).coerceAtLeast(MIN_GAP_MS))
             }
         } finally {
@@ -91,13 +105,19 @@ class ShannonSource(
         Thread { runCatching { helper.stop() } }.start()
     }
 
+    private fun fresh() {
+        sessionAt = android.os.SystemClock.elapsedRealtime()
+        modemAnswered = false
+    }
+
     private fun hello() {
         val reply = helper.request(JSONObject().put("cmd", "version"))
         firmware = reply.optString("fw").ifEmpty { null }
         icd = reply.optString("icd").split('.').let { parts -> (parts.getOrNull(0)?.toIntOrNull() ?: 0) * 100 + (parts.getOrNull(1)?.toIntOrNull() ?: 0) }
     }
 
-    private fun read(): Reading {
+    /** Null while the modem has not answered the new session yet. */
+    private fun read(): Reading? {
         // The helper knows version and firmware only once the modem answers the session start, which can come after the
         // first request (seen on a Tensor G5): ask again until known.
         if (icd == 0) runCatching { hello() }
@@ -107,6 +127,7 @@ class ShannonSource(
             // The helper exited (idle timeout, app update): start over.
             helper.ensure()
             hello()
+            fresh()
             helper.request(JSONObject().put("cmd", "state"))
         }
         val answered = android.os.SystemClock.elapsedRealtime()
@@ -118,6 +139,10 @@ class ShannonSource(
             byRadio.getOrPut(item.optInt("r")) { HashMap() }[SdmRaw.key(item.optInt("g"), item.optInt("c"))] =
                 SdmItem(item.optLong("age").coerceIn(0, Int.MAX_VALUE.toLong()).toInt(), bytes)
         }
+        // The first round after the session starts can come before the modem's first answer: no items for any SIM,
+        // which would read as no service. Up to FIRST_ANSWER_MS; a modem that stays silent longer has none to give.
+        if (byRadio.isNotEmpty()) modemAnswered = true
+        else if (!modemAnswered && answered - sessionAt < FIRST_ANSWER_MS) return null
         // Signalling first: the 3G broadcast in it identifies this round's cells.
         signalling()
         val now = System.currentTimeMillis()
@@ -145,7 +170,7 @@ class ShannonSource(
             sims += SdmSimRaw(slot, card?.subscriptionId ?: (slot + 1), card?.carrier.orEmpty(), card != null, items)
         }
         lastRoundAt = now
-        return SdmDecode.reading(SdmRaw(now, icd, sims))
+        return SdmDecode.reading(SdmRaw(now, icd, sims), decoding)
     }
 
     /** Signalling the helper kept since the last one seen here, both SIMs together. */
@@ -153,7 +178,12 @@ class ShannonSource(
         try {
             val reply = helper.request(JSONObject().put("cmd", "l3").put("since", signallingSince))
             val raw = reply.optJSONArray("msgs") ?: return
-            val fresh = ArrayList<QcLogRaw>(raw.length())
+            val fresh = ArrayList<QcLogRaw>(raw.length() + 1)
+            // The modem clock, when the helper has read it anew; first, so the batch's last stays a message.
+            reply.optJSONObject("clock")?.let { it.optLong("t") to it.optLong("k") }?.takeIf { it.first > 0 && it != clockSent }?.let { (at, tick) ->
+                clockSent = at to tick
+                fresh += SdmRaw.clock(at, tick)
+            }
             for (index in 0 until raw.length()) {
                 val item = raw.optJSONObject(index) ?: continue
                 val payload = runCatching { hexToBytes(item.optString("hex")) }.getOrNull() ?: continue
@@ -191,8 +221,11 @@ class ShannonSource(
         /** Minimum pause between readings, however long one took. */
         private const val MIN_GAP_MS = 50L
 
+        /** The modem answers a new session within 0.5–0.8 s (Exynos 5123, Exynos 5400). */
+        private const val FIRST_ANSWER_MS = 3_000L
+
         /** modemd/efira-sdmd.c's VERSION; bumped whenever what it requests from the modem or returns changes. */
-        const val HELPER_VERSION = "35"
+        const val HELPER_VERSION = "39"
 
         /**
          * SIM slots a reading includes: those the phone lists, once it lists any. A slot without a SIM (card removed,

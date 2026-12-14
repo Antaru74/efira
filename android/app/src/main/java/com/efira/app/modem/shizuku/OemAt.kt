@@ -92,7 +92,7 @@ internal class OemAt(private val gate: Gate, private val mediatek: Boolean, priv
                 way.method && lines.none(::isAtVerdict) -> return way.also { it.bare = true }
                 else -> {
                     log("${way.name} answered AT with: ${lines.joinToString(" ")}")
-                    if (mediatek && way.method) tryAnother(way)
+                    if (mediatek && way.method && passesModemCommands(way)) return way
                 }
             }
         }
@@ -100,12 +100,21 @@ internal class OemAt(private val gate: Gate, private val mediatek: Boolean, priv
     }
 
     /**
-     * Logs MediaTek's reply to `AT+CSQ` after `AT` got ERROR (seen on an MT6899 with Android 17: RIL error 2 on both
-     * OEM requests). Diagnostic only; such phones are forced through Android's radio interface.
+     * MediaTek's own AT call may answer a bare `AT` with ERROR and still pass the modem's commands (an MT6899 and an
+     * MT6991 with Android 16–17, where both OEM requests gave RIL error 2). The modem's own RAT query decides: a `+ERAT:`
+     * answer without an error takes the way.
      */
-    private fun tryAnother(way: Way) {
-        val said = runCatching { exchange(way, 0, "AT+CSQ", way.testMs).lines().joinToString(" ") }.getOrElse { it.message }
-        log("${way.name} answered AT+CSQ with: $said")
+    private fun passesModemCommands(way: Way): Boolean {
+        val said = try {
+            exchange(way, 0, MODEM_QUERY, way.testMs).lines()
+        } catch (failure: Exception) {
+            log("${way.name}: ${failure.message}")
+            return false
+        }
+        log("${way.name} answered $MODEM_QUERY with: ${said.joinToString(" ")}")
+        if (said.none { it.startsWith("+ERAT:") } || said.any { it != "OK" && isAtVerdict(it) }) return false
+        if (said.none(::isAtVerdict)) way.bare = true
+        return true
     }
 
     /** The phone's services with their interface descriptors, from the shell's `service list`. */
@@ -197,6 +206,9 @@ internal class OemAt(private val gate: Gate, private val mediatek: Boolean, priv
 
         /** MediaTek's telephony extension. */
         const val MEDIATEK_SERVICE = "phoneEx"
+
+        /** MediaTek's RAT query: every MediaTek modem has it, unlike the band commands, which differ by generation. */
+        const val MODEM_QUERY = "AT+ERAT?"
 
         val SERVICE_LINE = Regex("""^\d+\s+(\S+): \[(.*)]\s*$""")
 

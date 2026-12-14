@@ -79,6 +79,11 @@ internal object ShellSim {
                 atr = null,
                 usim = ModemInfoReads.simFiles.associateWith { own(it) } + ModemInfoReads.fiveGsFiles.associateWith { own(it, DF_5GS) },
                 locations = SimFiles.locations(own(EF_LOCI), own(EF_PSLOCI), own(EF_EPSLOCI), own(EF_5GS3GPPLOCI, DF_5GS)),
+                ecc = when {
+                    home != null -> emergencyCodes(card, home)
+                    channel != null -> runCatching { selectedRecords(channel, USIM_ADF + "%04X".format(ModemInfoReads.EF_ECC), MOST_ECC) }.getOrDefault(emptyList())
+                    else -> emptyList()
+                },
             ) ?: return lastAnswer?.let { throw java.io.IOException("the card answered none of its files (last: $it)") }
             if (sim.suci != Suci.BY_SIM) return sim
             return sim.copy(cardSuci = runCatching { cardSuci(card, channel, sim.apps.firstOrNull { it.kind == "USIM" }?.aid ?: usim) }.getOrNull())
@@ -120,15 +125,26 @@ internal object ShellSim {
     }
 
     /** A transparent file's bytes, read 255 at a time; null when the card lacks the file or refuses to read it. */
-    private fun transparent(card: Card, fileId: Int, path: String): ByteArray? {
-        val shape = shape(card, fileId, path)?.takeIf { !it.linear && it.size > 0 } ?: return null
+    private fun transparent(card: Card, fileId: Int, path: String, known: Shape? = shape(card, fileId, path)): ByteArray? {
+        val shape = known?.takeIf { !it.linear && it.size > 0 } ?: return null
         return chunks(shape.size) { offset, length -> payload(card.send(fileId, READ_BINARY, offset shr 8, offset and 0xFF, length, path)) }
     }
 
-    /** A linear file's records, in order. */
-    private fun records(card: Card, fileId: Int, path: String): List<ByteArray> {
-        val shape = shape(card, fileId, path)?.takeIf { it.linear && it.recordLength > 0 } ?: return emptyList()
-        return (1..minOf(shape.size / shape.recordLength, MOST_RECORDS)).mapNotNull { number -> payload(card.send(fileId, READ_RECORD, number, ABSOLUTE, shape.recordLength, path)) }
+    /** A linear file's records, in order, at most [most]. */
+    private fun records(card: Card, fileId: Int, path: String, most: Int = MOST_RECORDS, known: Shape? = shape(card, fileId, path)): List<ByteArray> {
+        val shape = known?.takeIf { it.linear && it.recordLength > 0 } ?: return emptyList()
+        return (1..minOf(shape.size / shape.recordLength, most)).mapNotNull { number -> payload(card.send(fileId, READ_RECORD, number, ABSOLUTE, shape.recordLength, path)) }
+    }
+
+    /**
+     * EF.ECC as [SimFiles.emergencyNumbers] takes it: the USIM's records, or a GSM SIM's transparent list cut into its
+     * 3-byte codes (the old GSM directory some radios map the USIM to may hold either).
+     */
+    private fun emergencyCodes(card: Card, path: String): List<ByteArray> {
+        val shape = shape(card, ModemInfoReads.EF_ECC, path) ?: return emptyList()
+        if (shape.linear) return records(card, ModemInfoReads.EF_ECC, path, MOST_ECC, shape)
+        val list = transparent(card, ModemInfoReads.EF_ECC, path, shape) ?: return emptyList()
+        return (0 until list.size / 3).map { list.copyOfRange(it * 3, it * 3 + 3) }
     }
 
     // ── A logical channel ───────────────────────────────────────────────
@@ -140,11 +156,11 @@ internal object ShellSim {
         return chunks(size) { offset, length -> payload(channel.apdu(READ_BINARY, offset shr 8, offset and 0xFF, length, "")) }
     }
 
-    /** Selects a linear file by path from the MF and reads it record by record. */
-    private fun selectedRecords(channel: Channel, path: String): List<ByteArray> {
+    /** Selects a linear file by path from the MF and reads it record by record, at most [most]. */
+    private fun selectedRecords(channel: Channel, path: String, most: Int = MOST_RECORDS): List<ByteArray> {
         val description = payload(channel.apdu(SELECT, SELECT_BY_PATH, SELECT_FCP, path.length / 2, path)) ?: return emptyList()
         val (length, count) = recordShape(description) ?: return emptyList()
-        return (1..minOf(count, MOST_RECORDS)).mapNotNull { number -> payload(channel.apdu(READ_RECORD, number, ABSOLUTE, length, "")) }
+        return (1..minOf(count, most)).mapNotNull { number -> payload(channel.apdu(READ_RECORD, number, ABSOLUTE, length, "")) }
     }
 
     /** Record length and count from the FCP (tag 82: descriptor, coding, 2-byte record length, count). */
@@ -240,4 +256,7 @@ internal object ShellSim {
     /** No SIM list is longer (EF.OPLMNwAcT with 200 networks is 1000 bytes). */
     private const val MOST_BYTES = 4096
     private const val MOST_RECORDS = 8
+
+    /** EF.ECC records read at most, as over QMI. */
+    private const val MOST_ECC = ModemInfoReads.ECC_RECORDS
 }

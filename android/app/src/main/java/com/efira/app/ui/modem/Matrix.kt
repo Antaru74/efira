@@ -423,6 +423,12 @@ internal fun mhzTenths(value: Double): String = String.format(Locale.US, "%.1f",
 
 internal fun trim(value: Double): String = (if (value % 1.0 == 0.0) value.toLong().toString() else String.format(Locale.US, "%.1f", value)).replace('-', '−')
 
+/**
+ * A window's mean of a whole quantity (resource blocks per grant, MCS and CQI indices), rounded to the nearest whole
+ * number: its fraction comes only from averaging hundreds of grants or reports.
+ */
+internal fun whole(value: Double): String = Math.round(value).toString().replace('-', '−')
+
 /** A rate in Mbps, always with two decimals so a page's numbers align ("0.00", "149.10"). */
 internal fun rate(mbps: Double): String = String.format(Locale.US, "%.2f", mbps)
 

@@ -132,7 +132,19 @@ private const val TILE_PX = 2048
  * lays out every row on the way in one frame (40–50 ms on a Tensor G4 for a long signalling page), so a lazy list
  * that started at its top returns there by its own jump to the first item, which lays out only that screen.
  */
-internal suspend fun wholePage(scroll: PageScroll, origin: Offset, top: Int, bottom: Int, height: Int, most: Int, margin: Int?, covered: Int, grab: suspend () -> Bitmap): LongPage {
+internal suspend fun wholePage(
+    scroll: PageScroll,
+    origin: Offset,
+    top: Int,
+    bottom: Int,
+    height: Int,
+    most: Int,
+    margin: Int?,
+    covered: Int,
+    kept: (suspend () -> PopupFrame)?,
+    all: (suspend () -> PopupFrame)?,
+    grab: suspend () -> Bitmap,
+): WholePage {
     val view = scroll.viewport.translate(-origin.x, -origin.y)
     // Offset from the starting position, restored afterwards whatever happens.
     var away = 0f
@@ -140,6 +152,9 @@ internal suspend fun wholePage(scroll: PageScroll, origin: Offset, top: Int, bot
     // A lazy list at its very top returns there by its own jump.
     var home = false
     val parts = ArrayList<Bitmap>()
+    // The stack ending with the pop-ups kept, and with all of them; null: as [parts].
+    var keptParts: List<Bitmap>? = null
+    var allParts: List<Bitmap>? = null
     var over = 0f
     var above = false
     var below = false
@@ -176,6 +191,8 @@ internal suspend fun wholePage(scroll: PageScroll, origin: Offset, top: Int, bot
             val tail = frame.height - to
             parts += cut(frame, 0, to)
             var tall = to
+            // Cut short: viewport rows of the last frame past the stack's end.
+            var past = 0
             while (true) {
                 val moved = by(step.toFloat())
                 if (moved < 0.5f) break
@@ -188,11 +205,22 @@ internal suspend fun wholePage(scroll: PageScroll, origin: Offset, top: Int, bot
                 }
                 if (taken < fresh) {
                     below = true
+                    past = fresh - max(taken, 0)
                     break
                 }
             }
             // What is below the viewport, from the last frame; skipped when the page was cut short.
             if (!below && tail > 0) parts += cut(frame, to, tail)
+            // The pop-ups end the page: a frame drawn as in a shot, where frame row r shows the stack's row
+            // (stack end − (end − r)), replaces the stack's foot from their top down; once with those kept, once with
+            // all of them (Shot.popups). A page cut short first scrolls back so that its viewport ends at the stack's end.
+            if (kept != null || all != null) {
+                val back = if (below && past > 0) -by(-past.toFloat()) else 0f
+                val end = if (below) (to - past + back.roundToInt()).coerceIn(from, to) else frame.height
+                // Each frame is the grabber's until the next grab: its rows are cut before that.
+                if (kept != null) keptParts = withFoot(parts, kept(), from, end, below, margin)
+                if (all != null) allParts = withFoot(parts, all(), from, end, below, margin)
+            }
         }
     } finally {
         withContext(NonCancellable + NoMotion) {
@@ -208,7 +236,66 @@ internal suspend fun wholePage(scroll: PageScroll, origin: Offset, top: Int, bot
             }
         }
     }
-    return withContext(Dispatchers.Default) { pieces(parts, top, if (below) 0 else bottom, above, below, over.roundToInt(), margin) }
+    return withContext(Dispatchers.Default) {
+        val plainParts = keptParts ?: parts
+        val foot = if (below) 0 else bottom
+        val plain = pieces(plainParts, top, foot, above, below, over.roundToInt(), margin)
+        // Tiles above where the two stacks part are the same pictures.
+        val popups = allParts?.let { pieces(it, top, foot, above, below, over.roundToInt(), margin, plain, sameRows(plainParts, it) - top) }
+        for (part in (parts + keptParts.orEmpty() + allParts.orEmpty()).distinct()) part.recycle()
+        WholePage(plain, popups)
+    }
+}
+
+/** A full page ([plain]) and the same page ending with all its pop-ups ([popups]), if asked for. */
+internal class WholePage(val plain: LongPage, val popups: LongPage?)
+
+/**
+ * [parts] with their foot from the pop-ups' top down replaced by [popups]' frame there; the frame's row [end] is the
+ * stack's end. [below]: the page was cut short, so it ends under the pop-ups. At the page's end, the room it leaves for
+ * every pop-up is bare above those drawn: [margin] of it stays. [parts] are left as they were; a cut one is a new bitmap.
+ */
+private suspend fun withFoot(parts: List<Bitmap>, popups: PopupFrame, from: Int, end: Int, below: Boolean, margin: Int?): List<Bitmap> {
+    val last = popups.frame
+    val start = popups.top.coerceIn(from, end)
+    if (end <= start) return parts
+    val until = if (below) popups.bottom.coerceIn(start, end) else end
+    val bare = if (below || margin == null || start <= from) 0 else withContext(Dispatchers.Default) {
+        val blank = blankFoot(last.width, start - from) { y, out -> last.getPixels(out, 0, last.width, 0, from + y, last.width, 1) }
+        (blank - margin).coerceAtLeast(0)
+    }
+    val kept = withoutFoot(parts, end - start + bare)
+    return if (until > start) kept + cut(last, start, until - start) else kept
+}
+
+/** Rows of the pictures [a] and [b] share from their top. */
+private fun sameRows(a: List<Bitmap>, b: List<Bitmap>): Int {
+    var rows = 0
+    for (i in 0 until min(a.size, b.size)) {
+        if (a[i] !== b[i]) break
+        rows += a[i].height
+    }
+    return rows
+}
+
+/** A frame with the pop-ups a shot keeps, from row [top] to [bottom] (with a margin under them); [top] = [bottom]: none. */
+internal class PopupFrame(val frame: Bitmap, val top: Int, val bottom: Int)
+
+/** [parts] stacked top to bottom without their last [rows] rows, as a new list; a part cut short is a new bitmap. */
+private suspend fun withoutFoot(parts: List<Bitmap>, rows: Int): List<Bitmap> {
+    val kept = ArrayList(parts)
+    var left = rows
+    while (left > 0 && kept.isNotEmpty()) {
+        val last = kept.last()
+        if (last.height <= left) {
+            left -= last.height
+            kept.removeAt(kept.size - 1)
+        } else {
+            kept[kept.size - 1] = cut(last, 0, last.height - left)
+            left = 0
+        }
+    }
+    return kept
 }
 
 /** How much of [room] goes above the viewport, with [up] px above and [under] below: half, more if below has less. */
@@ -233,9 +320,19 @@ private fun slice(frame: Bitmap, from: Int, height: Int): Bitmap {
 /**
  * Stacks [parts] without [top] px above and [bottom] below, in [TILE_PX] pieces; the page continues [above] or [below]
  * them, and the visible screen starts [screenAt] rows down. A page that ends here keeps [margin] px of its blank foot,
- * or all of it without one.
+ * or all of it without one. Whole tiles of [reuse] above row [same] are taken as they are. The parts stay the caller's.
  */
-private fun pieces(parts: List<Bitmap>, top: Int, bottom: Int, above: Boolean, below: Boolean, screenAt: Int, margin: Int?): LongPage {
+private fun pieces(
+    parts: List<Bitmap>,
+    top: Int,
+    bottom: Int,
+    above: Boolean,
+    below: Boolean,
+    screenAt: Int,
+    margin: Int?,
+    reuse: LongPage? = null,
+    same: Int = 0,
+): LongPage {
     val width = parts.first().width
     val stacked = (parts.sumOf { it.height } - top - bottom).coerceAtLeast(1)
     val blank = if (below || margin == null) 0 else blankFoot(width, stacked) { y, out -> rowOf(parts, top + y, out) }
@@ -244,6 +341,12 @@ private fun pieces(parts: List<Bitmap>, top: Int, bottom: Int, above: Boolean, b
     var at = 0
     while (at < total) {
         val height = min(TILE_PX, total - at)
+        val shared = reuse?.tiles?.getOrNull(at / TILE_PX)?.takeIf { height == TILE_PX && it.height == TILE_PX && at + TILE_PX <= same }
+        if (shared != null) {
+            tiles += shared
+            at += height
+            continue
+        }
         val tile = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(tile)
         var y = -top - at
@@ -256,7 +359,6 @@ private fun pieces(parts: List<Bitmap>, top: Int, bottom: Int, above: Boolean, b
         tiles += tile.asImageBitmap()
         at += height
     }
-    for (part in parts) part.recycle()
     return LongPage(tiles, total, above, below, screenAt.coerceIn(0, total))
 }
 

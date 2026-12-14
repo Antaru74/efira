@@ -78,6 +78,7 @@ class ModemSession private constructor(
     val meta: LogMeta,
     private val processor: ModemProcessor,
     private val writer: LogWriter?,
+    shannon: com.efira.app.modem.sec.SdmState,
 ) {
     /** The log file; it moves when the session is saved, and writing continues into it. */
     @Volatile
@@ -117,8 +118,14 @@ class ModemSession private constructor(
     private val nrIdentity = com.efira.app.modem.sec.SdmNrIdentity()
     private val nrIdentityLeftOut = HashMap<Long, Set<Int>>()
 
-    /** Signalling reassembly state: segmented messages, and messages split across two logs. */
-    private val stream = L3Stream()
+    /**
+     * Signalling reassembly state: segmented messages, messages split across two logs, and the Shannon decoder state
+     * ([L3Stream.shannon]; in a live session, the live modem's own).
+     */
+    private val stream = L3Stream(shannon)
+
+    /** Signalling the modem kept from before the session, timed by its own clock. */
+    private val tickTimes = TickTimes()
 
     /** Chunks by number: each one's location in the file, once written. */
     private val chunks = ArrayList<ChunkInfo?>()
@@ -264,6 +271,7 @@ class ModemSession private constructor(
     }
 
     private fun ingestReading(at: Long, ref: Long, given: Reading): Reading {
+        process(tickTimes.reading(at))
         readings.add(ReadingRef(at, (ref ushr 32).toInt(), ref.toInt()))
         touch(at)
         if (given !is Reading.Cells) return given
@@ -281,9 +289,14 @@ class ModemSession private constructor(
     }
 
     private fun ingestSignals(raws: List<QcLogRaw>) {
+        touch(raws.maxOf { it.at })
+        process(tickTimes.signals(raws))
+    }
+
+    private fun process(raws: List<QcLogRaw>) {
+        if (raws.isEmpty()) return
         val parsed = raws.mapNotNull { runCatching { QcDecode.log(it, stream) }.getOrNull() }
         val at = raws.maxOf { it.at }
-        touch(at)
         if (parsed.isEmpty()) return
         val changes = processor.onLogs(parsed)
         for (message in changes.messages) slot(message.sim - 1)?.let { messages[it].add(message) }
@@ -453,6 +466,7 @@ class ModemSession private constructor(
     fun close() {
         synchronized(lock) {
             if (closed) return
+            process(tickTimes.rest())
             sealDiag()
             seal()
             closed = true
@@ -488,6 +502,17 @@ class ModemSession private constructor(
     /** When the SIM in [slot] last had a serving cell, at or before [at]; null if never. */
     fun lastServedAt(slot: Int, at: Long): Long? = slot(slot)?.let { samples[it].last(at)?.at }
 
+    /**
+     * Where a replay starts: the first reading, or the first with a serving cell on any SIM if one follows within
+     * [OPENING_SETTLE_MS]. A source's first round can come before the modem's first answer (Shannon: no items at all),
+     * and a replay paused there shows no service.
+     */
+    fun openingAt(): Long? {
+        val first = firstReadingAt ?: return null
+        val served = (0 until SLOTS).mapNotNull { slot -> samples[slot].takeIf { it.size > 0 }?.keyAt(0) }.minOrNull() ?: return first
+        return served.takeIf { it - first <= OPENING_SETTLE_MS } ?: first
+    }
+
     /** The reading shown at [at], unpacked, and the location then. */
     fun readingAt(at: Long): Pair<Reading?, LatLon?> = readings.last(at)?.let(::readingOf) to places.last(at)?.value
 
@@ -499,6 +524,9 @@ class ModemSession private constructor(
 
     /** Number of indoor steps; it only grows, so a change means a new step. */
     val indoorCount: Int get() = indoor.size
+
+    /** Signalling messages of the SIM in [slot] up to [at], in the order they came. */
+    fun messagesUpTo(slot: Int, at: Long = Long.MAX_VALUE): List<L3Message> = slot(slot)?.let { messages[it].upTo(at) }.orEmpty()
 
     /** Samples of the SIM in [slot] up to [at]: they colour the track and give the cells it was on. */
     fun samplesUpTo(slot: Int, at: Long = Long.MAX_VALUE): List<Sample> = slot(slot)?.let { samples[it].upTo(at) }.orEmpty()
@@ -557,12 +585,16 @@ class ModemSession private constructor(
         return if (until > from) all.subList(from, until) else emptyList()
     }
 
+    /**
+     * The reading [ref] unpacked again. A Shannon reading is decoded with a copy of the decoder state, so a past moment
+     * cannot leave its path loss to what is decoded next (in a live session, the next random access).
+     */
     private fun readingOf(ref: ReadingRef): Reading? {
         lastDecoded?.takeIf { it.first === ref }?.let { return it.second }
         val record = recordsOf(ref.chunk)?.getOrNull(ref.index) ?: return null
         val reading = when (record) {
             is RoundRecord -> QcDecode.reading(record.raw)
-            is SdmRoundRecord -> com.efira.app.modem.sec.SdmDecode.reading(record.raw).let { decoded ->
+            is SdmRoundRecord -> com.efira.app.modem.sec.SdmDecode.reading(record.raw, stream.shannon.copy()).let { decoded ->
                 val stale = synchronized(lock) { nrIdentityLeftOut[(ref.chunk.toLong() shl 32) or ref.index.toLong()] }
                 if (stale != null && decoded is Reading.Cells) com.efira.app.modem.sec.SdmNrIdentity.without(decoded, stale) else decoded
             }
@@ -592,6 +624,9 @@ class ModemSession private constructor(
 
     companion object {
         private const val SLOTS = 2
+
+        /** The modem's first answer comes within 0.5–0.8 s of a source's start (Shannon); later is a real lack of service. */
+        private const val OPENING_SETTLE_MS = 10_000L
 
         /** A chunk is sealed at this size or age, so little is lost if the app is killed. */
         private const val CHUNK_BYTES = 512 * 1024
@@ -628,9 +663,12 @@ class ModemSession private constructor(
         /** Event title for an app line ([AppRecord]). */
         const val APP_TITLE = "App"
 
-        /** A live session that writes [file] as data arrives. */
-        fun live(file: File, meta: LogMeta, processor: ModemProcessor): ModemSession =
-            ModemSession(file, meta, processor, LogWriter(file, meta))
+        /**
+         * A live session that writes [file] as data arrives. [shannon]: the Shannon decoder state the live readings are
+         * decoded with ([com.efira.app.modem.sec.ShannonSource.decoding]); the log's signalling continues from it.
+         */
+        fun live(file: File, meta: LogMeta, processor: ModemProcessor, shannon: com.efira.app.modem.sec.SdmState): ModemSession =
+            ModemSession(file, meta, processor, LogWriter(file, meta), shannon)
 
         /**
          * Reads a log back, unpacking every chunk once, in order, to build the timeline ([progress] 0 to 1); readings
@@ -640,7 +678,8 @@ class ModemSession private constructor(
          */
         fun load(file: File, decoder: MessageDecoder, gnbLengths: com.efira.app.modem.GnbLengths? = null, progress: (Float) -> Unit = {}): ModemSession {
             val opened = LogFormat.open(file)
-            val session = ModemSession(file, opened.meta, ModemProcessor(decoder, gnbLengths.takeUnless { opened.meta.anonymous }), writer = null)
+            // The log's own decoder state: neither the live modem's nor another log's.
+            val session = ModemSession(file, opened.meta, ModemProcessor(decoder, gnbLengths.takeUnless { opened.meta.anonymous }), writer = null, shannon = com.efira.app.modem.sec.SdmState())
             val threads = (Runtime.getRuntime().availableProcessors() - 1).coerceIn(1, UNPACKING_THREADS)
             val unpacking = Executors.newFixedThreadPool(threads) { task -> Thread(task, "modem-log-unpack").apply { isDaemon = true } }
             try {
@@ -671,7 +710,10 @@ class ModemSession private constructor(
                 unpacking.shutdownNow()
             }
             // A log read back gets no more readings.
-            synchronized(session.lock) { session.pool.release() }
+            synchronized(session.lock) {
+                session.process(session.tickTimes.rest())
+                session.pool.release()
+            }
             return session
         }
 
@@ -693,7 +735,7 @@ class ModemSession private constructor(
             when (record) {
                 is SignalRecord -> batch += record.raw
                 is RoundRecord -> ingestReading(record.at, ref, runCatching { QcDecode.reading(record.raw) }.getOrElse { Reading.Stopped(com.efira.app.modem.Blocked.NO_SIM) })
-                is SdmRoundRecord -> ingestReading(record.at, ref, runCatching { com.efira.app.modem.sec.SdmDecode.reading(record.raw) }.getOrElse { Reading.Stopped(com.efira.app.modem.Blocked.NO_SIM) })
+                is SdmRoundRecord -> ingestReading(record.at, ref, runCatching { com.efira.app.modem.sec.SdmDecode.reading(record.raw, stream.shannon) }.getOrElse { Reading.Stopped(com.efira.app.modem.Blocked.NO_SIM) })
                 is CellsRecord -> ingestReading(record.at, ref, Reading.Cells(record.snapshot, stats = record.stats))
                 is StoppedRecord -> ingestReading(record.at, ref, Reading.Stopped(record.reason))
                 is PlaceRecord -> {

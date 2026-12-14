@@ -166,8 +166,11 @@ struct lte_win {
     /* B126: records, their rank and transmission scheme codes, the antennas of the last */
     long demaps, rank[4], scheme[16];
     int tx, rx;
-    /* B14D, B14E: each codeword's wideband CQI; the last precoding matrix and rank reported, if any (has_…) */
+    /* B14D, B14E: each codeword's wideband CQI, and its reports of 0 ("out of range": what a carrier sends until it
+     * has measured, as after an SCell's activation), which stay out of the mean; the last precoding matrix and rank
+     * reported, if any (has_…) */
     struct mean cqi[2];
+    long cqi_out[2];
     int has_pmi, pmi, has_ri, ri;
     /* B193: one sample per packet */
     struct mean level[LTE_LEVELS], level_rx[LTE_LEVELS][RX_CHAINS];

@@ -442,6 +442,16 @@ private fun SimCard(sim: SimFiles, names: PlmnNames?, scroll: ScrollState) {
         for (plmn in sim.fplmn.byCountry(names)) PlmnLine(plmn.toString(), plmn, names)
     }
 
+    // EF.ECC: the card's name for each number and the service category the call carries.
+    if (sim.emergency.isNotEmpty()) {
+        CapsHeading(stringResource(R.string.modem_caps_sim_emergency))
+        val none = stringResource(R.string.modem_caps_sim_emergency_none)
+        for (code in sim.emergency) {
+            val services = code.services.joinToString(", ").replaceFirstChar { it.uppercase() }.ifEmpty { null }
+            CapsLine(code.number, listOfNotNull(code.label, services ?: none.takeIf { code.category != null }).joinToString(" · ").ifEmpty { "–" })
+        }
+    }
+
     // Where the card says the SIM last registered: temporary identity, area and status, per domain.
     if (sim.locations.isNotEmpty()) {
         CapsHeading(stringResource(R.string.modem_caps_sim_locations))

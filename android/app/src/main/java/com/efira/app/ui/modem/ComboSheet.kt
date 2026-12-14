@@ -137,6 +137,7 @@ internal fun ColumnScope.ComboSheet(rows: List<IndexedValue<CaCombo>>, scroll: L
     val tdd = ModemInk.second
     val value = ModemInk.value
     val stripe = colors.foreground.copy(alpha = 0.03f)
+    val highlights = LocalHighlights.current
     LazyColumn(
         Modifier.weight(1f, fill = false).then(if (fold != null) Modifier.nestedScroll(fold.connection) else Modifier),
         state = scroll, contentPadding = PaddingValues(bottom = LocalCapsBottom.current),
@@ -147,12 +148,12 @@ internal fun ColumnScope.ComboSheet(rows: List<IndexedValue<CaCombo>>, scroll: L
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text("${index + 1}", style = mono, color = colors.mutedForeground.copy(alpha = 0.7f), modifier = Modifier.width(NUMBER))
-                Text(sheetDown(combo, value, nr, tdd, colors.mutedForeground), style = mono, modifier = Modifier.weight(1f))
+                Text(sheetDown(combo, value, nr, tdd, colors.mutedForeground, highlights), style = mono, modifier = Modifier.weight(1f))
                 Text(ComboShareText.streams(combo), style = mono, color = value, textAlign = TextAlign.End, modifier = Modifier.width(LAYERS))
                 Text(rates[index].orEmpty(), style = mono, color = colors.mutedForeground, textAlign = TextAlign.End, modifier = Modifier.width(RATE))
                 // Wraps between bands like the downlink: a single line drops bands that don't fit whole (an SM8850's
                 // 2T2T uplinks "n28A²·²⁵⁶ n78A²·²⁵⁶" keep only the first).
-                Text(sheetUp(combo, up, colors.mutedForeground), style = mono, modifier = Modifier.width(UPLINK).padding(start = UPLINK_INSET))
+                Text(sheetUp(combo, up, colors.mutedForeground, highlights), style = mono, modifier = Modifier.width(UPLINK).padding(start = UPLINK_INSET))
             }
         }
         item { Spacer(Modifier.height(12.dp)) }
@@ -221,7 +222,7 @@ private fun SheetLine(style: TextStyle, label: String, down: String, upValue: St
 }
 
 /** "1A⁴ 3C⁴⁴ n78A⁴₁₀₀": NR in the NR colour, TDD in the second one, layers raised, an NR band's width lowered. */
-private fun sheetDown(combo: CaCombo, ink: Color, nr: Color, tdd: Color, muted: Color): AnnotatedString = buildAnnotatedString {
+private fun sheetDown(combo: CaCombo, ink: Color, nr: Color, tdd: Color, muted: Color, highlights: HighlightInks): AnnotatedString = buildAnnotatedString {
     combo.downBands.forEachIndexed { index, band ->
         if (index > 0) append(" ")
         val color = when {
@@ -229,7 +230,7 @@ private fun sheetDown(combo: CaCombo, ink: Color, nr: Color, tdd: Color, muted: 
             ComboRate.tdd(band.band) -> tdd
             else -> ink
         }
-        withStyle(SpanStyle(color = color)) { append(band.name + band.dlClass) }
+        withStyle(SpanStyle(color = highlights.tint(color, bandKey(band)))) { append(band.name + band.dlClass) }
         withStyle(SpanStyle(color = muted, fontSize = 9.sp, baselineShift = BaselineShift.Superscript)) { append(ComboShareText.downLayers(band)) }
         // Lowered slightly, not a full subscript, which hangs below the line and makes the row taller.
         if (band.dlMhz.isNotEmpty()) withStyle(SpanStyle(color = muted, fontSize = 9.sp, baselineShift = BaselineShift(-0.15f))) { append(band.mhzText) }
@@ -237,7 +238,7 @@ private fun sheetDown(combo: CaCombo, ink: Color, nr: Color, tdd: Color, muted: 
 }
 
 /** "3A²⁵⁶ n78A²·²⁵⁶": each uplink band, raised: its layers when more than one, and the modulation the modem reports. */
-private fun sheetUp(combo: CaCombo, ink: Color, muted: Color): AnnotatedString = buildAnnotatedString {
+private fun sheetUp(combo: CaCombo, ink: Color, muted: Color, highlights: HighlightInks): AnnotatedString = buildAnnotatedString {
     val up = combo.bands.filter { it.ulClass != null }
     if (up.isEmpty()) {
         withStyle(SpanStyle(color = muted)) { append("—") }
@@ -245,9 +246,13 @@ private fun sheetUp(combo: CaCombo, ink: Color, muted: Color): AnnotatedString =
     }
     up.forEachIndexed { index, band ->
         if (index > 0) append(" ")
-        withStyle(SpanStyle(color = ink)) { append(band.name + band.ulClass) }
+        withStyle(SpanStyle(color = highlights.tint(ink, bandKey(band)))) { append(band.name + band.ulClass) }
         val layers = if (band.ulLayers.any { it > 1 } || band.ulLayers.size >= 4) ComboShareText.layers(band.ulLayers) else ""
         val raised = listOf(layers, band.ulQamText).filter { it.isNotEmpty() }.joinToString("·")
         if (raised.isNotEmpty()) withStyle(SpanStyle(color = muted, fontSize = 8.sp, baselineShift = BaselineShift.Superscript, letterSpacing = (-0.2).sp)) { append(raised) }
     }
 }
+
+/** A combination band's highlight key: a highlighted band takes its colour in place of NR's, TDD's or the uplink's. */
+internal fun bandKey(band: com.efira.app.modem.qc.ComboBand): String? =
+    if (band.nr) com.efira.app.core.Highlights.nrBand(band.band) else com.efira.app.core.Highlights.lteBand(band.band)

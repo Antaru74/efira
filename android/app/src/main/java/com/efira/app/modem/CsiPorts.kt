@@ -127,7 +127,12 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
             }
             // Releasing LTE also drops the secondary group.
             "RRC Connection Release" -> { groups[1] = Group(); return true }
+            // A new LTE connection leaves no NR one, and re-establishment releases the SCG (TS 36.331 5.3.7.2).
+            "RRC Connection Setup", "RRC Connection Reestablishment" -> { groups.indices.forEach { groups[it] = Group() }; return true }
         }
+        // LTE connected: only EN-DC's secondary group can be NR's. An NR connection may end without an RRC Release in
+        // the log (a registration rejected in SA, a handover to LTE), and its SpCell would match the SCG's cell.
+        if (message.layer == L3Layer.LTE_RRC) for (g in groups.indices) if (g != 1 && groups[g].cells.isNotEmpty()) groups[g] = Group()
         // The next connection's configuration replaces the released one.
         if (message.layer == L3Layer.NR_RRC) kept.remove(slot)
         // EN-DC: NR config released, or released and added again.
@@ -347,7 +352,10 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
 
     private companion object {
         const val GROUPS = 4
-        val NAMES = setOf("RRC Connection Reconfiguration", "RRC Connection Release", "RRC Reconfiguration", "RRC Setup", "RRC Release")
+        val NAMES = setOf(
+            "RRC Connection Reconfiguration", "RRC Connection Release", "RRC Connection Setup", "RRC Connection Reestablishment",
+            "RRC Reconfiguration", "RRC Setup", "RRC Release",
+        )
         val SRS_PORTS = mapOf("port1" to 1, "ports2" to 2, "ports4" to 4)
     }
 }

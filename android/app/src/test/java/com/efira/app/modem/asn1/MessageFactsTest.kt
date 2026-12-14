@@ -15,6 +15,8 @@ class MessageFactsTest {
     private fun bits(value: Long, length: Int) = "'" + java.lang.Long.toBinaryString(value).padStart(length, '0') + "'B"
     private fun fact(kind: FactKind, vararg args: String) = MessageFact(kind, *args)
 
+    private fun hex(text: String) = text.replace(" ", "").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
     private fun facts(layer: L3Layer, name: String, tree: AsnNode, sim: Int = 1, facts: MessageFacts = MessageFacts(), uplink: Boolean = false): List<MessageFact> =
         facts.of(L3Message(1, 0, sim, layer, uplink, "DL-DCCH", name, null, null, null, ByteArray(0))) { tree }
 
@@ -962,6 +964,10 @@ class MessageFactsTest {
         assertEquals(listOf(fact(FactKind.BUSY)), sip("SIP/2.0 486 Busy Here\r\nCSeq: 1 INVITE\r\n", uplink = false))
         // Call events beyond its start and end.
         assertEquals(listOf(fact(FactKind.CAUSE_EMERGENCY)), sip("INVITE urn:service:sos SIP/2.0\r\nTo: <urn:service:sos>\r\nCSeq: 1 INVITE\r\n", uplink = true))
+        assertEquals(listOf(fact(FactKind.CAUSE_EMERGENCY_FOR, "ambulance")), sip("INVITE urn:service:sos.ambulance SIP/2.0\r\nCSeq: 1 INVITE\r\n", uplink = true))
+        assertEquals(listOf(fact(FactKind.CAUSE_EMERGENCY_FOR, "fire brigade")), sip("INVITE urn:service:sos.fire SIP/2.0\r\nCSeq: 1 INVITE\r\n", uplink = true))
+        assertEquals(listOf(fact(FactKind.CAUSE_EMERGENCY_FOR, "manually initiated eCall")), sip("INVITE urn:service:sos.ecall.manual SIP/2.0\r\nCSeq: 1 INVITE\r\n", uplink = true))
+        assertEquals(listOf(fact(FactKind.CAUSE_EMERGENCY_FOR, "poison")), sip("INVITE urn:service:sos.poison SIP/2.0\r\nCSeq: 1 INVITE\r\n", uplink = true))
         val hold = "INVITE sip:a SIP/2.0\r\nTo: <tel:+4915112345678>;tag=9\r\nCSeq: 2 INVITE\r\n\r\nv=0\r\nm=audio 5000 RTP/AVP 118\r\na=sendonly\r\n"
         assertEquals(listOf(fact(FactKind.CALL_HOLD)), sip(hold, uplink = true))
         val video = "INVITE tel:+4915112345678 SIP/2.0\r\nTo: <tel:+4915112345678>\r\nCSeq: 1 INVITE\r\n\r\nv=0\r\nm=audio 5000 RTP/AVP 118\r\nm=video 5002 RTP/AVP 114\r\n"
@@ -1046,6 +1052,14 @@ class MessageFactsTest {
             facts(L3Layer.GSM_RR, "System Information Type 3", node("RR", leaf("cellIdentity", "1234"), leaf("locationAreaIdentification", "262-01 LAC 4660"))),
         )
         assertEquals(listOf(fact(FactKind.BUSY)), facts(L3Layer.GSM_CC, "Disconnect", node("CC", node("cause", leaf("causeValue", "17 (user busy)")))))
+        // An emergency call's service from its category (24.008 §10.5.4.33): bit 2 is ambulance; 0 names none.
+        val emergency = NasGsm.decode(hex("034e 0407 60080402000581 4008 04026004 00021f02 2e0102"), uplink = true)!!
+        assertEquals("0x02 (ambulance)", emergency.find("emergencyCategory")?.value)
+        assertEquals(listOf(fact(FactKind.CAUSE_EMERGENCY_FOR, "ambulance")), facts(L3Layer.GSM_CC, "Emergency Setup", emergency, uplink = true))
+        val unnamed = NasGsm.decode(hex("034e 2e0100"), uplink = true)!!
+        assertEquals("0x00 (no category)", unnamed.find("emergencyCategory")?.value)
+        assertEquals(listOf(fact(FactKind.CAUSE_EMERGENCY)), facts(L3Layer.GSM_CC, "Emergency Setup", unnamed, uplink = true))
+        assertEquals("0x41 (police, automatically initiated eCall)", NasGsm.decode(hex("034e 2e0141"), uplink = true)!!.find("emergencyCategory")?.value)
         assertEquals(
             listOf(fact(FactKind.REJECTED_BECAUSE, "no suitable cells in location area")),
             facts(L3Layer.GSM_MM, "Location Updating Reject", node("MM", leaf("rejectCause", "15 (no suitable cells in location area)"))),

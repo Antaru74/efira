@@ -137,7 +137,7 @@ private val SccTemplate.title: Int
     }
 
 /** Black or white, whichever contrasts more with [ink]. */
-private fun over(ink: Color): Color = if (ink.luminance() > 0.22f) Color.Black else Color.White
+internal fun over(ink: Color): Color = if (ink.luminance() > 0.22f) Color.Black else Color.White
 
 @Composable
 private fun SccSwatch(slot: Int, value: SccColors, inks: SccGlide, open: Boolean, modifier: Modifier, onClick: () -> Unit) {
@@ -187,27 +187,7 @@ private fun SccSlotEditor(slot: Int, value: SccColors, template: String, dark: B
                 )
             }
         }
-        val inks = remember(dark) { sccInks(dark) }
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            for (shade in inks) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (rgb in shade) {
-                        val chosen = rgb == current
-                        val ink = opaque(rgb)
-                        Box(
-                            Modifier.weight(1f).aspectRatio(1f)
-                                .semantics { contentDescription = "%06X".format(rgb); selected = chosen }
-                                .pressable({ onChange(value.with(slot, rgb)) }, shape = CircleShape, pressedScale = 0.88f)
-                                .background(ink, CircleShape)
-                                .border(if (chosen) 2.dp else 1.dp, if (chosen) colors.foreground else colors.foreground.copy(alpha = 0.12f), CircleShape),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (chosen) AppIcon(R.drawable.ic_check, tint = over(ink), size = 14.dp)
-                        }
-                    }
-                }
-            }
-        }
+        InkGrid(current, dark) { rgb -> onChange(value.with(slot, rgb)) }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             SetButton("%06X".format(current), { asking = true }, Modifier.weight(1f), size = BtnSize.SM, icon = R.drawable.ic_edit)
             SetButton(stringResource(R.string.modem_scc_all), { onChange(value.all(current)) }, Modifier.weight(1f), size = BtnSize.SM)
@@ -228,8 +208,35 @@ private fun SccSlotEditor(slot: Int, value: SccColors, template: String, dark: B
     }
 }
 
+/** The SCell palette ([sccInks]) as circles to tap, [current] (0xRRGGBB) ticked; band and carrier highlights use it too. */
+@Composable
+internal fun InkGrid(current: Int, dark: Boolean, onPick: (Int) -> Unit) {
+    val colors = appColors
+    val inks = remember(dark) { sccInks(dark) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (shade in inks) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (rgb in shade) {
+                    val chosen = rgb == (current and 0xFFFFFF)
+                    val ink = opaque(rgb)
+                    Box(
+                        Modifier.weight(1f).aspectRatio(1f)
+                            .semantics { contentDescription = "%06X".format(rgb); selected = chosen }
+                            .pressable({ onPick(rgb) }, shape = CircleShape, pressedScale = 0.88f)
+                            .background(ink, CircleShape)
+                            .border(if (chosen) 2.dp else 1.dp, if (chosen) colors.foreground else colors.foreground.copy(alpha = 0.12f), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (chosen) AppIcon(R.drawable.ic_check, tint = over(ink), size = 14.dp)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /** SCell palette for the theme in OKLCH: a row per shade, a column per hue, greys last. */
-private fun sccInks(dark: Boolean): List<List<Int>> {
+internal fun sccInks(dark: Boolean): List<List<Int>> {
     val shades = if (dark) listOf(0.92f to 0.07f, 0.83f to 0.14f, 0.74f to 0.18f, 0.65f to 0.21f) else listOf(0.60f to 0.14f, 0.52f to 0.17f, 0.44f to 0.18f, 0.35f to 0.14f)
     return shades.map { (lightness, chroma) -> SCC_HUES.map { Oklch.rgb(lightness, chroma, it) } + Oklch.rgb(lightness, 0f, 0f) }
 }

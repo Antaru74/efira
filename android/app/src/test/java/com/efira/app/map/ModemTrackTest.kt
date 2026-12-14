@@ -47,6 +47,27 @@ class ModemTrackTest {
     }
 
     @Test
+    fun aRateColoursOnlyWhileDataMoves() {
+        val places = walk(4)
+        // 250 Mbps, idle background traffic, no rate, 5 Mbps.
+        val rates = listOf(250.0, 0.05, null, 5.0)
+        val samples = rates.mapIndexed { index, rate ->
+            Sample(
+                at = index * 1_000L, cellId = 1L, rsrp = -80.0, rsrq = null, sinr = null, rssi = null, s1Rsrp = null, s1Sinr = null,
+                s1Rssi = null, pusch = null, down = rate, up = null, rbs = null, mods = null, ulMods = null, ranks = null,
+            )
+        }
+        val fast = { value: Double, _: Rat -> if (value >= 100) green else red }
+        val view = ModemTrack.build(places, samples, TrackMetric.DOWN, fast, grey)
+        val features = runs(view)
+        assertEquals(listOf("#20A040", "#808080", "#C03030"), List(features.length()) { features.getJSONObject(it).getJSONObject("properties").getString("c") })
+        // Idle time is no data, not a slow link.
+        assertEquals(null, ModemTrack.valueOf(samples[1], TrackMetric.DOWN))
+        assertEquals(250.0, ModemTrack.valueOf(samples[0], TrackMetric.DOWN)!!.first, 0.0)
+        assertEquals(null, ModemTrack.valueOf(samples[0], TrackMetric.UP))
+    }
+
+    @Test
     fun aGapInTimeIsNotWalked() {
         val places = walk(4) + walk(4, from = 120_000, lat = 50.4405)
         val samples = (places.map { sample(it.at, 1L, -80.0) })

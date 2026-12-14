@@ -352,6 +352,27 @@ internal object Gsm7 {
     private const val BASIC = "@£\$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\u001bÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà"
     private val EXTENSION = mapOf(0x0A to '\u000c', 0x14 to '^', 0x28 to '{', 0x29 to '}', 0x2F to '\\', 0x3C to '[', 0x3D to '~', 0x3E to ']', 0x40 to '|', 0x65 to '€')
 
+    /** The basic table's character for [septet] (bit 8 ignored). */
+    fun char(septet: Int): Char = BASIC[septet and 0x7F]
+
+    /** One character a byte with bit 8 clear, as in SIM alpha identifiers (TS 31.101 / 102 221 Annex A); FF ends the text. */
+    fun unpacked(b: ByteArray): String = buildString {
+        var escaped = false
+        for (byte in b) {
+            val value = byte.toInt() and 0xFF
+            if (value == 0xFF) break
+            val septet = value and 0x7F
+            when {
+                escaped -> {
+                    append(EXTENSION[septet] ?: BASIC[septet])
+                    escaped = false
+                }
+                septet == 0x1B -> escaped = true
+                else -> append(BASIC[septet])
+            }
+        }
+    }
+
     /** [count] septets packed from bit [fromBit] on, low bits first; escape 0x1B takes the next septet from the extension table. */
     fun unpack(b: ByteArray, fromBit: Int, count: Int): String = buildString {
         var escaped = false

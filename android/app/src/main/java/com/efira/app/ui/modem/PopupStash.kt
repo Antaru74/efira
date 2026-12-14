@@ -467,6 +467,8 @@ internal fun AnimatedVisibilityScope.StashedPopup(
     /** Glass hue while over the edge, chosen by the caller for its content; transparent when idle. */
     tint: @Composable () -> Color = { Color.Transparent },
     gap: Dp = 8.dp,
+    /** True while the bar is drawn in its place without a tab, whatever its stash; read in layout and draw. */
+    inPlace: () -> Boolean = { false },
     content: @Composable () -> Unit,
 ) {
     val colors = appColors
@@ -479,12 +481,13 @@ internal fun AnimatedVisibilityScope.StashedPopup(
     val hue = animateColorAsState(hued.value.copy(alpha = if (wanted.alpha > 0f) (if (colors.isDark) HUE_DARK else HUE_LIGHT) else 0f), tween(HUE_MS), label = "popup hue")
     val over = { width: Float ->
         val margin = (stash.travelRight - width).coerceAtLeast(0f)
-        (abs(stash.x) - margin) / width.coerceAtLeast(1f)
+        if (inPlace()) 0f else (abs(stash.x) - margin) / width.coerceAtLeast(1f)
     }
     // Sub-pixel offset; layout places whole pixels, which would make the slow end step.
     val between = Modifier.graphicsLayer {
-        translationX = stash.x - stash.x.roundToInt()
-        translationY = stash.top - stash.top.roundToInt()
+        val moved = !inPlace()
+        translationX = if (moved) stash.x - stash.x.roundToInt() else 0f
+        translationY = if (moved) stash.top - stash.top.roundToInt() else 0f
     }
     val there = transition.animateFloat(
         transitionSpec = {
@@ -499,7 +502,7 @@ internal fun AnimatedVisibilityScope.StashedPopup(
     ) { if (it == EnterExitState.Visible) 1f else 0f }
     val stillShown by rememberUpdatedState(shown)
     DisposableEffect(stash) { onDispose { if (!stillShown) stash.reset() } }
-    val shape = remember(stash, there) { PopupShape(stash, there) }
+    val shape = remember(stash, there, inPlace) { PopupShape(stash, there, inPlace) }
     val tabThere by remember(stash) { derivedStateOf { stash.side != 0 || stash.tab > 0f } }
     val at by rememberUpdatedState(place)
     // Keep the tab's icon while it leaves, though it no longer counts among the several.
@@ -587,8 +590,15 @@ internal fun AnimatedVisibilityScope.StashedPopup(
         val lap = TAB_WIDTH.roundToPx()
         val surface = measurables[0].measure(Constraints.fixed(bar.width + 2 * lap, bar.height))
         val edge = measurables.getOrNull(2)?.measure(Constraints.fixed(lap + TAB_TOUCH.roundToPx(), TAB_HEIGHT.roundToPx()))
-        val height = ((bar.height + gap.roundToPx()) * stash.room).roundToInt()
+        val whole = inPlace()
+        val height = if (whole) bar.height + gap.roundToPx() else ((bar.height + gap.roundToPx()) * stash.room).roundToInt()
         layout(bar.width, height) {
+            // The stash keeps its own place: nothing is written for a frame in place.
+            if (whole) {
+                surface.place(-lap, height - bar.height)
+                bar.place(0, height - bar.height)
+                return@layout
+            }
             // Re-measured on every placement, since the place moves when bars below open; the tab stays put.
             val here = coordinates
             val place = here?.positionInRoot() ?: Offset.Zero
@@ -644,12 +654,12 @@ private fun Modifier.fading(there: State<Float>): Modifier = drawWithContent {
  * The bar and its tab as one outline, the tab centred on the return edge. A tab on a shorter bar grows to
  * its full height as it comes out; it is scaled by [there] when closing.
  */
-private class PopupShape(private val stash: PopupStash, private val there: State<Float>) : Shape {
+private class PopupShape(private val stash: PopupStash, private val there: State<Float>, private val inPlace: () -> Boolean) : Shape {
     override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline = with(density) {
         // Whole pixels, as in layout.
         val lap = TAB_WIDTH.roundToPx().toFloat()
         val bar = RoundRect(lap, 0f, size.width - lap, size.height, CornerRadius(CORNER.toPx()))
-        val share = stash.tab * there.value
+        val share = if (inPlace()) 0f else stash.tab * there.value
         val out = lap * share
         if (out < 0.5f) return Outline.Rounded(bar)
         val full = TAB_HEIGHT.toPx()

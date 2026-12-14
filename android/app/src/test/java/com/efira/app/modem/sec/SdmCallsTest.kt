@@ -17,6 +17,9 @@ import org.junit.Test
  * bytes are the modem's own.
  */
 class SdmCallsTest {
+    /** What the Shannon decoder keeps between readings and packets: each test its own. */
+    private val sdm = SdmState()
+
     private fun hex(text: String) = text.replace(" ", "").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
     @Test
@@ -89,9 +92,9 @@ class SdmCallsTest {
     @Test
     fun randomAccessTriggerAndTry() {
         // A connection request (cause 1), preamble 19; the attempt: RA-RNTI 2, 13 dBm, C-RNTI 93BA, TA 3, success.
-        val trigger = SdmDecode.log(QcLogRaw(1, 1_000, 1, SdmRaw.signalCode(0x02, 0x55), hex("00 01 00 13 00 00 00 00 00 00 00 00 00 00 00"))) as RachTrigger
+        val trigger = SdmDecode.log(QcLogRaw(1, 1_000, 1, SdmRaw.signalCode(0x02, 0x55), hex("00 01 00 13 00 00 00 00 00 00 00 00 00 00 00")), sdm) as RachTrigger
         assertEquals(0, trigger.reason)
-        val done = SdmDecode.log(QcLogRaw(2, 1_010, 1, SdmRaw.signalCode(0x02, 0x17), hex("64 00 00 00 dd 01 02 00 01 0d 18 aa 01 00 ba 93 03 00 01"))) as RachAttemptEnd
+        val done = SdmDecode.log(QcLogRaw(2, 1_010, 1, SdmRaw.signalCode(0x02, 0x17), hex("64 00 00 00 dd 01 02 00 01 0d 18 aa 01 00 ba 93 03 00 01")), sdm) as RachAttemptEnd
         assertEquals(1, done.counter)
         assertEquals(0, done.result)
         assertEquals(0x93BA, done.temporaryRnti)
@@ -100,7 +103,7 @@ class SdmCallsTest {
         assertEquals(2, done.raRnti)
         assertEquals(19, done.preamble)
         // The response's own record repeats the attempt: skipped.
-        assertNull(SdmDecode.log(QcLogRaw(3, 1_005, 1, SdmRaw.signalCode(0x02, 0x55), hex("01 01 00 13 00 00 00 03 00 00 00 ba 93 00 00"))))
+        assertNull(SdmDecode.log(QcLogRaw(3, 1_005, 1, SdmRaw.signalCode(0x02, 0x55), hex("01 01 00 13 00 00 00 03 00 00 00 ba 93 00 00")), sdm))
         // With the cell's settings read (0x35 as the helper keeps it, trailing zero dropped), the attempt uses them:
         // 48 random preambles (19 among them: contention), target −104 dBm + path loss 114 dB = 10 dBm initial.
         val reading = SdmRaw(
@@ -115,8 +118,8 @@ class SdmCallsTest {
                 ),
             ),
         )
-        SdmDecode.reading(reading)
-        val settled = SdmDecode.log(QcLogRaw(5, 1_020, 1, SdmRaw.signalCode(0x02, 0x17), hex("64 00 00 00 dd 01 02 00 01 0d 18 aa 01 00 ba 93 03 00 01"))) as RachAttemptEnd
+        SdmDecode.reading(reading, sdm)
+        val settled = SdmDecode.log(QcLogRaw(5, 1_020, 1, SdmRaw.signalCode(0x02, 0x17), hex("64 00 00 00 dd 01 02 00 01 0d 18 aa 01 00 ba 93 03 00 01")), sdm) as RachAttemptEnd
         assertEquals(48, settled.config!!.preambles)
         assertEquals(-104, settled.config!!.targetPower)
         assertEquals(10, settled.config!!.maxPreambles)
@@ -124,16 +127,34 @@ class SdmCallsTest {
         assertEquals(10, settled.txPower)
         assertEquals(true, settled.contention)
         // A handover: cause 2.
-        assertEquals(4, (SdmDecode.log(QcLogRaw(4, 2_000, 1, SdmRaw.signalCode(0x02, 0x55), hex("00 02 00 3e 00 00 00 00 00 00 00 00 00 00 00"))) as RachTrigger).reason)
+        assertEquals(4, (SdmDecode.log(QcLogRaw(4, 2_000, 1, SdmRaw.signalCode(0x02, 0x55), hex("00 02 00 3e 00 00 00 00 00 00 00 00 00 00 00")), sdm) as RachTrigger).reason)
     }
 
     private fun sip(n: Long, up: Boolean, text: String): L3Message {
         // The kind (0x40 request, 0x41 answer) and direction (1 from the phone, 2 to it).
         val head = byteArrayOf(0x40, if (text.startsWith("SIP/")) 0x41 else 0x40, if (up) 0x01 else 0x02, 0, 0, 0, 0)
-        return SdmDecode.log(QcLogRaw(n, n * 100, 1, SdmRaw.signalCode(0x01, 0x03), head + text.toByteArray())) as L3Message
+        return SdmDecode.log(QcLogRaw(n, n * 100, 1, SdmRaw.signalCode(0x01, 0x03), head + text.toByteArray()), sdm) as L3Message
     }
 
-    private fun common(n: Long, item: String) = SdmDecode.log(QcLogRaw(n, n * 100, 1, SdmRaw.signalCode(0x01, 0x03), hex(item))) as L3Message?
+    /**
+     * An INVITE with its SDP, longer than one 2000-byte frame: the modem sends it in parts (common 0x06) and the helper
+     * hands it over joined, as one common 0x03 item with the whole length and the method code ("00 00") once.
+     */
+    @Test
+    fun anInviteJoinedFromPartsIsOneUplinkMessage() {
+        val sdp = (1..80).joinToString("") { "a=rtpmap:$it AMR-WB/16000/1\r\n" }
+        val text = "INVITE tel:+10 SIP/2.0\r\nContent-Type: application/sdp\r\nContent-Length: ${sdp.length}\r\n\r\n$sdp"
+        val body = byteArrayOf(0, 0) + text.toByteArray()
+        assertTrue(body.size > 2000)
+        val head = byteArrayOf(0x40, 0x40, 0x01, (body.size and 0xff).toByte(), (body.size shr 8).toByte())
+        val invite = SdmDecode.log(QcLogRaw(1, 100, 1, SdmRaw.signalCode(0x01, 0x03), head + body), sdm) as L3Message
+        assertEquals(L3Layer.SIP, invite.layer)
+        assertEquals("INVITE", invite.name)
+        assertEquals(true, invite.uplink)
+        assertTrue(String(invite.pdu).endsWith("a=rtpmap:80 AMR-WB/16000/1\r\n"))
+    }
+
+    private fun common(n: Long, item: String) = SdmDecode.log(QcLogRaw(n, n * 100, 1, SdmRaw.signalCode(0x01, 0x03), hex(item)), sdm) as L3Message?
 
     /** The item's 2G and 3G kinds on logged samples. */
     @Test

@@ -60,6 +60,8 @@ internal fun EngineeringSheet(visible: Boolean, onDismiss: () -> Unit, modem: Mo
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var input by remember { mutableStateOf("") }
+    // Over the diagnostic port a line is picked by its key: lines without one are only shown.
+    val keysOnly = remember(visible) { modem.engKeysOnly() }
     // Direction of the next transition: forward after a selection or input, back after the back arrow.
     var forward by remember { mutableStateOf(true) }
     fun step(back: Boolean = false, block: suspend () -> EngScreen) {
@@ -123,7 +125,8 @@ internal fun EngineeringSheet(visible: Boolean, onDismiss: () -> Unit, modem: Mo
             val shown = view.screen
             if (view.part == null || shown == null) {
                 Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                    for ((number, title, note) in PARTS) {
+                    val open = remember(visible) { modem.engParts() }
+                    for ((number, title, note) in PARTS.filter { it.first in open }) {
                         Column(
                             Modifier.fillMaxWidth().pressable({ part = number; step { modem.engOpen(number) } }, shape = RectangleShape, pressedScale = 1f)
                                 .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -138,7 +141,7 @@ internal fun EngineeringSheet(visible: Boolean, onDismiss: () -> Unit, modem: Mo
                 Column(Modifier.fillMaxWidth()) {
                     LazyColumn(Modifier.weight(1f, fill = false)) {
                         // The first line is the title, shown in the header.
-                        items(shown.lines.drop(1), key = { it.number }) { line -> MenuLine(line, enabled = !busy) { step { modem.engSelect(line.number) } } }
+                        items(shown.lines.drop(1), key = { it.number }) { line -> MenuLine(line, enabled = !busy, keysOnly) { step { modem.engSelect(line.number) } } }
                         item { Spacer(Modifier.height(8.dp)) }
                     }
                     Hairline(colors.border.copy(alpha = colors.border.alpha * 0.6f))
@@ -161,12 +164,12 @@ internal fun EngineeringSheet(visible: Boolean, onDismiss: () -> Unit, modem: Mo
 /** Sheet state: the part list, or a part's screen. */
 private data class EngView(val part: Int?, val screen: EngScreen?)
 
-/** A menu line: a key or a checkbox makes it selectable; a rule of "=" is drawn faint. */
+/** A menu line: a key or a checkbox makes it selectable ([keysOnly]: only a key); a rule of "=" is drawn faint. */
 @Composable
-private fun MenuLine(line: EngLine, enabled: Boolean, onPick: () -> Unit) {
+private fun MenuLine(line: EngLine, enabled: Boolean, keysOnly: Boolean, onPick: () -> Unit) {
     val colors = appColors
     val rule = line.text.isNotEmpty() && line.text.all { it == '=' || it == '-' || it == ' ' }
-    val pickable = line.checked != null && !rule
+    val pickable = line.checked != null && !rule && (!keysOnly || line.keyed)
     Text(
         line.text.trimEnd(),
         style = AppType.monoSm,

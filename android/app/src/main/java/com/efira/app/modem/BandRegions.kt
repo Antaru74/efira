@@ -77,14 +77,18 @@ data class BandGroups(val main: List<Int>, val rest: List<Int>) {
 
         /**
          * Splits [all] (the modem's list) into region, [seen] and [held] bands versus the rest. Returns one list when
-         * none match or nearly all do.
+         * none match or nearly all do. A lock of [most] bands adds none: listed, it would be nearly the whole list.
          */
         fun of(family: BandFamily, all: Set<Int>, region: BandRegion, seen: Set<Int> = emptySet(), held: Set<Int> = emptySet()): BandGroups {
             val wanted = region.bands(family)
-            val main = all.filter { it in wanted || it in seen || it in held }.sorted()
+            val pinned = if (most(held, all)) emptySet() else held
+            val main = all.filter { it in wanted || it in seen || it in pinned }.sorted()
             val rest = (all - main.toSet()).sorted()
             if (main.isEmpty() || rest.size < FOLD_MIN) return BandGroups(all.sorted(), emptyList())
             return BandGroups(main, rest)
         }
+
+        /** Whether [held] keeps more than half of [all]: such a lock reads as "all except" the others. */
+        fun most(held: Set<Int>, all: Set<Int>): Boolean = held.size * 2 > all.size
     }
 }

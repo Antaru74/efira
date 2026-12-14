@@ -12,6 +12,8 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.zip.CRC32
 import java.util.zip.Deflater
 import java.util.zip.Inflater
@@ -225,7 +227,8 @@ object LogFormat {
                     out.fd.sync()
                 }
             }
-            if (!aside.renameTo(file)) throw IOException("could not replace ${file.name}")
+            // File.renameTo does not replace an existing file on Windows (the desktop viewer's copy of a live log).
+            Files.move(aside.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
             // Keep the mtime: unsaved sessions are pruned by age.
             file.setLastModified(modified)
         } finally {

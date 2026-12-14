@@ -1,8 +1,10 @@
 package com.efira.app.modem.sec
 
 import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -43,6 +45,22 @@ class EngMenuReplyTest {
         // The same words in a successful answer aren't a refusal either.
         val fine = JSONObject().put("ok", true).put("error", galaxy)
         assertSame(fine, fine.orNoMenu())
+    }
+
+    @Test
+    fun aRilWithoutTheLockRequestReportsNoLockRecord() {
+        // RadioError.REQUEST_NOT_SUPPORTED, the Exynos 5123's answer to request 25: no record, not a failure.
+        assertNull(JSONObject().put("ok", false).put("error", "the modem refused (6)").lockRecord())
+        assertArrayEquals(intArrayOf(1, 3, 143, 9285, 65535, 65535, 0), JSONObject("""{"ok":true,"lock":[1,3,143,9285,65535,65535,0]}""").lockRecord())
+        // Any other refusal, or no answer, still fails the read.
+        for (error in listOf("the modem refused (2)", "the modem did not answer")) {
+            try {
+                JSONObject().put("ok", false).put("error", error).lockRecord()
+                fail("«$error» passed for a RIL without the request")
+            } catch (failure: java.io.IOException) {
+                assertEquals(error, failure.message)
+            }
+        }
     }
 
     @Test

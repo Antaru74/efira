@@ -4,6 +4,8 @@ import com.efira.app.modem.asn1.NasLte
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 /** LTE default bearers and their APN-AMBR (TS 24.301 §9.9.4.2, §9.9.4.29). Bearers are made up. */
@@ -39,6 +41,31 @@ class LteSessionsTest {
         val modified = tracker.of(0)!!.bearers.single()
         assertEquals("76800 Mbps", modified.ambrDown)
         assertEquals("256 Mbps", modified.ambrUp)
+    }
+
+    @Test
+    fun aBearerSetUpBeforeListeningComesFromItsModification() {
+        val tracker = SessionTracker()
+        tracker.on(activate(""))
+        // Bearer 6, never seen set up: QCI 8 and its connection's APN-AMBR, 4096 / 256 Mbit/s.
+        tracker.on(esm("62 00 c9  5b 01 08  5e 06 fe fe fa fa 0f 00"))
+        val bearers = tracker.of(0)!!.bearers
+        assertEquals(listOf(5, 6), bearers.map { it.identity })
+        val modified = bearers[1]
+        assertNull(modified.default)
+        assertEquals("8", modified.qci)
+        assertNull(modified.apn)
+        assertNull(modified.ipv4)
+        assertEquals("4096 Mbps", modified.ambrDown)
+        assertEquals("256 Mbps", modified.ambrUp)
+        // A later modification updates it in place, keeping what it does not repeat.
+        tracker.on(esm("62 00 c9  5b 01 09"))
+        val again = tracker.of(0)!!.bearers[1]
+        assertEquals("9", again.qci)
+        assertEquals("4096 Mbps", again.ambrDown)
+        // A modification of an unknown bearer that gives nothing kept adds no bearer.
+        assertFalse(tracker.on(esm("72 00 c9")))
+        assertEquals(2, tracker.of(0)!!.bearers.size)
     }
 
     @Test

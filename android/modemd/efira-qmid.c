@@ -4,11 +4,11 @@
  *   efira-qmid -uid <app uid> [-name <abstract socket name>]
  *   efira-qmid -ask '<request>' [-ask '<request>' …]     from a root shell: the answers go to the terminal
  *
- * A Qualcomm modem answers QMI requests on QRTR sockets (AF_QIPCRTR), which only root and the phone's radio processes
- * may open. This helper is only a gateway: it finds a service, keeps clients of it open, passes on the app's messages
- * and returns the modem's answers byte for byte. Meaning (which values request what, how an answer reads) is the
- * app's business (modem/qc): the helper builds no message and reads nothing beyond the header and the outcome every
- * answer starts with.
+ * A Qualcomm modem answers QMI requests on QRTR sockets (AF_QIPCRTR; on kernels without QRTR, the older IPC router's
+ * AF_MSM_IPC), which only root and the phone's radio processes may open. This helper is only a gateway: it finds a
+ * service, keeps clients of it open, passes on the app's messages and returns the modem's answers byte for byte.
+ * Meaning (which values request what, how an answer reads) is the app's business (modem/qc): the helper builds no
+ * message and reads nothing beyond the header and the outcome every answer starts with.
  *
  * The app asks over an abstract socket, one JSON line each way, only from its own uid (SO_PEERCRED):
  *
@@ -89,7 +89,7 @@ int64_t modem_clock(void);
 #include <linux/qrtr.h>
 #endif
 
-#define VERSION "5"
+#define VERSION "6"
 
 /* Longest message either way: the most a QRTR datagram holds. */
 #define MESSAGE_MAX 65536
@@ -184,13 +184,16 @@ static int64_t mono_ms(void) {
 #endif
 }
 
-/* ── the modem's side: QRTR ───────────────────────────────────────────────────────────────────────────────────────── */
+/* ── the modem's side: QRTR, or the older IPC router ──────────────────────────────────────────────────────────────── */
 
 #ifndef EFIRA_HOST_TEST
-/* A 4.x kernel has no QRTR, only the older IPC router: the same QMI, with other addresses and a lookup ioctl. */
+/* Where the kernel has no QRTR (mainline before 4.7; Qualcomm's 4.4 and 4.9 trees), QMI goes through Qualcomm's older
+ * IPC router: the same datagrams, with its own addresses and a lookup ioctl (the kernel's linux/msm_ipc.h). */
 #define AF_MSM_IPC 27
 #define MSM_IPC_ADDR_ID 2 /* an address made of a node and a port */
 struct sockaddr_msm { unsigned short family; struct { unsigned char type; uint32_t node, port; } id; unsigned char pad; };
+/* The kernel sizes this ioctl by its socket address (20 bytes), not by the lookup arguments it takes. */
+#define IPC_ROUTER_IOCTL_LOOKUP_SERVER _IOWR(0xC3, 2, struct sockaddr_msm)
 static int legacy;
 
 static int modem_socket(void) {
@@ -202,13 +205,14 @@ static int modem_socket(void) {
     return fd;
 }
 
-/* The same choice as find_service's, from the router's list (the kernel's server_lookup_args). */
+/* The same choice as find_service's, from the router's list (the kernel's server_lookup_args). Instance and mask 0
+ * match every instance of the service. */
 static int legacy_lookup(int fd, uint32_t service, struct sockaddr_qrtr *where) {
     struct { uint32_t service, instance; int room, found; uint32_t mask; struct { uint32_t node, port, service, instance; } srv[8]; } a;
     memset(&a, 0, sizeof a);
     a.service = service;
     a.room = 8;
-    if (ioctl(fd, _IOWR(0xC3, 2, uint32_t[5]), &a) < 0) return 0;
+    if (ioctl(fd, IPC_ROUTER_IOCTL_LOOKUP_SERVER, &a) < 0) return 0;
     int found = 0;
     for (int i = 0; i < a.found && i < 8; i++) {
         int own = (a.srv[i].instance >> 8) == 0;
@@ -265,9 +269,10 @@ static void put16(uint8_t *p, uint16_t v) { put_le(p, v, 2); }
 
 /*
  * Finds a service: the phone's QRTR name service is asked for all its servers and answers one packet each, then an
- * empty one. A server's instance holds the service version in its low byte and, above it, which of several it is: a
- * phone with two modems has two of each service, and instance 0 (the phone's own modem) is taken whatever its
- * version; without one, the first listed. 0 when there is none.
+ * empty one; the IPC router lists them in answer to an ioctl (legacy_lookup). A server's instance holds the service
+ * version in its low byte and, above it, which of several it is: a phone with two modems has two of each service,
+ * and instance 0 (the phone's own modem) is taken whatever its version; without one, the first listed. 0 when there
+ * is none.
  */
 static int find_service(uint32_t service, struct sockaddr_qrtr *where) {
     int fd = modem_socket();
@@ -350,7 +355,7 @@ static Client *client_open(uint32_t service, int chan, const char **why) {
     }
     c->fd = modem_socket();
     if (c->fd < 0) {
-        *why = "no QRTR socket";
+        *why = "no socket to the modem";
         return NULL;
     }
     c->service = service;

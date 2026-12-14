@@ -118,16 +118,32 @@ internal object NasLte {
         while (at < b.size) {
             val length = u8(b, at)
             if (length < 1 || at + 1 + length > b.size) return raw(name, b)
-            val category = u8(b, at + 1) and 0x1F
             val number = (at + 2 until at + 1 + length).flatMap { listOf(u8(b, it) and 0x0F, u8(b, it) shr 4) }.filter { it <= 9 }.joinToString("")
-            val services = EMERGENCY_SERVICES.filterIndexed { bit, _ -> category and (1 shl bit) != 0 }
+            val services = emergencyServices(u8(b, at + 1))
             out += leaf("[${out.size}]", if (services.isEmpty()) number else "$number (${services.joinToString(", ")})")
             at += 1 + length
         }
         return AsnNode(name, null, out)
     }
 
-    private val EMERGENCY_SERVICES = listOf("police", "ambulance", "fire brigade", "marine guard", "mountain rescue")
+    /**
+     * Emergency service category (24.008 §10.5.4.33, Table 10.5.135d; also EF.ECC's last byte): bits 1–5 the services,
+     * bit 6 an eCall started by hand, bit 7 one the vehicle started; bit 8 spare.
+     */
+    internal fun emergencyServices(category: Int): List<String> {
+        val named = EMERGENCY_SERVICES.filterIndexed { bit, _ -> category and (1 shl bit) != 0 }
+        // All five services read as one.
+        return if (category and 0x1F == 0x1F) listOf("all services") + named.drop(5) else named
+    }
+
+    /** The Emergency category IE of CC Emergency Setup: "0x02 (ambulance)". */
+    internal fun emergencyCategory(name: String, b: ByteArray): AsnNode {
+        if (b.isEmpty()) return raw(name, b)
+        val services = emergencyServices(u8(b, 0))
+        return leaf(name, "0x%02x (%s)".format(u8(b, 0), if (services.isEmpty()) "no category" else services.joinToString(", ")))
+    }
+
+    private val EMERGENCY_SERVICES = listOf("police", "ambulance", "fire brigade", "marine guard", "mountain rescue", "manually initiated eCall", "automatically initiated eCall")
 
     private fun span(seconds: Long): String = when {
         seconds % 3600 == 0L -> "${seconds / 3600} h"

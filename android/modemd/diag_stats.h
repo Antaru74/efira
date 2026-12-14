@@ -183,15 +183,18 @@ static const struct { int blocks; double mhz; } LTE_WIDTHS[6] = { { 6, 1.4 }, { 
 static const int TM_OF_SCHEME[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 9, 9, 9, 9 };
 
 /* The phone's channel reports: the window's mean CQI per codeword, the last precoding matrix and rank; without a
- * report in the window, the last one for a few seconds. */
+ * report in the window, the last one for a few seconds. A CQI of 0 is no level to average with the others (a carrier
+ * reports it until it has measured), so it is the window's value only when no report said anything else. */
 static void put_lte_csf(struct out *o, const struct lte_carrier *c, long now) {
     const struct lte_win *w = &c->win;
     struct csf last = { { -1, -1 }, -1, -1 };
     if (fresh(c->csf_at, now, CSF_HOLD_MS)) last = c->csf;
+    int reported = w->cqi[0].n || w->cqi_out[0];
     for (int cw = 0; cw < 2; cw++) {
         /* the last report's CQI only while the window lacks the first codeword's: the two go together */
         if (w->cqi[cw].n) put(o, ",\"cqi%d\":%.1f", cw, w->cqi[cw].sum / w->cqi[cw].n);
-        else if (!w->cqi[0].n && last.cqi[cw] >= 0) put(o, ",\"cqi%d\":%d", cw, last.cqi[cw]);
+        else if (w->cqi_out[cw]) put(o, ",\"cqi%d\":0.0", cw);
+        else if (!reported && last.cqi[cw] >= 0) put(o, ",\"cqi%d\":%d", cw, last.cqi[cw]);
     }
     if (w->has_pmi || last.pmi >= 0) put(o, ",\"pmi\":%d", w->has_pmi ? w->pmi : last.pmi);
     if (w->has_ri || last.ri >= 0) put(o, ",\"ri\":%d", w->has_ri ? w->ri : last.ri);

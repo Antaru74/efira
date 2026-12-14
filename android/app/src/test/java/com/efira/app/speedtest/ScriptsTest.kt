@@ -211,6 +211,29 @@ class ScriptsTest {
     }
 
     @Test
+    fun pingTrafficCountsTowardsTheDataLimit() {
+        // On the wire: IP header (IPv4 20, IPv6 40) + ICMP header 8 + payload; the reply as much again.
+        assertEquals(84L, IcmpPing.wireBytes(v6 = false, icmp = IcmpPing.echo(v6 = false, seq = 1, size = 56).size))
+        assertEquals(104L, IcmpPing.wireBytes(v6 = true, icmp = IcmpPing.echo(v6 = true, seq = 1, size = 56).size))
+        assertEquals(28L, IcmpPing.wireBytes(v6 = false, icmp = IcmpPing.echo(v6 = false, seq = 1, size = 0).size))
+        // The default step (10 echoes of 56 bytes) moves 1,680 bytes: not written out as 0.0 MB.
+        val small = ScriptStep.new(StepKind.PING, null)
+        assertTrue(small.count * 2 * IcmpPing.wireBytes(v6 = false, icmp = 8 + small.size) < StepResult.SHOWN_BYTES)
+        // The editor's largest step: 10,000 echoes of 65,000 bytes, about 1.3 GB both ways per repetition.
+        val step = ScriptStep(StepKind.PING, host = "8.8.8.8", count = 1_000_000, size = 1_000_000).sane()
+        assertEquals(ScriptStep.MAX_PINGS, step.count)
+        assertEquals(65_000, step.size)
+        val roundTrip = 2 * IcmpPing.wireBytes(v6 = false, icmp = IcmpPing.echo(v6 = false, seq = 1, size = step.size).size)
+        assertEquals(1_300_560_000L, step.count * roundTrip)
+        // A 5 MB limit ends the run at the 39th round trip (5,072,184 bytes); with no limit nothing does.
+        val limited = Script("p1", "Ping", listOf(step), limitMb = 5)
+        assertEquals(5_000_000L, limited.limitBytes)
+        assertEquals(39, (1..step.count).first { limited.overLimit(it * roundTrip) })
+        assertFalse(limited.overLimit(38 * roundTrip))
+        assertFalse(limited.copy(limitMb = 0).overLimit(step.count * roundTrip))
+    }
+
+    @Test
     fun iperfNumbersItsStreamsAsIperf3Does() {
         assertEquals(listOf(1, 3, 4, 5), (0 until 4).map(Iperf3::streamId))
         val cookie = Iperf3.cookie()

@@ -148,7 +148,8 @@ class QualcommSource(
         val card = qmiRead(ModemInfoReads.card(slot))
         val files = ModemInfoReads.simFiles + ModemInfoReads.fiveGsFiles
         val usim = qmiRead(ModemInfoReads.simFiles.map { ModemInfoReads.readUsim(slot, it) } + ModemInfoReads.fiveGsFiles.map { ModemInfoReads.readUsim(slot, it, listOf(ModemInfoReads.DF_5GS)) })
-        val sim = SimFiles.of(card, files.zip(usim).toMap())
+        val ecc = qmiRead(ModemInfoReads.readUsimRecords(slot, ModemInfoReads.EF_ECC, ModemInfoReads.ECC_RECORDS))
+        val sim = SimFiles.of(card, files.zip(usim).toMap(), ecc)
         // Where the card conceals the identity itself, it is asked for a SUCI to learn the scheme it uses.
         val usimAid = sim?.apps?.firstOrNull { it.kind == "USIM" }?.aid
         val withSuci = if (sim?.suci == Suci.BY_SIM && usimAid != null) sim.copy(cardSuci = runCatching { cardSuci(slot, usimAid) }.getOrNull()) else sim
@@ -471,14 +472,14 @@ class QualcommSource(
 
     /**
      * Restarts only the modem (MPSS): syncs EFS, goes offline and injects an error over DIAG, so the kernel restarts
-     * the crashed modem (subsystem restart). Only when the restart level is RELATED; on SYSTEM the whole phone would go
-     * down. On an X52: about 45 s without service (Wi-Fi drops briefly), the phone and helpers stay up, the SIM
-     * returns by itself; DMS offline + reset rebooted the whole phone instead. Waits until the modem answers over QMI
-     * again, then toggles the radio once. Null on success, else the error.
+     * the crashed modem (subsystem restart). Only where the kernel says it restarts the modem alone
+     * ([ModemRestartLevel]); otherwise the whole phone could go down. On an X52: about 45 s without service (Wi-Fi
+     * drops briefly), the phone and helpers stay up, the SIM returns by itself; DMS offline + reset rebooted the whole
+     * phone instead. Waits until the modem answers over QMI again, then toggles the radio once. Null on success, else
+     * the error.
      */
     fun restartModem(): String? = synchronized(controlLock) {
-        val level = restartLevel()
-        if (level != null && !level.equals("RELATED", ignoreCase = true)) return "the modem's restart level is $level: the whole phone would restart"
+        restartRefusal()?.let { return it }
         diag.ensure()
         val reply = diag.request(JSONObject().put("cmd", "modem_restart"))
         if (!reply.optBoolean("ok")) return reply.optString("error", "the modem refused the restart")
@@ -509,11 +510,8 @@ class QualcommSource(
         "the modem did not answer within ${RESTART_WAIT_MS / 1000} s"
     }
 
-    /** The modem's subsystem restart level (RELATED, SYSTEM); null if the kernel doesn't expose it. */
-    private fun restartLevel(): String? {
-        val out = RootShell.run("for d in /sys/bus/msm_subsys/devices/*; do [ \"$(cat \$d/name 2>/dev/null)\" = modem ] && cat \$d/restart_level; done 2>/dev/null")?.out
-        return out?.lines()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() }
-    }
+    /** Why the kernel would not restart the modem alone ([ModemRestartLevel]); null when it would. */
+    fun restartRefusal(): String? = ModemRestartLevel.refusal(RootShell.run(ModemRestartLevel.PROBE)?.takeIf { it.code == 0 }?.out)
 
     /** The helper's ID of the running network scan; 0 when none. */
     private var scan = 0
@@ -998,7 +996,7 @@ class QualcommSource(
 
     private companion object {
         /** modemd/efira-diagd.c HELPER_VERSION, bumped on every change; a running helper with another is replaced. */
-        const val DIAG_HELPER_VERSION = "efira-84"
+        const val DIAG_HELPER_VERSION = "efira-85"
 
         /** Max bytes the helper reads from a file in one reply, and takes in one request (modemd/diag_efs.h). */
         const val READ_PIECE = 65_536
@@ -1011,7 +1009,7 @@ class QualcommSource(
         const val DROPS_NEAR_MS = 30_000L
 
         /** modemd/efira-qmid.c VERSION, bumped the same way. */
-        const val QMI_HELPER_VERSION = "5"
+        const val QMI_HELPER_VERSION = "6"
 
         val ROUND = QmiReads.ROUND.map { QmiRequest(it.toInt(16)) }
 

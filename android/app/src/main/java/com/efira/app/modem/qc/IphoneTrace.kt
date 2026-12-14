@@ -108,7 +108,7 @@ object IphoneTrace {
             events += fixes.filter { it.at in first + 1..last }
         }
         events.sortWith(compareBy<Event>({ it.at }, { it.order }))
-        val session = ModemSession.live(file, meta, processor)
+        val session = ModemSession.live(file, meta, processor, com.efira.app.modem.sec.SdmState())
         var readings = 0
         try {
             val signals = ArrayList<QcLogRaw>()

@@ -39,7 +39,6 @@ import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
@@ -75,6 +74,7 @@ import java.util.Locale
 import kotlin.coroutines.resume
 import kotlin.math.ceil
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -90,10 +90,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The app's own screenshots ([ShutterButton]). The pages (modem page, map, Settings) are recorded ([shotSource]) in the
- * frame after the tap and rendered off screen, without the floating bar, the shutter and the system bar insets, so
- * nothing on screen blinks. Identities hidden only in screenshots ([HiddenIds.inScreenshots]) get
- * the same bars as in Android's ([ScreenshotCover]). Saved at once to Pictures › Efira ([ShotStore]); with full page
- * by default, a longer page is captured ([fullPage]) as soon as the shot lands, under a [still] of the screen.
+ * frame after the tap and rendered off screen, without the floating bar, the shutter and the system bar insets. Content
+ * drawn otherwise in a shot ([shotHidden]) changes for one frame ([asShot]) under a [still] of the screen as it was, so
+ * nothing on screen blinks or moves. Identities hidden only in screenshots ([HiddenIds.inScreenshots]) get the same
+ * bars as in Android's ([ScreenshotCover]). Saved at once to Pictures › Efira ([ShotStore]); with full page by default,
+ * a longer page is captured ([fullPage]) as soon as the shot lands, under the still.
  */
 @Stable
 class Shutter internal constructor(private val context: Context, private val scope: CoroutineScope, internal val settings: Settings) {
@@ -119,15 +120,40 @@ class Shutter internal constructor(private val context: Context, private val sco
     /** Whether the pages look dark (a light map in a dark theme), for the caption; null: theme. */
     var pagesDark: (() -> Boolean)? = null
 
-    /** The shot pages, drawn over the live ones during an automatic full-page capture ([ShotLayer]). */
+    /**
+     * The pages as they were before the shot's frame, drawn over the live ones while they draw as in a shot and during
+     * an automatic full-page capture ([ShotSourceNode]).
+     */
     internal var still by mutableStateOf<ImageBitmap?>(null)
         private set
 
     /** Opacity of [still]. */
     internal val stillShown = Animatable(1f)
 
-    /** Hides [shotHidden] content: 1 from the shot's frame until the shot leaves or the full page is captured. */
-    internal val hide = Animatable(0f)
+    /** True while the floating bar blurs [still] ([stillGlass]): only during a full-page capture. */
+    internal var stillUnderBar by mutableStateOf(false)
+        private set
+
+    /** True in the frame a shot is taken of: [shotHidden] content is left out. Read in layout and draw only. */
+    internal var asShot by mutableStateOf(false)
+        private set
+
+    /** With [asShot]: the pop-ups drawn as on screen, for the shot's version with them ([Shot.popups]). */
+    internal var popupsAsShown by mutableStateOf(false)
+        private set
+
+    /** Attached nodes drawn otherwise in a shot ([shotHidden]); without any, a shot is a single frame. */
+    internal var changing = 0
+
+    /** Moments of the replay bars on the pages ([ShotMomentSource]), the latest last. */
+    internal val moments = ArrayList<() -> ShotMoment?>()
+
+    /** Kinds of the pop-ups on the pages ([shotPopup]), one per bar. */
+    internal val popups = ArrayList<ShotPopup>()
+
+    /** Top of the pop-up column in the window and its height, px, as last laid out ([popupColumn]). */
+    internal var popupsTop = 0f
+    internal var popupsHeight = 0
 
     /** Number of shots taken; drives the shutter's squeeze. */
     internal var taken by mutableIntStateOf(0)
@@ -135,38 +161,61 @@ class Shutter internal constructor(private val context: Context, private val sco
 
     /** Takes the pages now. [top], [bottom]: system bar insets to leave out, px. [theme]: dark, for the caption. */
     fun take(top: Int, bottom: Int, theme: Boolean, activity: Activity?) {
-        if (busy || longTaking) return
+        if (busy || longTaking || stillUnderBar) return
         val dark = pagesDark?.invoke() ?: theme
         val node = source?.takeIf { it.isAttached } ?: return
         busy = true
         scope.launch {
-            // If a full page follows, it restores the hidden content when done.
+            // If a full page follows, it removes the still when done.
             var long = false
+            val frames = shotFrames(Density(context))
             try {
-                hide.snapTo(1f)
                 // No frame comes if the app went out of sight: no shot.
-                val layer = withTimeoutOrNull(RECORD_WAIT_MS) { node.record() } ?: return@launch
+                val shown = withTimeoutOrNull(RECORD_WAIT_MS) { node.record() } ?: return@launch
                 taken++
+                val density = context.resources.displayMetrics.density
+                val page: Bitmap
+                // The shot with the pop-ups as on screen, when the settings leave some out (Shot.popups).
+                var popupPage: Bitmap? = null
+                // The frame as shown, if the screen has no still yet.
+                var plainFrame: Bitmap? = null
+                if (changing > 0) {
+                    // The screen keeps this frame while the pages draw as in a shot.
+                    val first = withTimeoutOrNull(RECORD_WAIT_MS) { frames.read(shown) } ?: return@launch
+                    val copy = withContext(Dispatchers.Default) { first.copy(Bitmap.Config.ARGB_8888, false).also { it.prepareToDraw() } }
+                    showStill(copy.asImageBitmap())
+                    asShot = true
+                    page = takeFrame(node, frames, top, bottom, density) ?: return@launch
+                    if (popups.any { settings.hidesInShot(it) }) {
+                        popupsAsShown = true
+                        popupPage = takeFrame(node, frames, top, bottom, density)
+                        popupsAsShown = false
+                    }
+                } else {
+                    val drawn = withTimeoutOrNull(RECORD_WAIT_MS) { frames.read(shown) } ?: return@launch
+                    plainFrame = drawn
+                    page = withContext(Dispatchers.Default) { cut(drawn, top, bottom, covers(node), density) }
+                }
+                asShot = false
                 val origin = node.origin
-                val whole = layer.toImageBitmap()
-                val drawn = whole.asAndroidBitmap()
-                // Bars over visible identities, including those under the floating bar, which is not in the shot.
-                val bars = if (Build.VERSION.SDK_INT >= 31 && ScreenshotCover.supported && HiddenIds.inScreenshots && !HiddenIds.uncoverable) {
-                    ScreenshotCover.barsInWindow { node.holds(it) }.map { Bar(it.place.translate(-origin.x, -origin.y), it.color.toArgb()) }
-                } else emptyList()
+                // A replay bar left out: the caption names its moment.
+                val moment = if (settings.hidesInShot(ShotPopup.REPLAY)) moments.lastOrNull()?.invoke() else null
                 // The scrollable, if the page extends past the screen (enables full page).
                 val scroll = runCatching { node.pageScroll() }.onFailure { Log.w(TAG, "no page scroll", it) }.getOrNull()
                 // Or one that fits: trimmed, its full page is the screen without the blank below the content.
                 val fits = scroll == null && settings.screenshotTrim.value && runCatching { node.pageFits() }.onFailure { Log.w(TAG, "no page scroll", it) }.getOrDefault(false)
-                val density = context.resources.displayMetrics.density
-                val page = withContext(Dispatchers.Default) { cut(drawn, top, bottom, bars, density) }
                 val at = System.currentTimeMillis()
-                val strip = withContext(Dispatchers.Default) { ShotCaption.draw(context, page.width, dark, at).also { it.prepareToDraw() } }
+                val strip = withContext(Dispatchers.Default) { ShotCaption.draw(context, page.width, dark, at, moment).also { it.prepareToDraw() } }
                 val frame = Rect(origin.x, origin.y + top, origin.x + page.width, origin.y + top + page.height)
                 val shot = Shot(page.asImageBitmap(), frame, at, dark, top, bottom, scroll?.id)
                 shot.caption = strip.asImageBitmap()
                 shot.captioned = settings.screenshotCaption.value
+                popupPage?.let { shot.popupScreen = it.asImageBitmap() }
                 if (fits) shot.long = withContext(Dispatchers.Default) { footless(shot.screen, footMargin()) }
+                if (fits) shot.popupLong = shot.popupScreen?.let { withContext(Dispatchers.Default) { footless(it, footMargin()) } }
+                val wholePage = settings.screenshotFullPage.value && shot.scrollId != null
+                // The full page captures under a still of the screen as it is.
+                if (wholePage && plainFrame != null) showStill(withContext(Dispatchers.Default) { plainFrame.copy(Bitmap.Config.ARGB_8888, false).also { it.prepareToDraw() } }.asImageBitmap())
                 for (older in shots) older.leave()
                 shots += shot
                 // The flash covers the swap to the shot; softer in the dark.
@@ -178,9 +227,9 @@ class Shutter internal constructor(private val context: Context, private val sco
                     ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 0)
                 }
                 // Full page at once, so the gallery never gets the screen-only version.
-                if (settings.screenshotFullPage.value && shot.scrollId != null) {
+                if (wholePage) {
                     long = true
-                    startLong(shot, whole)
+                    startLong(shot, auto = true)
                 } else if (shot.long != null) fullOnLanding(shot)
                 else write(shot)
             } catch (stopped: CancellationException) {
@@ -189,10 +238,55 @@ class Shutter internal constructor(private val context: Context, private val sco
                 Log.e(TAG, "no screenshot", failure)
                 Toast.makeText(context, R.string.shot_failed, Toast.LENGTH_SHORT).show()
             } finally {
+                frames.close()
+                asShot = false
+                popupsAsShown = false
                 busy = false
-                if (!long) scope.launch { hide.animateTo(0f, tween(HIDE_BACK_MS, delayMillis = HIDE_HOLD_MS)) }
+                // Under the landing shot, whose screen shows the same pages.
+                if (!long) scope.launch { dropStill() }
             }
         }
+    }
+
+    /**
+     * The pages as the next frame draws them, without the system bar strips [top] and [bottom], with bars over the
+     * identities in that frame's layout; null if no frame comes.
+     */
+    private suspend fun takeFrame(node: ShotSourceNode, frames: ShotFrames, top: Int, bottom: Int, density: Float): Bitmap? {
+        val layer = withTimeoutOrNull(RECORD_WAIT_MS) { node.record() } ?: return null
+        // Read at once: nested layers may draw again in the next frames.
+        val drawn = withTimeoutOrNull(RECORD_WAIT_MS) { frames.read(layer) } ?: return null
+        val bars = covers(node)
+        return withContext(Dispatchers.Default) { cut(drawn, top, bottom, bars, density) }
+    }
+
+    /** Bars over visible identities, including those under the floating bar, which is not in the shot. */
+    private fun covers(node: ShotSourceNode): List<Bar> {
+        if (Build.VERSION.SDK_INT < 31 || !ScreenshotCover.supported || !HiddenIds.inScreenshots || HiddenIds.uncoverable) return emptyList()
+        val origin = node.origin
+        return ScreenshotCover.barsInWindow { node.holds(it) }.map { Bar(it.place.translate(-origin.x, -origin.y), it.color.toArgb()) }
+    }
+
+    /** Shows the [shot] with or without the pop-ups the settings leave out, and rewrites it; only this shot. */
+    internal fun popups(shot: Shot, on: Boolean) {
+        shot.popups = on
+        shot.rows = null
+        write(shot)
+    }
+
+    /** Shows [picture] over the live pages, at once. */
+    private suspend fun showStill(picture: ImageBitmap) {
+        stillShown.snapTo(1f)
+        still = picture
+    }
+
+    /** Fades the still out, once the pages draw as on screen again. */
+    private suspend fun dropStill() {
+        if (still == null) return
+        withFrameNanos {}
+        stillShown.animateTo(0f, tween(STILL_OUT_MS))
+        still = null
+        stillUnderBar = false
     }
 
     /** Toggles full page vs screen; the full page is captured the first time, under the preview ([wholePage]). */
@@ -209,7 +303,7 @@ class Shutter internal constructor(private val context: Context, private val sco
             return
         }
         if (shot.taking || shot.scrollId == null || busy || longTaking) return
-        startLong(shot, null)
+        startLong(shot, auto = false)
     }
 
     /** Switches a page that fits to its trimmed full page ([footless]) once the shot has landed, then saves. */
@@ -224,14 +318,13 @@ class Shutter internal constructor(private val context: Context, private val sco
         }
     }
 
-    /** Captures the full page, then saves the shot. [over]: the still to show during an automatic capture. */
-    private fun startLong(shot: Shot, over: ImageBitmap?) {
+    /** Captures the full page, then saves the shot. [auto]: right after the shot, under the [still] it has set. */
+    private fun startLong(shot: Shot, auto: Boolean) {
         shot.taking = true
+        if (auto) stillUnderBar = true
         shot.longJob = scope.launch {
             try {
-                if (over != null) {
-                    stillShown.snapTo(1f)
-                    still = over
+                if (auto) {
                     // Let the shot land first, so the capture doesn't make the landing stutter.
                     withTimeoutOrNull(LAND_WAIT_MS) { snapshotFlow { shot.landed }.first { it } }
                 }
@@ -245,14 +338,8 @@ class Shutter internal constructor(private val context: Context, private val sco
             } finally {
                 shot.taking = false
                 if (!shot.deleted) write(shot)
-                if (over != null) {
-                    // Page back in place: fade the still out and restore hidden content.
-                    scope.launch {
-                        launch { hide.animateTo(0f, tween(HIDE_BACK_MS)) }
-                        stillShown.animateTo(0f, tween(STILL_OUT_MS))
-                        still = null
-                    }
-                }
+                // Page back in place: fade the still out.
+                if (auto) scope.launch { dropStill() }
             }
         }
     }
@@ -273,10 +360,18 @@ class Shutter internal constructor(private val context: Context, private val sco
             val scroll = node.pageScroll(shot.scrollId) ?: error(context.getString(R.string.shot_long_gone))
             val margin = footMargin().takeIf { settings.screenshotTrim.value }
             val covered = with(Density(context)) { COVERED_TOP.roundToPx() }
-            return wholePage(scroll, node.origin, shot.top, shot.bottom, node.height, MOST_PX, margin, covered) {
+            val grab: suspend () -> Bitmap = {
                 val layer = withTimeoutOrNull(RECORD_WAIT_MS) { node.record() } ?: error("no frame of the pages")
                 withTimeoutOrNull(RECORD_WAIT_MS) { frames.read(layer) } ?: error("no frame of the pages read")
             }
+            // The page ends with the pop-ups the shot keeps, and, if the settings leave some out, a second time with
+            // all of them (Shot.popups): the last frame again, drawn as in a shot.
+            val kept = if (popups.none { !settings.hidesInShot(it) }) null else suspend { popupFrame(node, grab, all = false) }
+            val all = if (shot.popupScreen == null || popups.none { settings.hidesInShot(it) }) null else suspend { popupFrame(node, grab, all = true) }
+            val page = wholePage(scroll, node.origin, shot.top, shot.bottom, node.height, MOST_PX, margin, covered, kept, all, grab)
+            // Without pop-ups on the pages now, both versions are the same page.
+            if (shot.popupScreen != null) shot.popupLong = page.popups ?: page.plain
+            return page.plain
         } finally {
             frames.close()
             longTaking = false
@@ -284,6 +379,20 @@ class Shutter internal constructor(private val context: Context, private val sco
     }
 
     private fun footMargin(): Int = with(Density(context)) { FOOT_MARGIN.roundToPx() }
+
+    /** The pages' next frame drawn as in a shot, with the pop-ups kept or [all] of them, and where they are in it. */
+    private suspend fun popupFrame(node: ShotSourceNode, grab: suspend () -> Bitmap, all: Boolean): PopupFrame {
+        asShot = true
+        popupsAsShown = all
+        try {
+            val frame = grab()
+            val top = if (popupsHeight > 0) (popupsTop - node.origin.y).roundToInt() else frame.height
+            return PopupFrame(frame, top, if (popupsHeight > 0) top + popupsHeight + footMargin() else top)
+        } finally {
+            asShot = false
+            popupsAsShown = false
+        }
+    }
 
     /** Saves the shot as it is now to the gallery and the share file. */
     internal fun write(shot: Shot) {
@@ -316,8 +425,7 @@ class Shutter internal constructor(private val context: Context, private val sco
         val png = withContext(Dispatchers.Default) {
             val whole = shot.whole(look)
             // Recycle at once unless it is the screen or a tile: it may be large.
-            val kept = (shot.long?.tiles.orEmpty() + shot.screen).any { it.asAndroidBitmap() === whole }
-            png(whole).also { if (!kept) whole.recycle() }
+            png(whole).also { if (!shot.owns(whole)) whole.recycle() }
         }
         withContext(Dispatchers.IO) {
             val file = File(File(context.cacheDir, "share").apply { mkdirs() }, "${shot.name}.png")
@@ -424,9 +532,6 @@ class Shutter internal constructor(private val context: Context, private val sco
          * rounded foot reaches 14 dp over the modem pages, underPanel).
          */
         val COVERED_TOP = 24.dp
-        /** [shotHidden] content stays hidden while the shot leaves, then fades back. */
-        const val HIDE_HOLD_MS = 240
-        const val HIDE_BACK_MS = 320
         /** Fade-out of the still. */
         const val STILL_OUT_MS = 240
         /** Longest an automatic full page waits for the shot to land ([Shot.landed]). */
@@ -450,11 +555,48 @@ val LocalLongShot = compositionLocalOf { false }
 /** The shutter of the pages below ([ShotSource]), for content kept out of its shots ([shotHidden]). */
 internal val LocalShutter = staticCompositionLocalOf<Shutter?> { null }
 
-/** Keeps content (the pager dots) out of the app's own shots, faded by [Shutter.hide]. */
+/** Keeps content (the pager dots) out of the app's own shots: not drawn in the shot's frame ([Shutter.asShot]). */
 @Composable
 fun shotHidden(): Modifier {
     val shutter = LocalShutter.current ?: return Modifier
-    return Modifier.graphicsLayer { alpha = 1f - shutter.hide.value }
+    return ShotHiddenElement(shutter)
+}
+
+private data class ShotHiddenElement(val shutter: Shutter) : ModifierNodeElement<ShotHiddenNode>() {
+    override fun create() = ShotHiddenNode(shutter)
+
+    override fun update(node: ShotHiddenNode) {
+        node.swap(shutter)
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "shotHidden"
+    }
+}
+
+/** Counted in [Shutter.changing] while attached, so a shot takes the extra frame. */
+private class ShotHiddenNode(var shutter: Shutter) : Modifier.Node(), DrawModifierNode {
+    override fun onAttach() {
+        shutter.changing++
+    }
+
+    override fun onDetach() {
+        shutter.changing--
+    }
+
+    fun swap(to: Shutter) {
+        if (to === shutter) return
+        if (isAttached) {
+            shutter.changing--
+            to.changing++
+        }
+        shutter = to
+        invalidateDraw()
+    }
+
+    override fun ContentDrawScope.draw() {
+        if (!shutter.asShot) drawContent()
+    }
 }
 
 /**
@@ -465,7 +607,7 @@ fun shotHidden(): Modifier {
 fun stillGlass(shutter: Shutter, glass: GlassState): GlassState {
     val layer = rememberGraphicsLayer()
     val density = LocalDensity.current
-    val still = shutter.still ?: return glass
+    val still = shutter.still?.takeIf { shutter.stillUnderBar } ?: return glass
     return remember(still, glass) {
         GlassState().also { state ->
             val size = IntSize(still.width, still.height)
@@ -545,8 +687,8 @@ internal enum class Place {
     DELETED,
 }
 
-/** How a shot is written: with or without caption, full page or screen, and the full page's kept rows. */
-internal data class Look(val captioned: Boolean, val full: Boolean, val rows: Rows?)
+/** How a shot is written: with or without caption, full page or screen, the full page's kept rows, and pop-ups. */
+internal data class Look(val captioned: Boolean, val full: Boolean, val rows: Rows?, val popups: Boolean)
 
 /** Rows of a full page kept by cropping: [top] inclusive to [bottom] exclusive, in its px. */
 internal data class Rows(val top: Int, val bottom: Int) {
@@ -568,7 +710,7 @@ internal class LongPage(val tiles: List<ImageBitmap>, val height: Int, val above
  */
 @Stable
 internal class Shot(
-    val screen: ImageBitmap,
+    private val plain: ImageBitmap,
     val frame: Rect,
     val at: Long,
     val dark: Boolean,
@@ -582,8 +724,30 @@ internal class Shot(
     var caption by mutableStateOf<ImageBitmap?>(null)
     var captioned by mutableStateOf(false)
 
+    /** The pages with the pop-ups as on screen, when the settings left some out; null otherwise. */
+    var popupScreen: ImageBitmap? = null
+
+    /** Its full page: the screen without its blank foot ([footless]), or the whole page ending with all the pop-ups. */
+    var popupLong by mutableStateOf<LongPage?>(null)
+
+    /** True while the pop-ups are shown ([popupScreen], [popupLong]). */
+    var popups by mutableStateOf(false)
+
+    /** The pages as shown and written: with the pop-ups or without. */
+    val screen: ImageBitmap get() = if (popups) popupScreen ?: plain else plain
+
+    private var plainLong by mutableStateOf<LongPage?>(null)
+
+    /** The version not shown ([popups] the other way), fading out after a switch. */
+    val otherScreen: ImageBitmap get() = if (popups) plain else popupScreen ?: plain
+    val otherLong: LongPage? get() = if (popups || popupScreen == null) plainLong else popupLong
+
     /** The full page, once captured; shown and written while [full]. */
-    var long by mutableStateOf<LongPage?>(null)
+    var long: LongPage?
+        get() = if (popups && popupScreen != null) popupLong else plainLong
+        set(value) {
+            plainLong = value
+        }
     var full by mutableStateOf(false)
 
     var taking by mutableStateOf(false)
@@ -609,7 +773,17 @@ internal class Shot(
     /** True when the full page is what is shown and written. */
     val showsFull: Boolean get() = full && long != null
 
-    val look: Look get() = Look(captioned, showsFull, rows?.takeIf { showsFull })
+    /**
+     * Whether the pop-ups can be shown: some were left out, and a full page shown has a version with them (one that fits
+     * the screen falls back to the screen).
+     */
+    val popupsOffered: Boolean get() = popupScreen != null && (!showsFull || popupLong != null || scrollId == null)
+
+    val look: Look get() = Look(captioned, showsFull, rows?.takeIf { showsFull }, popups && popupsOffered)
+
+    /** Whether [bitmap] is one of the shot's own pictures, kept while the shot is. */
+    fun owns(bitmap: Bitmap): Boolean =
+        (listOfNotNull(plain, popupScreen) + plainLong?.tiles.orEmpty() + popupLong?.tiles.orEmpty()).any { it.asAndroidBitmap() === bitmap }
 
     /** First shown row of the page, and the row count. */
     val from: Int get() = if (showsFull) rows?.top ?: 0 else 0

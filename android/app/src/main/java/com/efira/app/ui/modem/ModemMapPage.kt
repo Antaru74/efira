@@ -170,13 +170,18 @@ internal fun ModemMapPage(
     val values by settings.modemMapValues.state.collectAsStateWithLifecycle()
     val speedDown by settings.modemMapSpeedDown.state.collectAsStateWithLifecycle()
     val speedUp by settings.modemMapSpeedUp.state.collectAsStateWithLifecycle()
+    // A track coloured by a rate labels it as that direction's speed.
+    val rated = metric == TrackMetric.DOWN || metric == TrackMetric.UP
     val labelParts = com.efira.app.map.TrackLabelLayers.Parts(
-        unit = if (values && metric != TrackMetric.CELL) metricUnit(metric, Rat.LTE).orEmpty() else null,
-        down = speedDown, up = speedUp, cells = values && metric == TrackMetric.CELL,
+        unit = if (values && metric != TrackMetric.CELL && !rated) metricUnit(metric, Rat.LTE).orEmpty() else null,
+        down = speedDown || (values && metric == TrackMetric.DOWN), up = speedUp || (values && metric == TrackMetric.UP),
+        cells = values && metric == TrackMetric.CELL,
     )
     LaunchedEffect(labelParts) { engine.setModemLabelParts(labelParts) }
     val labelled = labelParts.any
     val valued = labelParts.unit != null
+    val labelDown = labelParts.down
+    val labelUp = labelParts.up
     // Car mode's SIM order wins: its first SIM's track is the main one, the second goes beside it.
     val carSlots = car?.slots.orEmpty()
     val slot = carSlots.firstOrNull() ?: sim?.sim?.slot ?: simPicked
@@ -208,7 +213,8 @@ internal fun ModemMapPage(
     var trackSlot by remember { mutableStateOf<Int?>(null) }
     // Cell names per SIM, kept for the session so switching SIMs back doesn't unpack the log again.
     val namings = remember(session) { HashMap<Int, CellNaming>() }
-    LaunchedEffect(session, slot, slot2, metric, legends, legends2, nsaLeg, noData, live, labelled, valued) {
+    LaunchedEffect(engine, live) { engine.setModemLabelFade(!live) }
+    LaunchedEffect(session, slot, slot2, metric, legends, legends2, nsaLeg, noData, live, labelled, valued, labelDown, labelUp) {
         val shown = session
         if (shown == null) {
             track = ModemTrackView.NONE
@@ -234,7 +240,7 @@ internal fun ModemMapPage(
                     legends.of(key).color(value, betterUp = !key.level.worseUp).toArgb()
                 }, noData, nsaLeg)
                 val number: ((com.efira.app.modem.Sample) -> Double?)? = if (valued) { sample -> ModemTrack.valueOf(sample, metric, nsaLeg)?.first } else null
-                Triple(built, samples, if (labelled) com.efira.app.map.TrackLabels.geoJson(places, samples, number) else MapEngine.EMPTY)
+                Triple(built, samples, if (labelled) com.efira.app.map.TrackLabels.geoJson(places, samples, number, labelDown, labelUp) else MapEngine.EMPTY)
             }
             // Two SIMs in Car mode: offset each track to its side of the road, enough to part the dots at this zoom.
             val zoom = engine.zoom
@@ -845,12 +851,13 @@ internal fun ModemMapPage(
                 }
             }
 
+            val inShot = com.efira.app.ui.shot.inShotFrame()
             Column(
                 Modifier
                     .align(Alignment.BottomCenter)
                     .padding(horizontal = 12.dp)
                     .padding(bottom = overBar)
-                    .onSizeChanged { barsHeight = it.height },
+                    .onSizeChanged { if (!inShot()) barsHeight = it.height },
             ) {
                 // Indoor's bar takes its room at once, so the plan is fitted above it from the first frame.
                 val barOf = indoorUi ?: lastIndoorUi[0]
@@ -1151,6 +1158,10 @@ internal fun TrackLegend(
                     } else {
                         val legend = legends.of(LegendKey.of(levelOf(metric), rat))
                         for (index in legend.colors.indices) LegendRow(legend.colors[index], rangeText(legend, index))
+                        // A rate's track is mostly grey between tests: say what grey means.
+                        if (metric == TrackMetric.DOWN || metric == TrackMetric.UP) {
+                            LegendRow(colors.mutedForeground.copy(alpha = 1f), stringResource(R.string.modem_map_idle))
+                        }
                     }
                     if (handovers) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Box(Modifier.width(12.dp), contentAlignment = Alignment.Center) {
@@ -1195,6 +1206,8 @@ internal fun levelOf(metric: TrackMetric): Level = when (metric) {
     TrackMetric.SINR -> Level.SINR
     TrackMetric.RSSI -> Level.RSSI
     TrackMetric.TX_POWER -> Level.TX_POWER
+    TrackMetric.DOWN -> Level.DOWN
+    TrackMetric.UP -> Level.UP
     TrackMetric.RSRP, TrackMetric.CELL -> Level.RSRP
 }
 

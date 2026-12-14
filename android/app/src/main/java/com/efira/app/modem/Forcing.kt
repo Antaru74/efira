@@ -93,6 +93,8 @@ data class Forcing(
     val lteCellText: String? = null,
     /** The access path when it is not the app's own root path ("Shizuku · Android radio HAL"). */
     val via: String? = null,
+    /** [via] still reaches the modem's own settings, which it keeps like the app's root path does. */
+    val viaModemMenu: Boolean = false,
     /** EN-DC state where Android can switch it (without root); null otherwise. */
     val enDc: Boolean? = null,
     /** How the modem deviates from the forcing (camped outside a band lock…), as a sentence; null when it does not. */
@@ -126,6 +128,10 @@ data class Forcing(
     val wcdmaCells: List<CellLock>? = null,
     /** LTE carrier aggregation state where the modem has a switch for it (MediaTek); null otherwise. */
     val aggregation: Boolean? = null,
+    /** Android's band mode page is there and helps (a Qualcomm radio without root): its «Automatic» gives back 2G and 3G. */
+    val androidBandMenu: Boolean = false,
+    /** Said in the 2G and 3G band editors: such a lock may not be taken back fully on this path; else null. */
+    val legacyBandsNote: String? = null,
 ) {
     val modeForced: Boolean get() = nrModeForced ?: (nrMode != NrMode.BOTH)
 

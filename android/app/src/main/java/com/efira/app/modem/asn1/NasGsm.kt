@@ -518,7 +518,7 @@ internal object NasGsm {
     private val mbmsContextStatus = Element("mbmsContextStatus", Form.TLV)
     private val receiveNpduNumbers = Element("listOfReceiveNpduNumbers", Form.TLV)
     private val equivalentPlmns = Element("equivalentPlmns", Form.TLV, show = NasLte::plmnList)
-    private val emergencyNumbers = Element("emergencyNumberList", Form.TLV)
+    private val emergencyNumbers = Element("emergencyNumberList", Form.TLV, show = NasLte::emergencyNumbers)
     private val deviceProperties = Element("deviceProperties", Form.HALF)
     private val additionalUpdateParameters = Element("additionalUpdateParameters", Form.HALF)
     private val msNetworkFeatureSupport = Element("msNetworkFeatureSupport", Form.HALF)
@@ -846,7 +846,7 @@ internal object NasGsm {
             emptyList(),
             mapOf(0xD to repeatIndicator, 0x04 to bearerCapability, 0x08 to causeLater, 0x15 to callControlCapabilities, 0x2D to streamIdentifier, 0x40 to supportedCodecs),
         ),
-        0x0E to Message(emptyList(), mapOf(0x04 to bearerCapability, 0x2D to streamIdentifier, 0x40 to supportedCodecs, 0x2E to Element("emergencyCategory", Form.TLV))),
+        0x0E to Message(emptyList(), mapOf(0x04 to bearerCapability, 0x2D to streamIdentifier, 0x40 to supportedCodecs, 0x2E to Element("emergencyCategory", Form.TLV, show = NasLte::emergencyCategory))),
         0x0F to NOTHING,
         0x18 to NOTHING,
         0x19 to NOTHING,

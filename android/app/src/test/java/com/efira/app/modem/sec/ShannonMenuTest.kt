@@ -7,7 +7,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
-/** The engineering menu's screens as a Shannon modem draws them (lines as read off a Pixel 9). */
+/** The engineering menu's screens as a Shannon modem draws them (lines as read off an Exynos 5400). */
 class ShannonMenuTest {
     @Test
     fun linesAreReadByTheirNamesAndMarks() {
@@ -31,6 +31,54 @@ class ShannonMenuTest {
         assertEquals("[SIM1] Network Setting", screen.title)
         assertEquals(3, screen.item("multi band selection")?.number)
         assertNull(screen.item("Band"))
+    }
+
+    /** The same menu over the modem's diagnostic port, keys in brackets (lines as read off an Exynos 5400). */
+    @Test
+    fun linesOverTheDiagnosticPortAreReadTheSameWay() {
+        assertEquals("SIM 1", EngLine(3, "[1]SIM 1").label)
+        assertEquals(false, EngLine(3, "[1]SIM 1").checked)
+        assertEquals("LTE Cell Forbid", EngLine(11, "[A]LTE Cell Forbid").label)
+        val ticked = EngLine(6, "[2]NR SA [*]")
+        assertEquals("NR SA", ticked.label)
+        assertEquals(true, ticked.checked)
+        assertEquals(false, EngLine(11, "[7]NB LTE [ ]").checked)
+        assertEquals("Reset(default NR NV)", EngLine(4, "[1]Reset(default NR NV)").label)
+        // A title, a value, a lock form's band line (no key, only its mark).
+        assertNull(EngLine(1, "[SIM1] Network Setting").checked)
+        assertNull(EngLine(2, "NR: SA+NSA(0x11)").checked)
+        assertEquals(false, EngLine(15, "LTE 20 [ ]").checked)
+        assertEquals("LTE 20", EngLine(15, "LTE 20 [ ]").label)
+        // Only a line with a key can be picked over the port.
+        assertEquals(false, EngLine(15, "LTE 20 [ ]").keyed)
+        assertEquals(true, EngLine(17, "[D]NR_28[*]").keyed)
+        assertEquals("NR_28", EngLine(17, "[D]NR_28[*]").label)
+        assertEquals(true, EngLine(3, "1)SIM 1").keyed)
+
+        val sims = EngScreen(listOf(EngLine(1, "Select SIM"), EngLine(2, "============================="), EngLine(3, "[1]SIM 1"), EngLine(5, "[2]SIM 2")), -1, false)
+        assertEquals(5, sims.lines.firstOrNull { it.label.equals("SIM 2", ignoreCase = true) }?.number)
+        val modes = EngScreen(listOf(EngLine(1, "[SIM1] NR MODE SETTING"), EngLine(5, "[2]Disable"), EngLine(19, "[C]Disable")), -1, false)
+        assertEquals(5, modes.item("Disable")?.number)
+
+        val bands = listOf(
+            "[SIM1] Multi Band Selection", "Manual Mode : OFF", "Default Setting:", "  SA :  1  2  3  5  7  8  12", "  14  20  25  26  28  29  30",
+            "  NSA :  3  28  78", "  LTE :  1  3  7  8  20", "  WCDMA :  I_2100  VIII_900", "  GSM :  850  900  1800", "  1900",
+        )
+        val lists = ShannonForcing.parseLists(bands)
+        assertEquals(setOf(1, 2, 3, 5, 7, 8, 12, 14, 20, 25, 26, 28, 29, 30), lists[BandFamily.NR_SA])
+        assertEquals(setOf(3, 28, 78), lists[BandFamily.NR_NSA])
+        assertEquals(setOf(1, 3, 7, 8, 20), lists[BandFamily.LTE])
+        assertEquals(setOf(1, 8), lists[BandFamily.WCDMA])
+        assertEquals(setOf(850, 900, 1800, 1900), lists[BandFamily.GSM])
+    }
+
+    /** A lock noted from one kind of record is not compared with another (the menu switched to the diagnostic port). */
+    @Test
+    fun lockSignaturesKnowTheirRecord() {
+        assertEquals(1, ShannonForcing.recordKind("0/255/-1/-1|"))
+        assertEquals(2, ShannonForcing.recordKind("nv 0/3/65535/6300|"))
+        assertEquals(0, ShannonForcing.recordKind("-|156510"))
+        assertEquals(0, ShannonForcing.recordKind("-|"))
     }
 
     /** The lock records as the vendor RIL gave them on the Pixel 9: a cell, a whole channel, and no lock. */

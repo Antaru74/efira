@@ -5,6 +5,7 @@ import com.efira.app.modem.CellRole
 import com.efira.app.modem.PlmnNames
 import com.efira.app.modem.Reading
 import com.efira.app.modem.asn1.CapabilityCombos
+import com.efira.app.modem.asn1.CapabilityMessage
 import com.efira.app.modem.log.ModemSession
 import com.efira.app.modem.qc.CaComboSet
 import com.efira.app.modem.qc.L3Message
@@ -33,16 +34,40 @@ internal fun capabilityOrigin(session: ModemSession, slot: Int, at: Long): Capab
 private const val PLMN_AFTER_MS = 60_000L
 
 /**
- * A UE Capability Information's combinations as ComboShareSheet shares them: the lists, and where they went (without
- * [origin], this phone and an unknown network). Blocking: loads the network names.
+ * A UE Capability Information's combinations as ComboShareSheet shares them: the lists, where they went (without
+ * [origin], this phone and an unknown network), and the containers they come from as one message ([containersOf]
+ * gives each answer's). Blocking: loads the network names and decodes the answers.
  */
-internal fun capabilityShare(context: Context, app: String, message: L3Message, overview: CapabilityCombos.Overview, origin: CapabilityOrigin?): Pair<CaComboSet, ComboSource> {
+internal fun capabilityShare(
+    context: Context,
+    app: String,
+    message: L3Message,
+    overview: CapabilityCombos.Overview,
+    origin: CapabilityOrigin?,
+    containersOf: (L3Message) -> List<Pair<String, ByteArray>>,
+): Pair<CaComboSet, ComboSource> {
     val set = CaComboSet(overview.lte, overview.endc, overview.nrca, null, null, emptySet(), message.at, emptyList())
     val mcc = origin?.mcc
     val mnc = origin?.mnc
     val network = if (mcc == null || mnc == null) "" else PlmnNames.of(context).network(mcc, mnc)?.let { "$it ($mcc $mnc)" } ?: "$mcc $mnc"
     val asked = listOf(overview.requestedLte.joinToString(" ") { "B$it" }, overview.requestedNr.joinToString(" ") { "n$it" }).filter { it.isNotEmpty() }.joinToString(" ")
     val device = origin?.device ?: "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}"
-    val source = ComboSource(app, device, origin?.baseband.orEmpty(), message.at, message.name, sent = ComboSent(network, asked))
+    val from = if (overview.joined.isEmpty()) message.name else "${overview.joined.size + 1} × ${message.name}"
+    val source = ComboSource(app, device, origin?.baseband.orEmpty(), message.at, from, sent = ComboSent(network, asked, joinedMessage(message, overview, containersOf)))
     return set to source
+}
+
+/**
+ * The containers the overview shows as one UE Capability Information, in the RRC of [message] (LTE where NR has no
+ * value for a container's RAT), in the order they were sent; null if a container cannot be had.
+ */
+private fun joinedMessage(message: L3Message, overview: CapabilityCombos.Overview, containersOf: (L3Message) -> List<Pair<String, ByteArray>>): ByteArray? {
+    val own = containersOf(message).takeIf { it.isNotEmpty() } ?: return null
+    val taken = overview.joined.sortedBy { it.message.at }.map { joined ->
+        joined.message.at to containersOf(joined.message).filter { it.first in joined.rats }.takeIf { it.size == joined.rats.size }
+    }
+    if (taken.any { it.second == null }) return null
+    val all = (taken.mapNotNull { (at, containers) -> containers?.let { at to it } } + (message.at to own)).sortedBy { it.first }.flatMap { it.second }
+    val nr = message.layer == com.efira.app.modem.qc.L3Layer.NR_RRC
+    return (if (nr) CapabilityMessage.nr(all) else null) ?: CapabilityMessage.lte(all)
 }

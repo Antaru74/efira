@@ -10,6 +10,7 @@ import com.efira.app.modem.qc.QcLogRaw
 import com.efira.app.modem.qc.RachLog
 import com.efira.app.modem.sec.SdmDecode
 import com.efira.app.modem.sec.SdmRaw
+import com.efira.app.modem.sec.SdmState
 import com.efira.app.ui.modem.prachFormat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -18,12 +19,15 @@ import org.junit.Test
 
 /** NR random access on Shannon: Pixel 9 records (SA n28, Vodafone.de) and the accesses built from them. */
 class NrRachTest {
+    /** What the Shannon decoder keeps between readings and packets: each test its own. */
+    private val sdm = SdmState()
+
     private var number = 0L
 
     private fun hex(text: String): ByteArray = text.split(' ').filter { it.isNotEmpty() }.map { it.toInt(16).toByte() }.toByteArray()
 
     private fun log(at: Long, sim: Int, command: Int, body: String): ModemLog? =
-        SdmDecode.log(QcLogRaw(++number, at, sim, SdmRaw.signalCode(1, command), hex(body)))
+        SdmDecode.log(QcLogRaw(++number, at, sim, SdmRaw.signalCode(1, command), hex(body)), sdm)
 
     /** 0xF1 20: try, preamble, SSB, RSRP, TA, the RAR word, step. */
     private fun step(at: Long, counter: Int, preamble: Int, rsrp: Int, ta: Int, step: Int, sim: Int = 1): RachLog {

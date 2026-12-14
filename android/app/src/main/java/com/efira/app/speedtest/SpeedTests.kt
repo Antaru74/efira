@@ -79,7 +79,11 @@ enum class Transport(val key: String) {
 }
 
 /** Why a test did not finish. */
-enum class Failure { STOPPED, NO_CELLULAR, NO_NETWORK, SERVER, VPN }
+/**
+ * Why a test failed. [DAILY_LIMIT]: the provider's tests a day are used up (the failure's detail is when the next one
+ * may start, epoch ms); [CONSENT]: its terms were not agreed to on this phone.
+ */
+enum class Failure { STOPPED, NO_CELLULAR, NO_NETWORK, SERVER, VPN, RATE_LIMITED, DAILY_LIMIT, CONSENT }
 
 enum class SpeedUnit(val key: String, val bitsPerUnit: Double) {
     MBIT("mbit", 1e6), MBYTE("mbyte", 8e6);
@@ -581,12 +585,21 @@ data class SpeedTestState(
 
 internal class TestFailure(val failure: Failure, message: String? = null) : Exception(message)
 
+/** A test server answered with an error status. */
+internal class HttpStatus(val code: Int) : IOException(if (code == 429) "HTTP 429, rate limited" else "HTTP $code") {
+    /** 429: too many requests from this IP address; a retry only prolongs the limit. */
+    val rateLimited: Boolean get() = code == 429
+}
+
 /**
  * Speed tests: servers, options and history (stored on the phone), and the running test, independent of the UI. Over
  * mobile data the modem is read throughout, so the result records the cells it was measured on.
  */
 class SpeedTests(private val context: Context, private val modem: ModemMonitor, private val scope: CoroutineScope) {
     private val prefs = context.getSharedPreferences("speedtest", Context.MODE_PRIVATE)
+
+    /** Agreed terms and tests per provider: kept out of the settings file, which carries [prefs]. */
+    private val agreed = context.getSharedPreferences("speedtest_agreed", Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true }
 
     private val _state = MutableStateFlow(SpeedTestState())
@@ -621,6 +634,10 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
     /** Newest first. */
     val history: StateFlow<List<SpeedResult>> = _history
 
+    private val _providerTests = MutableStateFlow(readProviderTests())
+    /** Start times (epoch ms) of the last day's tests on providers with a daily limit, by kind key. */
+    val providerTests: StateFlow<Map<String, List<Long>>> = _providerTests
+
     private var job: Job? = null
 
     /** Meter of the running test; [stop] uses it to end the current direction early. */
@@ -647,6 +664,38 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
 
     internal suspend fun providerServers(provider: SpeedProvider, search: String): List<SpeedServer> = provider.servers(context, search)
 
+    /** True once [provider]'s terms ([SpeedProvider.consent]) were agreed to on this phone, or it has none. */
+    internal fun agreedTo(provider: SpeedProvider): Boolean = provider.consent == null || agreed.getLong(consentKey(provider), 0L) > 0
+
+    internal fun agree(provider: SpeedProvider) {
+        agreed.edit().putLong(consentKey(provider), System.currentTimeMillis()).apply()
+    }
+
+    private fun consentKey(provider: SpeedProvider) = "${provider.kind.key}Consent"
+
+    /** When the next test on [provider]'s servers may start (epoch ms), or null if now. */
+    internal fun nextTestAt(provider: SpeedProvider, now: Long = System.currentTimeMillis()): Long? {
+        val limit = provider.testsPerDay ?: return null
+        return DailyTests.nextAt(_providerTests.value[provider.kind.key].orEmpty(), limit, now)
+    }
+
+    private fun recordTest(provider: SpeedProvider) {
+        val now = System.currentTimeMillis()
+        _providerTests.update { all -> all + (provider.kind.key to DailyTests.recent(all[provider.kind.key].orEmpty(), now) + now) }
+        val times = _providerTests.value[provider.kind.key].orEmpty()
+        agreed.edit().putString(testsKey(provider), times.joinToString(",")).apply()
+    }
+
+    private fun testsKey(provider: SpeedProvider) = "${provider.kind.key}Tests"
+
+    private fun readProviderTests(): Map<String, List<Long>> {
+        val now = System.currentTimeMillis()
+        return SpeedProviders.all.filter { it.testsPerDay != null }.associate { provider ->
+            val saved = agreed.getString(testsKey(provider), null).orEmpty().split(',').mapNotNull { it.trim().toLongOrNull() }
+            provider.kind.key to DailyTests.recent(saved, now)
+        }
+    }
+
     /** Selects [server] from [provider]'s list, replacing the previous pick from that provider. */
     internal fun selectFrom(provider: SpeedProvider, server: SpeedServer) {
         _servers.update { list -> list.filterNot { it.kind == provider.kind } + server }
@@ -655,8 +704,8 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
     }
 
     private var libreSpeedList: Pair<Long, List<SpeedServer>>? = null
-    private val libreSpeedPings = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Double?>>()
-    private val libreSpeedPinging = kotlinx.coroutines.sync.Semaphore(LIBRESPEED_PINGS_AT_ONCE)
+    private val listPings = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Double?>>()
+    private val listPinging = kotlinx.coroutines.sync.Semaphore(LIST_PINGS_AT_ONCE)
 
     /** librespeed.org's server list, cached for an hour. */
     internal suspend fun libreSpeedServers(): List<SpeedServer> {
@@ -666,37 +715,48 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
     }
 
     /** Cached ping of a listed server from the last minutes: null if none, a null value if it did not answer. */
-    internal fun libreSpeedPingKept(id: String): Result<Double?>? {
-        val (at, ms) = libreSpeedPings[id] ?: return null
-        return if (SystemClock.elapsedRealtime() - at < LIBRESPEED_PING_KEPT_MS) Result.success(ms) else null
+    internal fun listPingKept(id: String): Result<Double?>? {
+        val (at, ms) = listPings[id] ?: return null
+        return if (SystemClock.elapsedRealtime() - at < LIST_PING_KEPT_MS) Result.success(ms) else null
     }
 
     /**
-     * Ping of a listed server, to sort nearest first like LibreSpeed's own page: the fastest of a few small requests
-     * after a first one that sets up DNS, TCP and TLS, over the current network. Null if no answer within seconds.
+     * Ping of a listed server, to sort nearest first like LibreSpeed's own page: the fastest of a few pings after the
+     * first exchange, which sets up DNS, TCP and TLS (a provider's server: its handshake), over the current network.
+     * Null if no answer within seconds.
      */
-    internal suspend fun libreSpeedPing(server: SpeedServer): Double? {
-        libreSpeedPingKept(server.id)?.let { return it.getOrNull() }
-        val ms = libreSpeedPinging.withPermit {
-            kotlinx.coroutines.withTimeoutOrNull(LIBRESPEED_PING_WAIT_MS) {
+    internal suspend fun listPing(server: SpeedServer): Double? {
+        listPingKept(server.id)?.let { return it.getOrNull() }
+        val provider = server.kind.provider
+        val ms = listPinging.withPermit {
+            kotlinx.coroutines.withTimeoutOrNull(LIST_PING_WAIT_MS) {
                 try {
-                    var best = Double.MAX_VALUE
-                    repeat(LIBRESPEED_PING_ROUNDS + 1) { round ->
-                        val start = System.nanoTime()
-                        probeClient.newCall(server.ping()).await().use { response ->
-                            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
-                            response.body.bytes()
-                        }
-                        if (round > 0) best = minOf(best, (System.nanoTime() - start) / 1e6)
-                    }
-                    best
+                    if (provider != null) providerPing(provider, server) else httpPing(server)
                 } catch (_: IOException) {
                     null
                 }
             }
         }
-        libreSpeedPings[server.id] = SystemClock.elapsedRealtime() to ms
+        listPings[server.id] = SystemClock.elapsedRealtime() to ms
         return ms
+    }
+
+    private suspend fun httpPing(server: SpeedServer): Double {
+        var best = Double.MAX_VALUE
+        repeat(LIST_PING_ROUNDS + 1) { round ->
+            val start = System.nanoTime()
+            probeClient.newCall(server.ping()).await().use { response ->
+                if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+                response.body.bytes()
+            }
+            if (round > 0) best = minOf(best, (System.nanoTime() - start) / 1e6)
+        }
+        return best
+    }
+
+    /** The provider's own ping on one connection, opened by its handshake; blocking sockets, so off the main thread. */
+    private suspend fun providerPing(provider: SpeedProvider, server: SpeedServer): Double = withContext(Dispatchers.IO) {
+        provider.protocol(probeClient, server).use { protocol -> protocol.ping(LIST_PING_ROUNDS) {}.minMs }
     }
 
     internal fun selectLibreSpeed(server: SpeedServer) {
@@ -857,8 +917,11 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
     }
 
     private fun begin(server: SpeedServer, options: SpeedOptions) {
+        // A provider's servers may end a direction sooner ([SpeedProvider.longestSeconds]); the curves span what runs.
+        val longest = server.kind.provider?.longestSeconds
+        fun within(range: IntRange) = if (longest == null) range else minOf(range.first, longest)..minOf(range.last, longest)
         _state.value = SpeedTestState(
-            Phase.CONNECTING, server = server, downSeconds = options.down, upSeconds = options.up, autoStreams = options.streams == SpeedOptions.AUTO_STREAMS,
+            Phase.CONNECTING, server = server, downSeconds = within(options.down), upSeconds = within(options.up), autoStreams = options.streams == SpeedOptions.AUTO_STREAMS,
             startedAt = SystemClock.elapsedRealtime(),
         )
     }
@@ -876,7 +939,10 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
         // Bytes moved by the streams so far; reset to 0 for the upload.
         val moved = AtomicLong()
         val timeline = CellTimeline(moved)
+        val provider = server.kind.provider
         try {
+            if (provider != null && !agreedTo(provider)) throw TestFailure(Failure.CONSENT)
+            provider?.let { nextTestAt(it) }?.let { throw TestFailure(Failure.DAILY_LIMIT, it.toString()) }
             binding = bind(options.cellularOnly)
             val bound = clientFor(binding.network)
             client = bound
@@ -896,7 +962,7 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
                     }
                 }
             }
-            val where = when {
+            var where = when {
                 server.id == SpeedServer.CLOUDFLARE_ID -> cloudflareColo(bound)
                 server.kind.provider != null -> server.location ?: server.base.host
                 else -> server.base.host
@@ -907,8 +973,12 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
             meter = Meter(bound, server, options.streams, moved, datagrams = { DatagramSocket().also(network::bindSocket) })
             measuring = meter
             val ping = meter.ping { sample -> _state.update { it.copy(pingLive = sample) } }
+            // A provider that limits tests a day counts one once its server answered.
+            if (provider?.testsPerDay != null) recordTest(provider)
+            // The server found for the test, where the provider picks it at the start.
+            meter.place?.let { where = it }
             // Negative = no speed yet.
-            _state.update { it.copy(ping = ping, phase = Phase.DOWNLOAD, liveBps = -1.0, progress = 0f) }
+            _state.update { it.copy(ping = ping, where = where, phase = Phase.DOWNLOAD, liveBps = -1.0, progress = 0f) }
             // Provider servers: packet-loss pings run alongside the transfers from the download on.
             val measuringMeter = meter
             val packetLoss = async { measuringMeter.startPacketLoss() }
@@ -1028,7 +1098,8 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
         } catch (e: TestFailure) {
             ended { it.copy(phase = Phase.FAILED, failure = e.failure, detail = e.message, liveBps = 0.0) }
         } catch (e: IOException) {
-            ended { it.copy(phase = Phase.FAILED, failure = Failure.SERVER, detail = e.message ?: e.javaClass.simpleName, liveBps = 0.0) }
+            val failure = if ((e as? HttpStatus)?.rateLimited == true) Failure.RATE_LIMITED else Failure.SERVER
+            ended { it.copy(phase = Phase.FAILED, failure = failure, detail = e.message ?: e.javaClass.simpleName, liveBps = 0.0) }
         } finally {
             if (measuring === meter) measuring = null
             watch?.cancel()
@@ -1134,13 +1205,18 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
 
     /**
      * A client bound to [network], with one HTTP/1.1 connection per stream (HTTP/2 would share one) and a pool big
-     * enough for the most streams that can be typed in.
+     * enough for the most streams that can be typed in. Addresses Android closes to the app there fail at once
+     * ([LocalNetwork]); a literal one in a URL skips the lookup, so it is checked per request.
      */
     internal fun clientFor(network: Network): OkHttpClient = baseClient()
         .socketFactory(LowUnsentSockets(network.socketFactory))
         .dns(object : Dns {
-            override fun lookup(hostname: String): List<InetAddress> = network.getAllByName(hostname).toList()
+            override fun lookup(hostname: String): List<InetAddress> = LocalNetwork.open(context, network, network.getAllByName(hostname).toList())
         })
+        .addInterceptor { chain ->
+            LocalNetwork.checkLiteral(context, network, chain.request().url.host)
+            chain.proceed(chain.request())
+        }
         .protocols(listOf(Protocol.HTTP_1_1))
         .connectionPool(ConnectionPool(SpeedOptions.STREAMS_TYPED.last + 2, 1, TimeUnit.MINUTES))
         .retryOnConnectionFailure(false)
@@ -1190,15 +1266,15 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
     companion object {
         private const val HISTORY_SIZE = 200
         private const val LIBRESPEED_LIST_KEPT_MS = 60 * 60_000L
-        private const val LIBRESPEED_PING_KEPT_MS = 5 * 60_000L
-        private const val LIBRESPEED_PING_ROUNDS = 3
-        private const val LIBRESPEED_PING_WAIT_MS = 4_000L
-        private const val LIBRESPEED_PINGS_AT_ONCE = 6
+        private const val LIST_PING_KEPT_MS = 5 * 60_000L
+        private const val LIST_PING_ROUNDS = 3
+        private const val LIST_PING_WAIT_MS = 4_000L
+        private const val LIST_PINGS_AT_ONCE = 6
 
         /** Most cells a result keeps (the longest), so an hour's drive stays a few kilobytes. */
         private const val MAX_CELLS = 40
         private const val CELLULAR_WAIT_MS = 15_000
-        private val USER_AGENT = "efira-android/${BuildConfig.VERSION_NAME}"
+        internal val USER_AGENT = "efira-android/${BuildConfig.VERSION_NAME}"
 
         /** Longer than a two-SIM test with every direction at its maximum. */
         private val WAKE_MAX_MS = (SpeedOptions.SECONDS_TYPED.last * 4 + 3600) * 1000L

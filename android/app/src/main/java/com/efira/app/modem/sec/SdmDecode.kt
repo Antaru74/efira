@@ -39,6 +39,8 @@ import kotlin.math.roundToInt
  *
  * Layouts follow the modem's interface version 9 (Exynos 5400), checked against the phone's own telephony.
  * An item that does not fit its layout is skipped, not guessed.
+ *
+ * Keeps nothing itself: what a reading or packet leaves for later ones is in its stream's [SdmState].
  */
 object SdmDecode {
     // Groups.
@@ -206,18 +208,22 @@ object SdmDecode {
     internal fun lastKey(key: Int): Int? =
         if (key shr 8 == METRIC && (key and 0xFF).let { it == NR_MAC || it == NR_RLC }) SdmRaw.key(LAST_METRIC, key and 0xFF) else null
 
-    fun reading(raw: SdmRaw): Reading {
-        val sims = raw.sims.mapNotNull { sim(it, raw.icd, raw.at) }
+    /**
+     * A round of the helper's items as the pages read it. [state]: the stream's decoder state, updated by this round; a
+     * past moment read again gets a copy ([SdmState.copy]).
+     */
+    fun reading(raw: SdmRaw, state: SdmState): Reading {
+        val sims = raw.sims.mapNotNull { sim(it, raw.icd, raw.at, state) }
         if (sims.isEmpty()) return Reading.Stopped(Blocked.NO_SIM)
         return Reading.Cells(RadioSnapshot(SourceKind.SHANNON, raw.at, sims), sdm = raw)
     }
 
     /**
      * A signalling packet from the helper (code from [SdmRaw.signalCode]) as a signalling message, with the item's
-     * first bytes and the modem's timestamp attached for its header ([header] lays it out).
+     * first bytes and the modem's timestamp attached for its header ([header] lays it out). [state]: the stream's.
      */
-    fun log(raw: QcLogRaw): ModemLog? {
-        val log = read(raw)
+    fun log(raw: QcLogRaw, state: SdmState): ModemLog? {
+        val log = read(raw, state)
         return if (log is L3Message) log.from(raw.code, raw.payload.copyOfRange(0, minOf(raw.payload.size, HEAD)), raw.tick) else log
     }
 
@@ -280,7 +286,7 @@ object SdmDecode {
         return com.efira.app.modem.asn1.AsnNode(title, null, listOfNotNull(tick) + fields)
     }
 
-    private fun read(raw: QcLogRaw): ModemLog? {
+    private fun read(raw: QcLogRaw, state: SdmState): ModemLog? {
         val group = (raw.code - 0x6000) shr 8
         val command = raw.code and 0xFF
         val p = Bytes(raw.payload)
@@ -317,15 +323,15 @@ object SdmDecode {
                 val channel = if (down) NR_DOWN[type] else NR_UP[type]
                 L3.nrRrcMessage(raw.number, raw.at, raw.sim, channel, raw.payload.copyOfRange(7, 7 + length), null, null, unknown = "NR RRC $type")
             }
-            group == LTE && command == RACH_MSG -> rachMessage(raw, p)
-            group == LTE && command == RACH_ATTEMPT -> rachAttempt(raw, p)
+            group == LTE && command == RACH_MSG -> rachMessage(raw, p, state)
+            group == LTE && command == RACH_ATTEMPT -> rachAttempt(raw, p, state)
             group == COMMON && command == METRICS && raw.payload.size >= 4 -> when (p.u32(0)) {
                 NR_RACH -> nrRachRecord(raw, p)
                 NR_PRACH -> nrPrachSent(raw, p)
                 else -> null
             }
             group == COMMON && command == METRICS2 && raw.payload.size >= 4 && p.u32(0) == NR_CRNTI -> nrConnectionRnti(raw, p)
-            group == COMMON && command == SIGNALLING -> commonSignalling(raw, p)
+            group == COMMON && command == SIGNALLING -> commonSignalling(raw, p, state)
             group == COMMON && command == NR_NAS -> {
                 // Direction, length, two bytes, the 5G NAS message.
                 val length = p.u16(1)
@@ -343,7 +349,7 @@ object SdmDecode {
      * 2 downlink), length (u16), message. Kinds: 0x01 2G/3G NAS, 0x20 GSM RR, 0x21 GPRS RLC/MAC, 0x30 3G RRC,
      * 0x40 IMS SIP. The 2G and 3G kinds were checked only on sample captures, not on a phone.
      */
-    private fun commonSignalling(raw: QcLogRaw, p: Bytes): ModemLog? {
+    private fun commonSignalling(raw: QcLogRaw, p: Bytes, state: SdmState): ModemLog? {
         if (raw.payload.size < 7) return null
         val kind = p.u8(0)
         val uplink = p.u8(2) == 1
@@ -353,7 +359,7 @@ object SdmDecode {
         val body = raw.payload.copyOfRange(5, 5 + length)
         return when (kind) {
             KIND_NAS -> L3.csNasMessage(raw.number, raw.at, raw.sim, body, uplink)
-            KIND_GSM_RR -> gsmRr(raw, body, uplink)
+            KIND_GSM_RR -> gsmRr(raw, body, uplink, state)
             KIND_GPRS_MAC -> gprsMac(raw, body, uplink)
             KIND_UMTS_RRC -> {
                 val channel = when (p.u8(1)) {
@@ -391,7 +397,7 @@ object SdmDecode {
      * (broadcast and common channels, told apart here by the message), or with SACCH's short header (TS 44.018
      * §10.4.2, a few messages). Bytes are kept as Qualcomm's log has them, so the same readers apply.
      */
-    private fun gsmRr(raw: QcLogRaw, body: ByteArray, uplink: Boolean): ModemLog? {
+    private fun gsmRr(raw: QcLogRaw, body: ByteArray, uplink: Boolean, state: SdmState): ModemLog? {
         if (body.size < 2) return null
         val first = body[0].toInt() and 0xFF
         val second = body[1].toInt() and 0xFF
@@ -400,7 +406,7 @@ object SdmDecode {
             first and 3 == 1 && second == 0x06 && body.size > 2 -> {
                 val type = body[2].toInt() and 0xFF
                 val name = L3.GSM_RR[type] ?: "RR message 0x%02X".format(type)
-                if (type == GsmRr.SI3) GsmRr.si3(body, 3)?.let { heardSi3(it.lac, it.cellId) }
+                if (type == GsmRr.SI3) GsmRr.si3(body, 3)?.let { heardSi3(it.lac, it.cellId, state) }
                 (if (name.startsWith("System Information")) "BCCH" else "CCCH") to name
             }
             first and 0x80 == 0 -> "SACCH" to (GSM_RR_SHORT[(first shr 2) and 0x1F] ?: return null)
@@ -442,28 +448,22 @@ object SdmDecode {
 
     // ── NR random access cell ─────────────────────────────────────────────
 
-    /** An NR random access (record arrival, ms) and the primary cell it was made on: SSB NR-ARFCN and PCI. */
-    private class AccessCell(val at: Long, val arfcn: Int, val pci: Int)
-
-    /** Each SIM's last NR accesses and their cells, oldest dropped first (log replay goes through here too). */
-    private val accessCells = HashMap<Int, ArrayDeque<AccessCell>>()
-
     /**
      * The NR timing advance [ta] of the access whose record came at [rachAt], or null once the primary cell ([pci] on
      * [arfcn]) is no longer the one it was made on, so a stale TA does not outlive the cell. The record names no cell:
      * an access takes the primary cell of the first round [ACCESS_CELL_MS] after it (a handover's target is primary
      * by then), and until then [ta] passes through. An access first seen long after it came (a log opened midway, the
-     * app just started) takes the cell of that round.
+     * app just started) takes the cell of that round. Known accesses are in the stream's [state].
      */
-    internal fun nrTaOfCell(slot: Int, rachAt: Long, now: Long, pci: Int?, arfcn: Int?, ta: Int): Int? {
+    internal fun nrTaOfCell(slot: Int, rachAt: Long, now: Long, pci: Int?, arfcn: Int?, ta: Int, state: SdmState): Int? {
         if (pci == null || arfcn == null) return null
-        synchronized(accessCells) {
-            val known = accessCells.getOrPut(slot) { ArrayDeque() }
+        synchronized(state) {
+            val known = state.accessCells.getOrPut(slot) { ArrayDeque() }
             known.firstOrNull { kotlin.math.abs(it.at - rachAt) <= SAME_ACCESS_MS }?.let { cell ->
                 return ta.takeIf { cell.pci == pci && cell.arfcn == arfcn }
             }
             if (now - rachAt < ACCESS_CELL_MS) return ta
-            known.addLast(AccessCell(rachAt, arfcn, pci))
+            known.addLast(SdmState.AccessCell(rachAt, arfcn, pci))
             while (known.size > ACCESS_CELLS) known.removeFirst()
             return ta
         }
@@ -478,25 +478,23 @@ object SdmDecode {
 
     // ── Random access (LTE 0x55, 0x17; settings 0x35–0x38) ─────────────────
 
-    /** What a SIM's random access needs from its readings: cell settings, path loss, last preamble. */
-    private class RachState(var config: RachConfig? = null, var preambles: Int? = null, var pathloss: Double? = null, var preamble: Int? = null)
-    private val rachStates = HashMap<Int, RachState>()
-
-    private fun rachState(sim: Int): RachState = synchronized(rachStates) { rachStates.getOrPut(sim) { RachState() } }
+    /** The SIM's random-access state in the stream's [state]; call under its lock. */
+    private fun rachState(sim: Int, state: SdmState): SdmState.RachState = state.rachStates.getOrPut(sim) { SdmState.RachState() }
 
     /**
      * Settings the MAC applied at the last connection: 0x35 numberOfRA-Preambles and sizeOfRA-PreamblesGroupA (u16
      * each), 0x36 powerRampingStep (dB) and preambleInitialReceivedTargetPower (i8, dBm), 0x37 preambleTransMax,
-     * ra-ResponseWindowSize (subframes) and mac-ContentionResolutionTimer (ms), 0x38 maxHARQ-Msg3Tx.
+     * ra-ResponseWindowSize (subframes) and mac-ContentionResolutionTimer (ms), 0x38 maxHARQ-Msg3Tx. Kept in [state]
+     * for the SIM's next random access.
      */
-    private fun rachSettings(sim: Int, preambles: Bytes?, ramping: Bytes?, supervision: Bytes?, harq: Bytes?, pathloss: Double?) {
-        val state = rachState(sim)
-        synchronized(rachStates) {
-            if (pathloss != null) state.pathloss = pathloss
+    private fun rachSettings(sim: Int, preambles: Bytes?, ramping: Bytes?, supervision: Bytes?, harq: Bytes?, pathloss: Double?, state: SdmState) {
+        synchronized(state) {
+            val rach = rachState(sim, state)
+            if (pathloss != null) rach.pathloss = pathloss
             // The helper drops trailing zeros ("30 00 18 00" comes as three bytes): missing bytes read as zero.
             if (preambles == null || ramping == null || supervision == null || preambles.size == 0 || ramping.size == 0 || supervision.size == 0) return
-            state.preambles = preambles.u16(0)
-            state.config = RachConfig(
+            rach.preambles = preambles.u16(0)
+            rach.config = RachConfig(
                 targetPower = ramping.u8(1).toByte().toInt(), rampingStep = ramping.u8(0),
                 groupASize = preambles.u16(2), preambles = preambles.u16(0),
                 maxPreambles = supervision.u8(0), contentionTimerMs = supervision.u8(2),
@@ -513,13 +511,13 @@ object SdmDecode {
      * connection request, 2 handover, 5 uplink data, 7 downlink data. The response's values repeat in 0x17, which
      * closes the attempt, so only the preamble record is used.
      */
-    private fun rachMessage(raw: QcLogRaw, p: Bytes): ModemLog? {
+    private fun rachMessage(raw: QcLogRaw, p: Bytes, state: SdmState): ModemLog? {
         if (raw.payload.size < 4 || p.u8(0) != 0) return null
-        val state = rachState(raw.sim)
         val preamble = p.u8(3)
-        val (config, pathloss, preambles) = synchronized(rachStates) {
-            state.preamble = preamble
-            Triple(state.config, state.pathloss, state.preambles)
+        val (config, pathloss, preambles) = synchronized(state) {
+            val rach = rachState(raw.sim, state)
+            rach.preamble = preamble
+            Triple(rach.config, rach.pathloss, rach.preambles)
         }
         return RachTrigger(
             raw.number, raw.at, raw.sim, reason = RACH_CAUSES[p.u8(1)],
@@ -532,11 +530,10 @@ object SdmDecode {
      * 0x17, the attempt: EARFCN (u32), PCI (u16), RA-RNTI, a byte, preamble count, transmit power (i8, dBm), three
      * bytes, temporary C-RNTI (u16), timing advance, a byte, result (1 success).
      */
-    private fun rachAttempt(raw: QcLogRaw, p: Bytes): ModemLog? {
+    private fun rachAttempt(raw: QcLogRaw, p: Bytes, state: SdmState): ModemLog? {
         if (raw.payload.size < 19) return null
-        val state = rachState(raw.sim)
         // The settings arrive during connection setup, after the trigger: the attempt picks them up if present.
-        val (preamble, config, pathloss) = synchronized(rachStates) { Triple(state.preamble, state.config, state.pathloss) }
+        val (preamble, config, pathloss) = synchronized(state) { rachState(raw.sim, state).let { Triple(it.preamble, it.config, it.pathloss) } }
         val preambles = config?.preambles
         val initial = config?.targetPower?.let { target -> pathloss?.let { (target + it).roundToInt() } }
         return RachAttemptEnd(
@@ -664,14 +661,14 @@ object SdmDecode {
 
     // ── One SIM's reading ─────────────────────────────────────────────────
 
-    private fun sim(raw: SdmSimRaw, icd: Int, at: Long): SimRadio? {
+    private fun sim(raw: SdmSimRaw, icd: Int, at: Long, state: SdmState): SimRadio? {
         fun item(group: Int, command: Int, fresh: Boolean = true): Bytes? =
             raw.items[SdmRaw.key(group, command)]?.takeIf { !fresh || it.ageMs <= FRESH_MS }?.let { Bytes(it.bytes) }
 
         val basic = item(COMMON, BASIC_INFO)
         val rat = basic?.u8(0)
         // 2G: its own items (leftover LTE items are not the current cells).
-        if (rat == RAT_GSM || rat == RAT_GPRS) return gsm(raw, packet = rat == RAT_GPRS) { command, fresh -> item(EDGE, command, fresh) }
+        if (rat == RAT_GSM || rat == RAT_GPRS) return gsm(raw, packet = rat == RAT_GPRS, state) { command, fresh -> item(EDGE, command, fresh) }
         // 3G likewise.
         if (rat == RAT_WCDMA || rat == RAT_HSDPA) {
             // This RF item layout is from interface version 5 on; earlier ones had no PSC.
@@ -726,7 +723,7 @@ object SdmDecode {
         val upSecond = item(SCHEDULED, LTE_UP_SECOND)?.let(::lteUpSecond)
         val scheduled = Scheduled(
             nrDown = item(SCHEDULED, NR_SCHEDULED_DOWN)?.takeIf { nrOwn }?.let(::nrScheduledDown),
-            nrUp = item(SCHEDULED, NR_SCHEDULED_UP)?.takeIf { nrOwn }?.let(::nrScheduledUp),
+            nrUp = item(SCHEDULED, NR_SCHEDULED_UP)?.takeIf { nrOwn }?.let { nrScheduledUp(it, state) },
             lteDown = lteDown(item(SCHEDULED, LTE_DOWN_SECOND), item(LTE, DOWNLINK_INFO)),
             lteUp = upSecond?.getOrNull(0) ?: item(LTE, UPLINK_INFO)?.let(::lteUplink),
             lteUpScells = item(LTE, UPLINK_INFO)?.let(::lteUplinkScells).orEmpty().let { last ->
@@ -736,7 +733,7 @@ object SdmDecode {
             nrCarriers = item(SCHEDULED, NR_SCHEDULED_CARRIERS)?.takeIf { nrOwn }?.let(::nrScheduledCarriers).orEmpty(),
             nrRanks = item(SCHEDULED, NR_SCHEDULED_CARRIERS)?.takeIf { nrOwn }?.let(::nrCarrierRanks).orEmpty(),
             nrCsiSinr = item(SCHEDULED, NR_CSI_SINR)?.takeIf { nrOwn }?.let(::nrCsiSinr),
-            nrUpCarriers = item(SCHEDULED, NR_SCHEDULED_UP_CARRIERS)?.takeIf { nrOwn }?.let(::nrScheduledUpCarriers).orEmpty(),
+            nrUpCarriers = item(SCHEDULED, NR_SCHEDULED_UP_CARRIERS)?.takeIf { nrOwn }?.let { nrScheduledUpCarriers(it, state) }.orEmpty(),
         )
         // The NR primary cell's timing advance: the last NR random access's, held.
         val nrTa = item(METRIC, NR_RACH, fresh = false)?.let(::nrTimingAdvance)
@@ -752,10 +749,10 @@ object SdmDecode {
             // The access's timing advance only while on the cell it was made on.
             val pcell = sa?.cells?.firstOrNull { it.role == CellRole.PRIMARY }
             val rachAt = raw.items[SdmRaw.key(METRIC, NR_RACH)]?.let { at - it.ageMs }
-            val cellTa = if (nrTa == null || rachAt == null) null else nrTaOfCell(raw.slot, rachAt, at, pcell?.pci, pcell?.arfcn, nrTa)
+            val cellTa = if (nrTa == null || rachAt == null) null else nrTaOfCell(raw.slot, rachAt, at, pcell?.pci, pcell?.arfcn, nrTa, state)
             return SimRadio(
                 raw.subscriptionId, raw.slot, raw.carrier, if (sa != null) NetworkMode.NR_SA else NetworkMode.NONE, sa?.cells.orEmpty(),
-                sa?.let { standaloneDiag(it, counts, scheduled).copy(nrTimingAdvance = cellTa, nrRrcState = item(METRIC2, if (older) NR_RRC_STATE_OLDER else NR_RRC_STATE, fresh = false)?.let(::nrRrcState)) },
+                sa?.let { standaloneDiag(it, counts, scheduled, state).copy(nrTimingAdvance = cellTa, nrRrcState = item(METRIC2, if (older) NR_RRC_STATE_OLDER else NR_RRC_STATE, fresh = false)?.let(::nrRrcState)) },
             )
         }
         val cells = ArrayList<RadioCell>()
@@ -830,7 +827,7 @@ object SdmDecode {
         val power = item(LTE, UPLINK_INFO)?.let(::uplinkPower)
         rachSettings(
             raw.slot + 1, item(LTE, PREAMBLE_INFO, fresh = false), item(LTE, POWER_RAMPING, fresh = false), item(LTE, RA_SUPERVISION, fresh = false),
-            item(LTE, MSG3_HARQ, fresh = false), power?.pathloss,
+            item(LTE, MSG3_HARQ, fresh = false), power?.pathloss, state,
         )
         val extra = Extra(
             phy = item(LTE, PHY_PARAMETER, fresh = false)?.let(::phyParameters).orEmpty(), power = power, mods = item(SCHEDULED, LTE_MODS),
@@ -838,7 +835,7 @@ object SdmDecode {
             rtpUp = item(SCHEDULED, RTP_UP)?.let(::rtp),
         )
         val stats = carriers?.let {
-            diag(it, item(LTE, CELL_SEARCH)?.let(::antennas).orEmpty(), quality, item(LTE, RF)?.let(::txPower), nrLegs, layers, scheduled, extra)
+            diag(it, item(LTE, CELL_SEARCH)?.let(::antennas).orEmpty(), quality, item(LTE, RF)?.let(::txPower), nrLegs, layers, scheduled, extra, state)
                 .copy(
                     nrTimingAdvance = nrTa, lteLayers = lteLayerRates(it, item(LTE, RLC_STATISTICS), item(LTE, PDCP_STATISTICS)),
                     // The scheduler's items came: a carrier they show nothing on carried nothing.
@@ -864,10 +861,10 @@ object SdmDecode {
     // Layouts checked on an Exynos 5400 (Telekom.de GSM 900) against the modem's engineering menu and Android.
 
     /** A SIM on 2G. [packet]: also registered for packet data (the modem's RAT is GPRS, not GSM). */
-    private fun gsm(raw: SdmSimRaw, packet: Boolean, item: (command: Int, fresh: Boolean) -> Bytes?): SimRadio? {
+    private fun gsm(raw: SdmSimRaw, packet: Boolean, state: SdmState, item: (command: Int, fresh: Boolean) -> Bytes?): SimRadio? {
         val serving = item(EDGE_SCELL, true)
         val neighbours = item(EDGE_NCELL, true)
-        val primary = serving?.let(::gsmServing)
+        val primary = serving?.let { gsmServing(it, state) }
         val others = (neighbours?.let(::gsmNeighbours).orEmpty().filter { it.arfcn != primary?.arfcn } + item(EDGE_UMTS_NCELL, true)?.let(::gsmUmtsNeighbours).orEmpty())
             .sortedByDescending { it.rssi ?: it.rsrp ?: -999.0 }
         val cells = listOfNotNull(primary) + others
@@ -969,7 +966,7 @@ object SdmDecode {
      * RAC, CID big-endian ([gsmCellId]: not always the cell's). An ARFCN above 1023 (65535) means none: the SIM is on
      * another RAT.
      */
-    fun gsmServing(p: Bytes): RadioCell? {
+    fun gsmServing(p: Bytes, state: SdmState): RadioCell? {
         val arfcn = p.u16(0)
         if (arfcn > 1023) return null
         val plmn = bcdPlmn(p, 7)
@@ -977,19 +974,10 @@ object SdmDecode {
         val lac = (p.u8(10) shl 8) or p.u8(11)
         return RadioCell(
             rat = Rat.GSM, role = CellRole.PRIMARY, mcc = plmn?.first, mnc = plmn?.second, tac = lac.takeIf { plmn != null },
-            cellId = plmn?.let { (mcc, mnc) -> gsmCellId(GsmCellKey(mcc, mnc, lac, arfcn, bsic), (p.u8(13) shl 8) or p.u8(14))?.toLong() },
+            cellId = plmn?.let { (mcc, mnc) -> gsmCellId(SdmState.GsmCellKey(mcc, mnc, lac, arfcn, bsic), (p.u8(13) shl 8) or p.u8(14), state)?.toLong() },
             pci = bsic, arfcn = arfcn, band = com.efira.app.modem.qc.gsmBandForArfcn(arfcn), rssi = rxLevel(p.u8(3)),
         )
     }
-
-    /** A 2G cell without its CID. */
-    private data class GsmCellKey(val mcc: String, val mnc: String, val lac: Int, val arfcn: Int, val bsic: Int?)
-
-    /** The CID each 2G serving cell was read with, for readings that carry none of their own ([gsmCellId]). */
-    private val cellIdOf = java.util.concurrent.ConcurrentHashMap<GsmCellKey, Int>()
-
-    /** LAC and CID (packed) of cells whose own SI 3 gave a padding-like CID. */
-    private val paddingLikeCells: MutableSet<Int> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     /**
      * The CID of serving cell [cell] when the item holds [told]; null if unknown.
@@ -997,17 +985,21 @@ object SdmDecode {
      * The modem takes the CID from SI 3 and also from SI 4, whose rest octets may repeat it (TS 44.018 §10.5.2.35).
      * A cell may flag the CID there but send padding instead (a Telekom.de cell's SI 4 during packet transfer: rest
      * octets 4E 2B 2B 2B…), and the item then holds 0x2B2B until the cell is left. So a padding-like CID is ignored
-     * and the earlier one stands, unless the cell's SI 3 gives exactly that CID.
+     * and the earlier one stands, unless the cell's SI 3 gives exactly that CID. Both are kept in the stream's state
+     * ([SdmState.cellIdOf], [SdmState.paddingLikeCells]).
      */
-    private fun gsmCellId(cell: GsmCellKey, told: Int): Int? {
-        if (isPadding(told) && pack(cell.lac, told) !in paddingLikeCells) return cellIdOf[cell]
-        cellIdOf[cell] = told
-        return told
+    private fun gsmCellId(cell: SdmState.GsmCellKey, told: Int, state: SdmState): Int? = synchronized(state) {
+        if (isPadding(told) && pack(cell.lac, told) !in state.paddingLikeCells) {
+            state.cellIdOf[cell]
+        } else {
+            state.cellIdOf[cell] = told
+            told
+        }
     }
 
     /** An SI 3 seen in signalling (the serving cell's or a neighbour's). */
-    private fun heardSi3(lac: Int, cellId: Int) {
-        if (isPadding(cellId)) paddingLikeCells += pack(lac, cellId)
+    private fun heardSi3(lac: Int, cellId: Int, state: SdmState) {
+        if (isPadding(cellId)) synchronized(state) { state.paddingLikeCells += pack(lac, cellId) }
     }
 
     private fun pack(lac: Int, cellId: Int): Int = (lac shl 16) or cellId
@@ -1411,11 +1403,11 @@ object SdmDecode {
     }
 
     /** SA carriers: the primary cell and its SCells, each with what the modem counts for it. */
-    private fun standaloneDiag(sa: Standalone, counts: CellCounts, scheduled: Scheduled): DiagStats = DiagStats(
+    private fun standaloneDiag(sa: Standalone, counts: CellCounts, scheduled: Scheduled, state: SdmState): DiagStats = DiagStats(
         windowMs = 1_000,
         carriers = emptyList(),
         nrLayers = counts.layers?.copy(phyDown = scheduled.nrDown?.mbps),
-        nr = nrDiag(counts.legs(sa.carriers.first(), sa.carriers.drop(1), nsa = false), scheduled),
+        nr = nrDiag(counts.legs(sa.carriers.first(), sa.carriers.drop(1), nsa = false), scheduled, state),
         nrDownByCarrier = scheduled.nrCarriers.isNotEmpty(),
         nrUpByCarrier = scheduled.nrUpCarriers.isNotEmpty(),
     )
@@ -1513,10 +1505,10 @@ object SdmDecode {
      * once there are SCells. Uplink likewise from helper v31 ([upCarriers]): with UL CA each carrier has its own
      * PUSCH, grants and power; before that the group's sat on the primary cell.
      */
-    private fun nrDiag(legs: List<NrLeg>, scheduled: Scheduled): List<DiagNrCarrier> {
+    private fun nrDiag(legs: List<NrLeg>, scheduled: Scheduled, state: SdmState): List<DiagNrCarrier> {
         val several = legs.size > 1
-        val paired = pairCarriers(legs, scheduled.nrCarriers, lastCarriers(legs))
-        val ranked = rankedCarriers(legs, paired, scheduled.nrRanks)
+        val paired = pairCarriers(legs, scheduled.nrCarriers, lastCarriers(legs, state))
+        val ranked = rankedCarriers(legs, paired, scheduled.nrRanks, state)
         val byCarrierUp = scheduled.nrUpCarriers.isNotEmpty()
         val upOf = if (byCarrierUp) upCarriers(legs, ranked, scheduled.nrUpCarriers) else emptyMap()
         return legs.mapIndexed { index, leg ->
@@ -1658,21 +1650,20 @@ object SdmDecode {
         return of
     }
 
-    /** The PHY carrier each SCell was last paired with by RBs, keyed by the SCell's SSB channel and PCI. */
-    private val carrierOf = java.util.concurrent.ConcurrentHashMap<Long, Int>()
-
     private fun cellKey(leg: NrLeg): Long = (leg.carrier.arfcn.toLong() shl 16) or (leg.carrier.pci.toLong() and 0xFFFF)
 
-    /** SCells' remembered carriers ([carrierOf]) by position in [legs], for [pairCarriers]. */
-    private fun lastCarriers(legs: List<NrLeg>): Map<Int, Int> =
-        legs.indices.filter { !legs[it].primary }.mapNotNull { i -> carrierOf[cellKey(legs[i])]?.let { i to it } }.toMap()
+    /** SCells' remembered carriers ([SdmState.carrierOf], the stream's) by position in [legs], for [pairCarriers]. */
+    private fun lastCarriers(legs: List<NrLeg>, state: SdmState): Map<Int, Int> = synchronized(state) {
+        legs.indices.filter { !legs[it].primary }.mapNotNull { i -> state.carrierOf[cellKey(legs[i])]?.let { i to it } }.toMap()
+    }
 
     /**
      * Each leg's carrier for its rank, which the phone reports for an idle SCell too (rank 1 then): the [paired] one;
      * for an SCell with nothing scheduled, the carrier its RBs last paired it with, else the remaining carriers in
-     * order. A pairing by RBs (0xF2 28 counted the SCell's) is remembered for this.
+     * order. A pairing by RBs (0xF2 28 counted the SCell's) is remembered for this, in the stream's [state].
      */
-    internal fun rankedCarriers(legs: List<NrLeg>, paired: Map<Int, Int>, ranks: List<Int?>): Map<Int, Int> {
+    internal fun rankedCarriers(legs: List<NrLeg>, paired: Map<Int, Int>, ranks: List<Int?>, state: SdmState): Map<Int, Int> = synchronized(state) {
+        val carrierOf = state.carrierOf
         val ranked = HashMap(paired)
         legs.forEachIndexed { i, leg -> paired[i]?.let { if (!leg.primary && leg.downlink?.rbs != null) carrierOf[cellKey(leg)] = it } }
         val primary = legs.indexOfFirst { it.primary }
@@ -1684,7 +1675,7 @@ object SdmDecode {
             ranked[i] = k
             left.remove(k)
         }
-        return ranked
+        ranked
     }
 
     /** Helper item 9 (v27): CSI-RS SINR measurements by number of chains (1…4): count and sum (dB). */
@@ -2023,6 +2014,10 @@ object SdmDecode {
         val mbps: Double? = null,
         /** LTE down: the codewords the carrier got in the window (none, one at rank 1, or two). */
         val codewords: List<Codeword> = emptyList(),
+        /** LTE down: how many of the modem's records (0x12) over the window the carrier was scheduled in. */
+        val records: Int = 0,
+        /** LTE down: the most ms (1 ms TTIs) those records' block counts can cover; 0 if unknown. */
+        val window: Int = 0,
         /** NR: the scheduler's assignments (down) or grants (up) per second. */
         val grants: Double? = null,
         /** NR down per carrier (helper v26): the rank the phone last reported for the carrier (0xF1 1). */
@@ -2030,11 +2025,11 @@ object SdmDecode {
     )
 
     /**
-     * One codeword of an LTE downlink (0x12): index 0 or 1, MCS (29…31 request a retransmission), modulation order.
-     * Over a second ([lteDownSecond]): mean MCS ([meanMcs], [mcs] rounded; 31 when every block was retransmitted) and
-     * the most frequent order.
+     * One codeword of an LTE downlink (0x12): index 0 or 1, MCS (29…31 request a retransmission), modulation order,
+     * all of one TTI. Over a second ([lteDownSecond]): mean MCS ([meanMcs], [mcs] rounded; 31 when every block was
+     * retransmitted), the most frequent order, and how many of the second's records named the codeword ([records]).
      */
-    class Codeword(val index: Int, val mcs: Int, val order: Int, val meanMcs: Double? = null)
+    class Codeword(val index: Int, val mcs: Int, val order: Int, val meanMcs: Double? = null, val records: Int = 1)
 
     /** TS 36.213 table 7.1.7.1-1 (up to 64QAM): TBS index for MCS 0…28. */
     private val ITBS_64 = intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 10, 11, 12, 13, 14, 15, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26)
@@ -2057,10 +2052,11 @@ object SdmDecode {
     /**
      * Splits a carrier's downlink rate between codewords 0 and 1. Shannon counts the rate per carrier only, so each
      * codeword's share follows its transport block size: TBS index from its MCS (in the table the modulation orders
-     * fit; 64QAM when both fit), times its layers at ranks 3 and 4 (codeword 1 takes two at rank 3, both at rank 4).
-     * A retransmitted codeword (MCS 29…31) gets the other's size. Null without a codeword.
+     * fit; 64QAM when both fit), times its layers at ranks 3 and 4 (codeword 1 takes two at rank 3, both at rank 4);
+     * codeword 1's also times [second], the share of the TTIs it came in ([secondShare]). A retransmitted codeword
+     * (MCS 29…31) gets the other's size. Null without a codeword.
      */
-    fun codewordShares(words: List<Codeword>, rank: Int?): List<Double>? {
+    fun codewordShares(words: List<Codeword>, rank: Int?, second: Double = 1.0): List<Double>? {
         if (words.isEmpty()) return null
         if (words.size == 1) return List(2) { if (it == words[0].index) 1.0 else 0.0 }
         val to256 = words.any { order256(it.mcs) == it.order && order64(it.mcs) != it.order }
@@ -2069,20 +2065,49 @@ object SdmDecode {
         val known = sizes.filterNotNull()
         val layers = { index: Int -> when (rank) { 3 -> if (index == 0) 1 else 2; 4 -> 2; else -> 1 } }
         val weights = DoubleArray(2)
-        words.forEachIndexed { n, word -> weights[word.index] = (sizes[n] ?: known.firstOrNull() ?: 1).toDouble() * layers(word.index) }
+        words.forEachIndexed { n, word ->
+            weights[word.index] = (sizes[n] ?: known.firstOrNull() ?: 1).toDouble() * layers(word.index) * (if (word.index == 1) second else 1.0)
+        }
         val sum = weights.sum()
         return weights.map { it / sum }
     }
 
     /**
-     * An LTE carrier's layers. The modem counts none, so they come from the last block's codewords (TS 36.211
-     * 6.3.3.2): one codeword maps to one layer, two to as many as the rank (1 + 1, 1 + 2 at rank 3, 2 + 2 at rank 4).
-     * Null without a codeword.
+     * The longest a 0x12 record's block counts were seen to cover, ms: firmware sends the record every 200 ms or every
+     * second, each counting since the one before.
      */
-    fun lteLayers(words: List<Codeword>, rank: Int?): Double? = when (words.size) {
-        0 -> null
-        1 -> 1.0
-        else -> maxOf(2, rank ?: 2).toDouble()
+    private const val RECORD_MS_MAX = 1_000
+
+    /**
+     * The most ms [records] 0x12 records of a [span] ms second can cover, for helpers that do not measure it (before
+     * v37): n records a period apart fit in a span only with a period up to span / (n − 1).
+     */
+    internal fun recordsWindow(records: Long, span: Long): Long =
+        if (records >= 2 && span > 0) minOf(records * RECORD_MS_MAX, (records * span + records - 2) / (records - 1)) else records * RECORD_MS_MAX
+
+    /**
+     * The share of an LTE carrier's scheduled TTIs that carried codeword 1, 0…1; null without a codeword. A 0x12
+     * record names the codewords of one TTI only, so the records naming codeword 1 are a sample of one to five a
+     * second. Its block count covers every TTI since the record before, at most two a TTI, so blocks beyond one a TTI
+     * over the [Granted.window] came in pairs: a floor the sample is raised to, as one TTI misses pairs on a busy
+     * carrier. More than two a TTI is no real count (an SCell's counter while the CA list is reordered): no floor.
+     */
+    fun secondShare(down: Granted): Double? {
+        if (down.codewords.isEmpty() || down.records <= 0) return null
+        val named = (down.codewords.firstOrNull { it.index == 1 }?.records ?: 0).toDouble() / down.records
+        val window = down.window
+        val floor = if (window > 0 && down.blocks <= 2L * window) down.blocks.toDouble() / window - 1 else 0.0
+        return maxOf(named, floor).coerceIn(0.0, 1.0)
+    }
+
+    /**
+     * An LTE carrier's mean layers over its scheduled TTIs. The modem counts none: one codeword maps to one layer, two
+     * to as many as the rank (TS 36.211 6.3.3.2: 1 + 1, 1 + 2 at rank 3, 2 + 2 at rank 4), the second one in
+     * [secondShare] of the TTIs. Null without a codeword.
+     */
+    fun lteLayers(down: Granted, rank: Int?): Double? {
+        val second = secondShare(down) ?: return null
+        return 1 + second * (maxOf(2, rank ?: 2) - 1)
     }
 
     class Scheduled(
@@ -2163,10 +2188,6 @@ object SdmDecode {
     private fun majority(counts: List<Long>, names: List<String>): String? =
         counts.withIndex().filter { it.value > 0 }.maxByOrNull { it.value }?.let { names.getOrNull(it.index) }
 
-    /** The MCS table the NR uplink last used, as its block sizes showed (true: up to 256QAM); null until known. */
-    @Volatile
-    private var uplinkTo256: Boolean? = null
-
     /** Modulation order by MCS (TS 38.214 tables 5.1.3.1-1 and 5.1.3.1-2 for [to256]); 0 for retransmission indices. */
     private fun order(mcs: Int, to256: Boolean): Int = when {
         to256 -> when (mcs) { in 0..4 -> 2; in 5..10 -> 4; in 11..19 -> 6; in 20..27 -> 8; else -> 0 }
@@ -2179,16 +2200,18 @@ object SdmDecode {
      * the 64QAM table / only the 256QAM table, power sum (dBm × 10), then grants by MCS (32 halves), (helper v22+)
      * kbit of blocks sent including repeats (the uplink PHY rate), and (v28+) the most layers a primary cell PUSCH
      * used (0xF1 11 "UL Layer"; 0 none), i.e. the uplink rank. The modulation needs the table: taken from block
-     * sizes, or from the last window where they showed it.
+     * sizes, or from the last window where they showed it ([SdmState.uplinkTo256], the stream's).
      */
-    fun nrScheduledUp(p: Bytes): Granted? {
+    fun nrScheduledUp(p: Bytes, state: SdmState): Granted? {
         val grants = p.u32(4)
         val sent = p.u32(20)
         if (grants <= 0 && sent <= 0) return null
         val by64 = p.u32(32)
         val by256 = p.u32(36)
-        if (by64 != by256) uplinkTo256 = by256 > by64
-        val table = uplinkTo256
+        val table = synchronized(state) {
+            if (by64 != by256) state.uplinkTo256 = by256 > by64
+            state.uplinkTo256
+        }
         val byMcs = (0 until 32).map { p.u16(44 + it * 2).toLong() }
         // Retransmission indices: 28…31 in the 256QAM table, 29…31 in the other (also when the table is unknown).
         val firstRepeat = if (table == true) 28 else 29
@@ -2227,9 +2250,9 @@ object SdmDecode {
      * no power is null. v32 appends each carrier's exact bytes sent (with repeats) and of new data, since whole kbit
      * round a sparse SCell uplink to 0; v31 logs lack them and use the kbit.
      */
-    fun nrScheduledUpCarriers(p: Bytes): List<UpCarrier?> {
+    fun nrScheduledUpCarriers(p: Bytes, state: SdmState): List<UpCarrier?> {
         val span = p.u32(0)
-        val firstRepeat = if (uplinkTo256 == true) 28 else 29
+        val firstRepeat = if (synchronized(state) { state.uplinkTo256 } == true) 28 else 29
         return (0 until 4).map { k ->
             val at = 4 + 144 * k
             val grants = p.u32(at)
@@ -2279,7 +2302,7 @@ object SdmDecode {
         Granted(
             rbs = rbs.toDouble(), mcs = words.map { it.mcs }.filter { it in 0..28 }.takeIf { it.isNotEmpty() }?.average(),
             modulation = words.map { ORDERS.getValue(it.order) }.distinct().joinToString(" / ").ifEmpty { null },
-            bler = failed * 100.0 / (taken + failed), blocks = taken + failed, codewords = words,
+            bler = failed * 100.0 / (taken + failed), blocks = taken + failed, codewords = words, records = 1, window = RECORD_MS_MAX,
         )
     }
 
@@ -2298,19 +2321,20 @@ object SdmDecode {
      * for each of 8 carriers in CA list order: records it was scheduled in, RBs, blocks received and failed, each
      * codeword's MCS sum and count, then each codeword's records by QPSK … 1024QAM. Null for a carrier not scheduled
      * in the second. RBs are the records' mean, MCS the codewords' mean, errors over the second's blocks, modulation
-     * each codeword's most frequent one.
+     * each codeword's most frequent one. From v37 a word per carrier after the 8: the ms its records' counts cover.
      */
     fun lteDownSecond(p: Bytes): List<Granted?> = (0 until 8).map { index ->
         fun word(k: Int): Long = p.u32(4 + 4 * (index * 18 + k)).toLong() and 0xFFFFFFFFL
         val records = word(0)
         if (records <= 0) return@map null
         val blocks = word(2) + word(3)
+        val covered = p.u32(4 + 4 * (8 * 18 + index)).toLong() and 0xFFFFFFFFL
         val words = (0..1).mapNotNull { w ->
             val orders = (0 until 5).map { word(8 + 5 * w + it) }
             val most = orders.indices.maxBy { orders[it] }.takeIf { orders[it] > 0 } ?: return@mapNotNull null
             val count = word(5 + 2 * w)
             val mean = if (count > 0) word(4 + 2 * w).toDouble() / count else null
-            Codeword(w, mean?.roundToInt() ?: 31, (most + 1) * 2, meanMcs = mean)
+            Codeword(w, mean?.roundToInt() ?: 31, (most + 1) * 2, meanMcs = mean, records = orders.sum().coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
         }
         val mcsCount = word(5) + word(7)
         Granted(
@@ -2318,7 +2342,8 @@ object SdmDecode {
             mcs = if (mcsCount > 0) (word(4) + word(6)).toDouble() / mcsCount else null,
             modulation = words.map { ORDERS.getValue(it.order) }.distinct().joinToString(" / ").ifEmpty { null },
             bler = if (blocks > 0) word(3) * 100.0 / blocks else null, blocks = blocks.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
-            codewords = words,
+            codewords = words, records = records.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+            window = (covered.takeIf { it > 0 } ?: recordsWindow(records, p.u32(0).toLong() and 0xFFFFFFFFL)).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
         )
     }
 
@@ -2582,12 +2607,12 @@ object SdmDecode {
     /** The carriers in DiagStats form (Qualcomm's diagnostics fill in more fields). */
     private fun diag(
         carriers: List<Carrier>, antennas: List<Antennas>, quality: List<Quality>, tx: Double?, nr: List<NrLeg>, layers: NrLayerRates?,
-        scheduled: Scheduled, extra: Extra,
+        scheduled: Scheduled, extra: Extra, state: SdmState,
     ): DiagStats = DiagStats(
         windowMs = 1_000,
         rtpDown = extra.rtpDown, rtpUp = extra.rtpUp,
         nrLayers = layers?.takeIf { nr.isNotEmpty() }?.copy(phyDown = scheduled.nrDown?.mbps),
-        nr = nrDiag(nr, scheduled),
+        nr = nrDiag(nr, scheduled, state),
         nrDownByCarrier = scheduled.nrCarriers.isNotEmpty(),
         nrUpByCarrier = scheduled.nrUpCarriers.isNotEmpty(),
         carriers = carriers.mapIndexed { slot, c ->
@@ -2605,7 +2630,7 @@ object SdmDecode {
                 transportBlocks = down?.blocks ?: 0, mbps = c.dlKbps / 1000.0, ulMbps = (c.ulKbps / 1000.0).takeIf { c.ulKbps > 0 },
                 bler = down?.bler, mcs = down?.mcs, rbs = down?.rbs, modulation = down?.modulation,
                 rank = c.rank, transmissionMode = c.transmissionMode,
-                layers = down?.let { lteLayers(it.codewords, c.rank) },
+                layers = down?.let { lteLayers(it, c.rank) },
                 // Receive antennas as the modem reports them (0x06); in a log without that item, antennas with an RSRP.
                 txAntennas = lteTxAntennas(phy?.enbAntennas, c.transmissionMode), rxAntennas = phy?.rxAntennas ?: chains?.count { it != null }?.takeIf { it > 0 },
                 mods = extra.mods?.let { lteMods(it, c.index) },
@@ -2623,7 +2648,7 @@ object SdmDecode {
                 pmi = told?.pmi, reportedRank = told?.rank,
                 // The modem counts no blocks by rank: the last reported rank stands for the whole window.
                 ranks = told?.rank?.takeIf { it in 1..4 }?.let { rank -> List(4) { if (it == rank - 1) 1L else 0L } },
-                cwMbps = down?.let { codewordShares(it.codewords, c.rank) }?.map { it * c.dlKbps / 1000.0 },
+                cwMbps = down?.let { codewordShares(it.codewords, c.rank, secondShare(it) ?: 1.0) }?.map { it * c.dlKbps / 1000.0 },
                 cwMcs = down?.codewords?.takeIf { it.isNotEmpty() }?.let { words ->
                     List(2) { index -> words.firstOrNull { it.index == index }?.let { word -> word.meanMcs ?: word.mcs.takeIf { it in 0..28 }?.toDouble() } }
                 },

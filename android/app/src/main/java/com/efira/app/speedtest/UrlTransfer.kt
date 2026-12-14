@@ -193,6 +193,7 @@ class UrlTransfer(
                 } catch (e: IOException) {
                     if (System.nanoTime() >= deadline.get() || !context.isActive) return
                     failure.compareAndSet(null, e)
+                    if ((e as? HttpStatus)?.rateLimited == true) return
                     if (carried) failures = 0
                     carried = false
                     if (once || ++failures >= MAX_FAILURES) return
@@ -207,7 +208,7 @@ class UrlTransfer(
             calls += call
             try {
                 call.execute().use { response ->
-                    if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+                    if (!response.isSuccessful) throw HttpStatus(response.code)
                     if (upload) {
                         response.body.bytes()
                         return

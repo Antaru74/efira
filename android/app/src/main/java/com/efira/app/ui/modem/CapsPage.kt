@@ -139,7 +139,7 @@ private fun EditorSwitch(open: Boolean, content: @Composable androidx.compose.fo
     ) { shown -> Column(Modifier.fillMaxSize()) { content(shown) } }
 }
 
-private enum class ComboKind { LTE, ENDC, NRCA, NRDC }
+internal enum class ComboKind { LTE, ENDC, NRCA, NRDC }
 
 /**
  * Qualcomm (root): combinations are caught whenever the modem logs them while building its capabilities
@@ -148,7 +148,9 @@ private enum class ComboKind { LTE, ENDC, NRCA, NRDC }
  * the re-attach and an MBN switch affect the network.
  *
  * Pixel Shannon (root): combinations come from the modem's .binarypb files (modem/sec/ShannonCombos) and are edited
- * through the root module (CapsUeCapEdit); NV writes keep the old values (CapsShannonNv). Nothing here is per SIM.
+ * through the root module (CapsUeCapEdit); NV writes keep the old values (CapsShannonNv). Nothing here is per SIM, but
+ * where the files can't give this phone's lists — none at all (Exynos 5123), or files of the whole phone series (Exynos
+ * 5300): there CA shows the SIM's last UE Capability Information (CapsSent).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -170,6 +172,14 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
     var files by remember { mutableStateOf<ShannonCombos.Result?>(null) }
     var lteChoice by rememberSaveable { mutableStateOf<String?>(null) }
     var noLog by remember { mutableStateOf(false) }
+    // No combination files on this phone at all, or only those of its whole series ([seriesFiles]): reading again
+    // won't change that. CA then shows the SIM's last UE Capability Information (SentCombos), which is per SIM.
+    var noFiles by remember { mutableStateOf(false) }
+    var seriesFiles by remember { mutableStateOf(false) }
+    var sent by remember { mutableStateOf<SentCapability?>(null) }
+    // Series files: EN-DC and NR CA of this phone's hardware variant, once its last answer confirms the variant.
+    var variant by remember { mutableStateOf<VariantCombos?>(null) }
+    var sentShare by remember { mutableStateOf<Pair<SentCapability, Pair<com.efira.app.modem.qc.CaComboSet, ComboSource>>?>(null) }
     val set = if (shannon) files?.set else slot?.let { all[it] }
     var part by rememberSaveable { mutableStateOf(CapsPart.MODEM) }
     var shannonPart by rememberSaveable { mutableStateOf(CapsPart.MODEM) }
@@ -209,11 +219,16 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
         filesError = null
         scope.launch {
             try {
-                files = modem.shannonCombos(choice)
+                val read = modem.shannonCombos(choice)
+                files = read
                 noLog = false
+                seriesFiles = read.series != null
+                noFiles = seriesFiles
             } catch (failure: ShannonCombos.Failure) {
                 noLog = failure.kind == ShannonCombos.Failure.Kind.NO_LOG
-                if (!noLog) filesError = failure.message ?: failure.kind.name
+                seriesFiles = failure.kind == ShannonCombos.Failure.Kind.SERIES_FILES
+                noFiles = failure.kind == ShannonCombos.Failure.Kind.NO_FILES || seriesFiles
+                if (!noLog && !noFiles) filesError = failure.message ?: failure.kind.name
             } catch (failure: Exception) {
                 filesError = failure.message ?: failure.javaClass.simpleName
             }
@@ -321,20 +336,44 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
             efsLock.asking = false
         }
     }
-    ComboShareSheet(sharing, { sharing = false }, set, shown, files?.takeIf { shannon }?.sources.orEmpty())
+    // Series files: a new answer may come with a new log of the modem's, so the files are read again.
+    LaunchedEffect(sent?.message) { if (shannon && files?.series != null && sent != null) readFiles() }
+    // Combinations from a UE Capability Information are shared as Signaling shares them: with where they went; those of
+    // the phone's variant ([variant]) as the files' are.
+    val sentMode = shannon && noFiles
+    val viaVariant = variant.takeIf { sentMode }
+    val app = stringResource(R.string.app_name)
+    LaunchedEffect(sharing, sent) {
+        val now = sent
+        if (!sharing || !sentMode || viaVariant != null || now == null || slot == null || sentShare?.first === now) return@LaunchedEffect
+        val session = modem.session.value
+        sentShare = now to kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            capabilityShare(context, app, now.message, now.overview, session?.let { capabilityOrigin(it, slot, now.message.at) }, modem.decoder::capabilityContainers)
+        }
+    }
+    val sentShared = sentShare?.takeIf { it.first === sent }?.second
+    val fromSent = sentMode && viaVariant == null
+    ComboShareSheet(
+        if (fromSent) sharing && sentShared != null else sharing, { sharing = false },
+        when { viaVariant != null -> viaVariant.set; fromSent -> sentShared?.first; else -> set }, shown,
+        if (fromSent) emptyList() else files?.takeIf { shannon }?.sources.orEmpty(), if (fromSent) sentShared?.second else null,
+    )
     androidx.activity.compose.BackHandler(shannon && editing && shannonShown == CapsPart.CA) { editing = false }
     CompositionLocalProvider(LocalCapsBottom provides bottom) {
     Column(Modifier.fillMaxSize()) {
-        val line = listOf(sourceTitle(source), simLine(sim.takeUnless { shannon })).filter { it.isNotEmpty() }.joinToString(" · ")
-        // On Shannon only the SIM part is per SIM: the switch shows there alone.
-        ModemTitleBar(AnnotatedString(stringResource(R.string.nav_modem_info)), line, sims, picked, onSim, simSwitch = !shannon || shannonShown == CapsPart.SIM, leading = {
+        // On Shannon only the SIM part is per SIM, and CA where it comes from the SIM's UE Capability Information: the
+        // switch shows there alone.
+        val perSim = !shannon || shannonShown == CapsPart.SIM || (shannonShown == CapsPart.CA && sentMode)
+        val line = listOf(sourceTitle(source), simLine(sim.takeIf { perSim })).filter { it.isNotEmpty() }.joinToString(" · ")
+        ModemTitleBar(AnnotatedString(stringResource(R.string.nav_modem_info)), line, sims, picked, onSim, simSwitch = perSim, leading = {
             if (fishing || reading || readingFiles) Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { Spinner(colors.mutedForeground) }
             if (mediatek && part == CapsPart.SIM && !waitsForShizuku) HeaderIcon(R.drawable.ic_refresh, stringResource(R.string.modem_caps_reread)) { read() }
             if (visible && !mediatek) {
                 if (shannon) {
-                    if (shannonShown == CapsPart.CA && set != null && !set.empty) HeaderIcon(R.drawable.ic_share, stringResource(R.string.modem_caps_share)) { sharing = true }
-                    if (shannonShown == CapsPart.CA && files != null && !editing) HeaderIcon(R.drawable.ic_edit, stringResource(R.string.uecap_edit)) { editing = true }
-                    if (shannonShown == CapsPart.CA) HeaderIcon(R.drawable.ic_refresh, stringResource(R.string.modem_caps_reread)) { readFiles() }
+                    if (shannonShown == CapsPart.CA && (if (sentMode) sent != null else set != null && !set.empty)) HeaderIcon(R.drawable.ic_share, stringResource(R.string.modem_caps_share)) { sharing = true }
+                    if (shannonShown == CapsPart.CA && files != null && files?.series == null && !editing) HeaderIcon(R.drawable.ic_edit, stringResource(R.string.uecap_edit)) { editing = true }
+                    // Without files there is nothing to reread: the lists follow the session by themselves.
+                    if (shannonShown == CapsPart.CA && !sentMode) HeaderIcon(R.drawable.ic_refresh, stringResource(R.string.modem_caps_reread)) { readFiles() }
                     if (shannonShown == CapsPart.MODEM) HeaderIcon(R.drawable.ic_refresh, stringResource(R.string.modem_caps_reread)) { modemRefresh++ }
                     if (shannonShown == CapsPart.SIM && !reading) HeaderIcon(R.drawable.ic_refresh, stringResource(R.string.modem_caps_reread)) { simAsked++ }
                 } else when {
@@ -456,13 +495,42 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
                             if (shannon) filesError?.let { Problem(stringResource(R.string.modem_caps_read_failed, it)) }
                             if (fishing) Text(stringResource(R.string.modem_caps_waiting), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                             if (shannon && (set == null || set.empty)) {
-                                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(bottom = LocalCapsBottom.current)) {
-                                    Spacer(Modifier.height(8.dp))
-                                    when {
-                                        noLog -> CardNote(stringResource(R.string.modem_caps_shannon_none))
-                                        readingFiles -> Text(stringResource(R.string.modem_caps_shannon_reading), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                                // No files of this phone: the combinations come from the SIM's UE Capability Information.
+                                androidx.compose.animation.AnimatedContent(
+                                    noFiles, Modifier.weight(1f, fill = false),
+                                    transitionSpec = {
+                                        androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(220, delayMillis = 40)) togetherWith
+                                            androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(150))
+                                    },
+                                    label = "shannonNoFiles",
+                                ) { without ->
+                                    if (without) {
+                                        Column(Modifier.fillMaxSize()) { SentCombos(modem, slot, seriesFiles, files?.series, { sent = it }, { variant = it }) { shown = it } }
+                                    } else {
+                                        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = LocalCapsBottom.current)) {
+                                            Spacer(Modifier.height(8.dp))
+                                            val note = when {
+                                                noLog -> R.string.modem_caps_shannon_none
+                                                readingFiles -> R.string.modem_caps_shannon_reading
+                                                else -> null
+                                            }
+                                            androidx.compose.animation.AnimatedContent(
+                                                note,
+                                                transitionSpec = {
+                                                    androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(220, delayMillis = 40)) togetherWith
+                                                        androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(150))
+                                                },
+                                                label = "shannonFilesNote",
+                                            ) { shown ->
+                                                when (shown) {
+                                                    null -> Spacer(Modifier.fillMaxWidth())
+                                                    R.string.modem_caps_shannon_reading -> Text(stringResource(shown), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
+                                                    else -> CardNote(stringResource(shown))
+                                                }
+                                            }
+                                            AppButton(stringResource(R.string.modem_caps_reread), { readFiles() }, Modifier.fillMaxWidth().padding(16.dp), enabled = !readingFiles)
+                                        }
                                     }
-                                    AppButton(stringResource(R.string.modem_caps_reread), { readFiles() }, Modifier.fillMaxWidth().padding(16.dp), enabled = !readingFiles)
                                 }
                             } else if (set == null || set.empty) {
                                 Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(bottom = LocalCapsBottom.current)) {
@@ -536,17 +604,17 @@ internal fun CombosSummary(set: CaComboSet) {
     set.endc?.takeIf { it.isNotEmpty() }?.let { endc ->
         val nr = endc.flatMap { it.bands }.filter { it.nr }.map { it.band }.distinct().sorted()
         val lte = endc.flatMap { it.bands }.filter { !it.nr }.map { it.band }.distinct().sorted()
-        CapsLine(stringResource(R.string.modem_caps_endc_nr), nr.joinToString(" ") { "n$it" })
-        CapsLine(stringResource(R.string.modem_caps_endc_lte), lte.joinToString(" ") { "B$it" })
+        CapsBands(stringResource(R.string.modem_caps_endc_nr), nr.map { "n$it" })
+        CapsBands(stringResource(R.string.modem_caps_endc_lte), lte.map { "B$it" })
     }
     set.lte?.takeIf { it.isNotEmpty() }?.let { lte ->
         // Bands with four layers in some combination: the phone's 4×4 MIMO bands.
         val four = lte.flatMap { it.bands }.filter { band -> band.dlLayers.any { it >= 4 } }.map { it.band }.distinct().sorted()
-        if (four.isNotEmpty()) CapsLine("4×4 MIMO", four.joinToString(" ") { "B$it" })
+        if (four.isNotEmpty()) CapsBands("4×4 MIMO", four.map { "B$it" })
     }
     // Bands with six or eight receive antennas somewhere (X105), four layers each.
     val many = remember(set) { ComboShareText.manyRx(set) }
-    for ((rx, bands) in many) CapsLine("4×$rx MIMO", bands.joinToString(" "))
+    for ((rx, bands) in many) CapsBands("4×$rx MIMO", bands)
     if (set.unknown.isNotEmpty()) Problem(stringResource(R.string.modem_caps_unknown, set.unknown.joinToString(", ")))
     val versions = set.files.ifEmpty { listOfNotNull(set.lteVersion?.let { "0xB0CD v$it" }, set.nrVersion?.let { "0xB826 v$it" }) }.joinToString(", ")
     Text(
@@ -561,12 +629,28 @@ internal fun CapsHeading(text: String) {
 }
 
 @Composable
-internal fun CapsLine(title: String, value: String) {
+internal fun CapsLine(title: String, value: String) = CapsLine(title, AnnotatedString(value))
+
+@Composable
+internal fun CapsLine(title: String, value: AnnotatedString) {
     val colors = appColors
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp)) {
         Text(title, style = AppType.smMedium, color = colors.foreground, modifier = Modifier.width(104.dp))
         Text(value, style = AppType.sm, color = colors.foreground, modifier = Modifier.weight(1f))
     }
+}
+
+/** A line of bands ("B3 B20", "n78"), each also its highlight key; highlighted ones in their colours. */
+@Composable
+private fun CapsBands(title: String, bands: List<String>) {
+    val ink = appColors.foreground
+    val highlights = LocalHighlights.current
+    CapsLine(title, buildAnnotatedString {
+        bands.forEachIndexed { index, band ->
+            if (index > 0) append(" ")
+            withStyle(SpanStyle(color = highlights.tint(ink, band))) { append(band) }
+        }
+    })
 }
 
 @Composable
@@ -585,11 +669,13 @@ internal fun androidx.compose.foundation.layout.ColumnScope.ComboTabs(
     nrca: List<CaCombo>?,
     nrdc: List<CaCombo>? = null,
     fold: ComboFold? = null,
+    /** The list shown first where there is one. */
+    first: ComboKind = ComboKind.LTE,
     onShown: ((ComboShown) -> Unit)? = null,
 ) {
     // The head over the list folds away as it scrolls; the caller's own lines above fold with it when it hands [fold].
     val head = fold ?: rememberComboFold()
-    var kind by rememberSaveable { mutableStateOf(ComboKind.LTE) }
+    var kind by rememberSaveable { mutableStateOf(first) }
     var picked by remember { mutableStateOf(emptySet<String>()) }
     var only by remember { mutableStateOf(false) }
     var repeatsHidden by remember { mutableStateOf(false) }
@@ -819,17 +905,18 @@ private fun ComboSearch(query: String, onQuery: (String) -> Unit, focusAsked: Bo
 
 private fun chipName(band: String): String = if (band.startsWith("n")) band else "B$band"
 
-internal fun downlink(combo: CaCombo, ink: Color, nr: Color, muted: Color): AnnotatedString = buildAnnotatedString {
+internal fun downlink(combo: CaCombo, ink: Color, nr: Color, muted: Color, highlights: HighlightInks? = null): AnnotatedString = buildAnnotatedString {
     combo.downBands.forEachIndexed { index, band ->
         if (index > 0) withStyle(SpanStyle(color = muted)) { append(" + ") }
-        withStyle(SpanStyle(color = if (band.nr) nr else ink, fontWeight = FontWeight(600))) { append(band.name + band.dlClass) }
+        val color = if (band.nr) nr else ink
+        withStyle(SpanStyle(color = highlights?.tint(color, bandKey(band)) ?: color, fontWeight = FontWeight(600))) { append(band.name + band.dlClass) }
         withStyle(SpanStyle(color = muted, fontSize = 9.sp, baselineShift = BaselineShift.Superscript)) { append(band.dlLayersText) }
         // A slight shift, not a full subscript, which would hang below the line and make the row taller.
         if (band.dlMhz.isNotEmpty()) withStyle(SpanStyle(color = muted, fontSize = 9.sp, baselineShift = BaselineShift(-0.15f))) { append(band.mhzText) }
     }
 }
 
-internal fun uplink(combo: CaCombo, ink: Color, muted: Color): AnnotatedString = buildAnnotatedString {
+internal fun uplink(combo: CaCombo, ink: Color, muted: Color, highlights: HighlightInks? = null): AnnotatedString = buildAnnotatedString {
     val up = combo.bands.filter { it.ulClass != null }
     if (up.isEmpty()) {
         withStyle(SpanStyle(color = muted)) { append("—") }
@@ -837,7 +924,7 @@ internal fun uplink(combo: CaCombo, ink: Color, muted: Color): AnnotatedString =
     }
     up.forEachIndexed { index, band ->
         if (index > 0) withStyle(SpanStyle(color = muted)) { append(" + ") }
-        withStyle(SpanStyle(color = ink, fontWeight = FontWeight(600))) { append(band.name + band.ulClass) }
+        withStyle(SpanStyle(color = highlights?.tint(ink, bandKey(band)) ?: ink, fontWeight = FontWeight(600))) { append(band.name + band.ulClass) }
         if (band.ulLayers.any { it > 1 }) withStyle(SpanStyle(color = muted, fontSize = 9.sp, baselineShift = BaselineShift.Superscript)) { append(band.ulLayers.joinToString("")) }
     }
 }

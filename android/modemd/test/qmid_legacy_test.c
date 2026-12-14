@@ -1,6 +1,6 @@
 /*
- * qmid_legacy_test.c: the QMI helper's own modem layer (efira-qmid.c, not the fake of qmid_test.c) on a 4.x kernel that
- * has no QRTR: the socket falls back to the older IPC router (AF_MSM_IPC), a service is found by the router's lookup
+ * qmid_legacy_test.c: the QMI helper's own modem layer (efira-qmid.c, not the fake of qmid_test.c) on a kernel without
+ * QRTR: the socket falls back to the older IPC router (AF_MSM_IPC), a service is found by the router's lookup
  * ioctl and a message goes to a node and a port in the router's address. Also that a phone with QRTR keeps using it and
  * that only a missing QRTR, not any refusal, makes the helper change over. Runs on the computer:
  *   cc -Wall -I android/modemd/test/host -o /tmp/qmid_legacy_test android/modemd/test/qmid_legacy_test.c && /tmp/qmid_legacy_test
@@ -21,8 +21,14 @@
 #include <time.h>
 #include <unistd.h>
 #include <linux/qrtr.h>
+/* Linux names a macOS libc lacks; <linux/qrtr.h> comes from test/host there. */
 #ifndef SOCK_CLOEXEC
 #define SOCK_CLOEXEC 0
+#endif
+#ifndef SO_PEERCRED
+#define SO_PEERCRED 0
+struct ucred { int pid, uid, gid; };
+#define accept4(a, b, c, d) accept(a, b, c)
 #endif
 
 /* The helper's socket calls go to the test's fakes. */
@@ -78,7 +84,10 @@ static int made_up_ioctl(int fd, unsigned long request, void *argument) {
 
 static ssize_t made_up_sendto(int fd, const void *bytes, size_t n, int flags, const struct sockaddr *to, socklen_t size) {
     (void)fd, (void)bytes, (void)flags;
-    sent_family = to->sa_family;
+    /* Both addresses start with a 16-bit family; a BSD struct sockaddr puts a length byte there instead. */
+    unsigned short family;
+    memcpy(&family, to, sizeof family);
+    sent_family = family;
     sent_size = size;
     memset(&sent_to, 0, sizeof sent_to);
     memcpy(&sent_to, to, size < sizeof sent_to ? size : sizeof sent_to);

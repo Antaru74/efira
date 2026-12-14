@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Speed test: request the mobile network alongside Wi-Fi. -->
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <!-- Script steps and speed tests to addresses on the local network: Android 17 closes them to the app without it. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <!-- Phone position on the map; Android also gates cell info behind location. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
@@ -36,6 +38,9 @@
         <package android:name="com.sec.android.RilServiceModeApp" />
         <package android:name="com.samsung.android.app.telephonyui" />
         <package android:name="com.samsung.hiddennetworksetting" />
+        <!-- Android's band mode page: com.android.phone on Android 11–13, Settings before. -->
+        <package android:name="com.android.phone" />
+        <package android:name="com.android.settings" />
         <!-- Car mode voice: the speech engine (Android 11+ exposes it only when declared here). -->
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />

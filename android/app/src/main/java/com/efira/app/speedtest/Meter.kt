@@ -58,12 +58,12 @@ class TransferResult(
  * ([Figure]), auto counts and packet loss ([startPacketLoss]).
  *
  * [streams]: connection count, or [SpeedOptions.AUTO_STREAMS] for a multi-connection mode that starts at 18
- * connections and grows to 21–26 within a few seconds.
+ * connections and grows to 21–26 within a few seconds; a provider may allow fewer ([SpeedProvider.mostStreams]).
  */
 class Meter(
     private val client: OkHttpClient,
     private val server: SpeedServer,
-    private val streams: Int,
+    streams: Int,
     /** Also counts every byte moved (a script's data limit); null for a plain test. */
     private val moved: AtomicLong? = null,
     /** UDP socket on the tested network for packet loss ([startPacketLoss]); null for script steps. */
@@ -71,6 +71,12 @@ class Meter(
 ) {
     /** A provider server's own protocol for the whole test; null for HTTP servers. */
     private val protocol: Protocol? = server.kind.provider?.protocol(client, server)
+
+    /** Connections asked for, within the provider's most ([SpeedProvider.mostStreams]). */
+    private val streams: Int = server.kind.provider?.mostStreams?.takeIf { streams != SpeedOptions.AUTO_STREAMS }?.let { minOf(streams, it) } ?: streams
+
+    /** Where the measuring server is, once the ping has found it ([Protocol.place]); null: the picked server's location. */
+    val place: String? get() = protocol?.place
 
     /** Loaded pings use their own connection (a pool of one). */
     private val pingerLazy = lazy { client.newBuilder().connectionPool(ConnectionPool(1, 1, TimeUnit.MINUTES)).build() }
@@ -119,7 +125,7 @@ class Meter(
                 }
             }
         }
-        summary(samples)!!
+        pingSummary(samples)!!
     }
 
     /**
@@ -134,24 +140,31 @@ class Meter(
 
     private suspend fun transfer(
         upload: Boolean,
-        minMs: Long,
-        maxMs: Long,
+        minAsked: Long,
+        maxAsked: Long,
         onLatency: (Double) -> Unit,
         onStreams: (Int) -> Unit,
         onTick: (Double, Double, Double, Float) -> Unit,
     ): TransferResult = coroutineScope {
+        // A provider's servers may end a direction sooner ([SpeedProvider.longestSeconds]).
+        val maxMs = server.kind.provider?.longestSeconds?.let { minOf(maxAsked, it * 1000L) } ?: maxAsked
+        val minMs = minOf(minAsked, maxMs)
         val auto = streams == SpeedOptions.AUTO_STREAMS
         // Providers may set their own auto counts ([Protocol.autoFirst], [Protocol.autoMost], [Protocol.autoStreams]).
         val most = when {
             !auto -> streams
-            else -> protocol?.autoMost(upload) ?: if (upload) AUTO_MOST_UP else AUTO_MOST
+            else -> minOf(protocol?.autoMost(upload) ?: if (upload) AUTO_MOST_UP else AUTO_MOST, server.kind.provider?.mostStreams ?: Int.MAX_VALUE)
+        }
+        var count = when {
+            !auto -> streams
+            else -> minOf(most, protocol?.autoFirst(upload) ?: if (upload) AUTO_FIRST_UP else AUTO_FIRST_DOWN)
         }
         // Own threads: each stream blocks one, and a typed-in count may exceed the IO pool's 64.
         val io = Dispatchers.IO.limitedParallelism(most + 1)
         val counter = AtomicLong()
         val calls = ConcurrentHashMap.newKeySet<Call>()
         // Closing a provider's connections at the end unblocks their pending I/O.
-        protocol?.open()
+        protocol?.open(upload, maxMs, count)
         val failure = AtomicReference<IOException?>(null)
         val stats = if (protocol != null && upload) protocol.uploadCount(maxMs) else null
         val started = System.nanoTime()
@@ -185,10 +198,6 @@ class Meter(
             }
         }
 
-        var count = when {
-            !auto -> streams
-            else -> protocol?.autoFirst(upload) ?: if (upload) AUTO_FIRST_UP else AUTO_FIRST_DOWN
-        }
         addStreams(count)
         onStreams(count)
 
@@ -332,7 +341,7 @@ class Meter(
         val bitsPerSecond = figure?.figure(end, points.last().second, 1.0) ?: result(points, warmUntil(end, settle, addedAt), settle)
         val loaded = synchronized(latencies) { latencies.toList() }
         TransferResult(
-            bitsPerSecond, curve, total, end, if (protocol != null) protocol.pingResult(loaded) else summary(loaded), count,
+            bitsPerSecond, curve, total, end, if (protocol != null) protocol.pingResult(loaded) else pingSummary(loaded), count,
             peakBps = maxOf(peak, bitsPerSecond).takeIf { it > 0 },
             averageBps = if (end > start.first) (points.last().second - start.second) * 8_000.0 / (end - start.first) else 0.0,
         )
@@ -356,7 +365,7 @@ class Meter(
             calls += call
             try {
                 call.execute().use { response ->
-                    if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+                    if (!response.isSuccessful) throw HttpStatus(response.code)
                     if (!upload) {
                         val source = response.body.source()
                         while (System.nanoTime() < deadline.get()) {
@@ -376,6 +385,7 @@ class Meter(
                 // Cut at the deadline, or this connection failed; the others continue.
                 if (System.nanoTime() >= deadline.get() || !context.isActive) break
                 failure.compareAndSet(null, e)
+                if ((e as? HttpStatus)?.rateLimited == true) break
                 if (carried) failures = 0
                 carried = false
                 if (++failures >= MAX_FAILURES) break
@@ -433,14 +443,6 @@ class Meter(
      */
     private fun warmUntil(now: Long, settle: Long, addedAt: Long): Long =
         maxOf(minOf((now * WARM_UP_SHARE).toLong(), WARM_UP_MOST_MS), settle, if (addedAt > 0) addedAt + WINDOW_MS else 0L)
-
-    /** Interquartile mean, jitter and best ping; null without samples. */
-    private fun summary(samples: List<Double>): PingResult? {
-        if (samples.isEmpty()) return null
-        val sorted = samples.sorted()
-        val jitter = samples.zipWithNext { a, b -> abs(b - a) }.average().takeIf { !it.isNaN() } ?: 0.0
-        return PingResult(interquartileMean(sorted), jitter, sorted.first(), sorted.last())
-    }
 
     /** True if the result varied less than [STEADY_SPREAD] over the last [STEADY_MS]. */
     private fun steady(estimates: List<Pair<Long, Double>>, now: Long): Boolean {
@@ -567,6 +569,14 @@ class Meter(
             !ownFigure && from > now - WINDOW_MS -> maxOf(now - WINDOW_MS, settle)
             now - SHOWN_MS > from -> now - SHOWN_MS
             else -> null
+        }
+
+        /** Interquartile mean, jitter, best and worst ping; null without samples. */
+        internal fun pingSummary(samples: List<Double>): PingResult? {
+            if (samples.isEmpty()) return null
+            val sorted = samples.sorted()
+            val jitter = samples.zipWithNext { a, b -> abs(b - a) }.average().takeIf { !it.isNaN() } ?: 0.0
+            return PingResult(interquartileMean(sorted), jitter, sorted.first(), sorted.last())
         }
 
         /** Mean of the middle half of [sorted] (all of it under four values). */

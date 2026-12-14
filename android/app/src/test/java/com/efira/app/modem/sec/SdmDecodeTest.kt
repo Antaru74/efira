@@ -18,6 +18,9 @@ import java.io.ByteArrayOutputStream
 
 /** Synthetic items in the layouts of a Shannon modem with interface version 9 (Exynos 5400). */
 class SdmDecodeTest {
+    /** What the Shannon decoder keeps between readings and packets: each test its own. */
+    private val sdm = SdmState()
+
     private class Out {
         val stream = ByteArrayOutputStream()
         fun u8(v: Int) = apply { stream.write(v and 0xFF) }
@@ -68,7 +71,7 @@ class SdmDecodeTest {
 
     @Test
     fun servingCellAggregationAndNeighbours() {
-        val reading = SdmDecode.reading(raw()) as Reading.Cells
+        val reading = SdmDecode.reading(raw(), sdm) as Reading.Cells
         assertEquals(SourceKind.SHANNON, reading.snapshot.source)
         val sim = reading.snapshot.sims.single()
         assertEquals(NetworkMode.LTE_CA, sim.mode)
@@ -114,7 +117,7 @@ class SdmDecodeTest {
     @Test
     fun theTechnologyByteAloneIsNotNsa() {
         // NR NSA is reported in idle too: without the secondary cell group it is LTE (here with an activated SCell).
-        val sim = (SdmDecode.reading(raw(rat = 0x20)) as Reading.Cells).snapshot.sims.single()
+        val sim = (SdmDecode.reading(raw(rat = 0x20), sdm) as Reading.Cells).snapshot.sims.single()
         assertEquals(NetworkMode.LTE_CA, sim.mode)
     }
 
@@ -133,7 +136,7 @@ class SdmDecodeTest {
         assertEquals(listOf(true, true, false), carriers.map { it.uplink })
         assertEquals(listOf(18100, 20850, null), carriers.map { it.ulEarfcn })
 
-        val diag = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(aggregated))) as Reading.Cells).snapshot.sims.single().diag!!
+        val diag = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(aggregated)), sdm) as Reading.Cells).snapshot.sims.single().diag!!
         assertEquals(true, diag.ulCa)
         assertEquals(listOf(true, true, false), diag.carriers.map { it.goesUp })
         assertEquals(20850L, diag.carriers[1].ulEarfcn)
@@ -147,7 +150,7 @@ class SdmDecodeTest {
         val scell = SdmDecode.caInfo(SdmDecode.Bytes(after))!![1]
         assertEquals(false, scell.uplink)
         assertNull(scell.ulEarfcn)
-        val off = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(after))) as Reading.Cells).snapshot.sims.single().diag!!
+        val off = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(after)), sdm) as Reading.Cells).snapshot.sims.single().diag!!
         assertEquals(false, off.ulCa)
     }
 
@@ -166,7 +169,7 @@ class SdmDecodeTest {
         assertEquals(listOf(2, 2, 1), told.map { it.rank })
         assertEquals(listOf(1, 1, 2), told.map { it.pmi })
 
-        val carriers = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(aggregated), SdmRaw.key(0x02, 0x05) to item(quality))) as Reading.Cells)
+        val carriers = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(aggregated), SdmRaw.key(0x02, 0x05) to item(quality)), sdm) as Reading.Cells)
             .snapshot.sims.single().diag!!.carriers
         assertEquals(listOf(2850L, 100L, 6300L), carriers.map { it.earfcn })
         assertEquals(listOf(listOf(11.0, 11.0), listOf(14.0, 9.0), listOf(13.0, 11.0)), carriers.map { it.sinrRx })
@@ -185,7 +188,7 @@ class SdmDecodeTest {
         val quality = unspaced("280afc0848f448f4ffffffffff")
         val alone = unspaced("00000000000000000000dd01640000000501b4460000050102a1fffaffbbff1a00010c")
         assertEquals(12, SdmDecode.caInfo(SdmDecode.Bytes(alone))!!.single().cqi)
-        val carrier = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(alone), SdmRaw.key(0x02, 0x05) to item(quality))) as Reading.Cells)
+        val carrier = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(alone), SdmRaw.key(0x02, 0x05) to item(quality)), sdm) as Reading.Cells)
             .snapshot.sims.single().diag!!.carriers.single()
         assertEquals(listOf(26.0, 23.0), carrier.sinrRx)
         assertNull(carrier.cqi0)
@@ -195,17 +198,17 @@ class SdmDecodeTest {
         assertNull(carrier.ranks)
 
         // The cell's CQI follows the report too; a carrier the item doesn't list keeps the aggregation's.
-        val sim = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x05) to item(quality))) as Reading.Cells).snapshot.sims.single()
+        val sim = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x05) to item(quality)), sdm) as Reading.Cells).snapshot.sims.single()
         assertNull(sim.primary!!.cqi)
         assertEquals(7, sim.secondary.single().cqi)
         // A log from before the item was read: the aggregation's CQI as before.
-        assertEquals(11.0, (SdmDecode.reading(raw()) as Reading.Cells).snapshot.sims.single().diag!!.carriers[0].cqi0!!, 1e-9)
+        assertEquals(11.0, (SdmDecode.reading(raw(), sdm) as Reading.Cells).snapshot.sims.single().diag!!.carriers[0].cqi0!!, 1e-9)
     }
 
     @Test
     fun staleMeasurementsAreNotShown() {
         val stale = SdmRaw(1_000L, 900, listOf(SdmSimRaw(0, 3, "Test", true, mapOf(SdmRaw.key(0x02, 0x02) to item(cellInfo(), age = 30_000)))))
-        val sim = (SdmDecode.reading(stale) as Reading.Cells).snapshot.sims.single()
+        val sim = (SdmDecode.reading(stale, sdm) as Reading.Cells).snapshot.sims.single()
         assertNull(sim.primary)
         assertEquals(NetworkMode.NONE, sim.mode)
     }
@@ -214,7 +217,7 @@ class SdmDecodeTest {
     fun anIdentityOfAnotherNetworkIsNotBorrowed() {
         // The serving cell item sent on a change belongs to another PLMN than the measured cell: no ECI.
         val other = Out().u32(0x019A2D07).u32(0).u32(0).u32(26201).u8(0x05).u8(0xDA).u16(3).bytes()
-        val sim = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x50) to item(other, age = 60_000))) as Reading.Cells).snapshot.sims.single()
+        val sim = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x50) to item(other, age = 60_000)), sdm) as Reading.Cells).snapshot.sims.single()
         assertNull(sim.primary!!.cellId)
         assertEquals("255", sim.primary!!.mcc)
     }
@@ -244,7 +247,7 @@ class SdmDecodeTest {
     /** 35 without 43 (helper started while the group was up): its carriers are the SCells, the PSCell unknown. */
     @Test
     fun scellsWithoutTheGroupsRrc() {
-        val sim = (SdmDecode.reading(raw(0x20, SdmRaw.key(0x81, 35) to item(scg()), SdmRaw.key(0x81, 32) to item(nrNeighbours()))) as Reading.Cells).snapshot.sims.single()
+        val sim = (SdmDecode.reading(raw(0x20, SdmRaw.key(0x81, 35) to item(scg()), SdmRaw.key(0x81, 32) to item(nrNeighbours())), sdm) as Reading.Cells).snapshot.sims.single()
         assertEquals(NetworkMode.NR_NSA, sim.mode)
         val nr = sim.secondary.filter { it.rat == Rat.NR }
         assertEquals(listOf(220, 85), nr.map { it.pci })
@@ -267,11 +270,11 @@ class SdmDecodeTest {
         assertEquals(listOf(false, false), carriers.map { it.pcell })
         assertEquals(listOf(-111.19, -108.69), carriers[0].rsrpRx!!.map { it!! })
         // The technology byte reads LTE while the group is up: the group still counts.
-        val lteByte = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x81, 35) to item(scg()))) as Reading.Cells).snapshot.sims.single()
+        val lteByte = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x81, 35) to item(scg())), sdm) as Reading.Cells).snapshot.sims.single()
         assertEquals(NetworkMode.NR_NSA, lteByte.mode)
         assertEquals(2, lteByte.secondary.count { it.rat == Rat.NR })
         // A group item the modem stopped sending (released) is dropped.
-        val released = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x81, 35) to item(scg(), age = 10_000))) as Reading.Cells).snapshot.sims.single()
+        val released = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x81, 35) to item(scg(), age = 10_000)), sdm) as Reading.Cells).snapshot.sims.single()
         assertTrue(released.secondary.none { it.rat == Rat.NR })
         assertEquals(NetworkMode.LTE_CA, released.mode)
     }
@@ -342,6 +345,7 @@ class SdmDecodeTest {
                     ),
                 ),
             ),
+            sdm,
         ) as Reading.Cells).snapshot.sims.single()
         assertEquals(NetworkMode.NR_SA, sim.mode)
         assertEquals(424, sim.primary!!.pci)
@@ -353,13 +357,13 @@ class SdmDecodeTest {
         // them out, though 35 still measures one.
         val pcellOnly = "2b 00 00 00 01 00 00 00 a8 01 00 00 5e 63 02 00 1c 00 02 06 02 00 02 0f d3 40 81 06 00 00 00 00 00 c0 f9 4a 02 00 00 0e b0 05 00 03 " +
             "00 02 06 02 00 02 0f ff ff ff ff ff ff ff ff 00 c0 f9 82 01 00 00 a0 a4 09 00 4e 00 02 06 02 00 02 0f ff ff ff ff ff ff ff ff 00 c0 f9"
-        val released = (SdmDecode.reading(sa(rrc = pcellOnly)) as Reading.Cells).snapshot.sims.single()
+        val released = (SdmDecode.reading(sa(rrc = pcellOnly), sdm) as Reading.Cells).snapshot.sims.single()
         assertTrue(released.secondary.isEmpty())
     }
 
     @Test
     fun nrAloneIsReadAsSa() {
-        val sim = (SdmDecode.reading(sa()) as Reading.Cells).snapshot.sims.single()
+        val sim = (SdmDecode.reading(sa(), sdm) as Reading.Cells).snapshot.sims.single()
         assertEquals(NetworkMode.NR_SA, sim.mode)
         val pcell = sim.primary!!
         assertEquals(Rat.NR, pcell.rat)
@@ -420,13 +424,13 @@ class SdmDecodeTest {
         // One serving cell in RRC (idle): the SCell's leftover record and its still-measured carrier are not
         // aggregation; the cell is a neighbour again.
         val idle = saRrc.replaceFirst("2b 00 00 00 02", "2b 00 00 00 01")
-        val sim = (SdmDecode.reading(sa(rrc = idle)) as Reading.Cells).snapshot.sims.single()
+        val sim = (SdmDecode.reading(sa(rrc = idle), sdm) as Reading.Cells).snapshot.sims.single()
         assertTrue(sim.secondary.isEmpty())
         assertEquals(listOf(586, 737), sim.neighbours.map { it.pci })
         assertEquals(1, sim.diag!!.nr.size)
         // RRC names another cell than the measured one (a reselection not yet reported): no identity is borrowed.
         val other = saRrc.replaceFirst("a8 01 00 00 5e 63", "a9 01 00 00 5e 63")
-        val moved = (SdmDecode.reading(sa(rrc = other)) as Reading.Cells).snapshot.sims.single()
+        val moved = (SdmDecode.reading(sa(rrc = other), sdm) as Reading.Cells).snapshot.sims.single()
         assertEquals(424, moved.primary!!.pci)
         assertNull(moved.primary!!.cellId)
         assertNull(moved.primary!!.tac)
@@ -444,7 +448,7 @@ class SdmDecodeTest {
     }
 
     private fun log(group: Int, command: Int, vararg bytes: Int) =
-        SdmDecode.log(QcLogRaw(5, 2_000L, 1, SdmRaw.signalCode(group, command), ByteArray(bytes.size) { bytes[it].toByte() })) as L3Message?
+        SdmDecode.log(QcLogRaw(5, 2_000L, 1, SdmRaw.signalCode(group, command), ByteArray(bytes.size) { bytes[it].toByte() }), sdm) as L3Message?
 
     @Test
     fun signallingIsNamed() {
@@ -491,7 +495,7 @@ class SdmDecodeTest {
                 "02 00 05 02 97 1f 00 00 13 91 80 00 bd 09 00 00 00 00 00 00 13 91 80",
         )
         val pdcp = hex("c0 03 00 00 c0 03 00 00 01 01 00 00 01 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 01")
-        val reading = SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x4B) to item(rlc), SdmRaw.key(0x02, 0x4C) to item(pdcp))) as Reading.Cells
+        val reading = SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x4B) to item(rlc), SdmRaw.key(0x02, 0x4C) to item(pdcp)), sdm) as Reading.Cells
         val layers = reading.snapshot.sims.single().diag!!.lteLayers!!
         // MAC: the carriers' own rates (1000 + 200 kbps down, 300 up), as the PHY's.
         assertEquals(1.2, layers.macDown, 1e-9)
@@ -522,7 +526,7 @@ class SdmDecodeTest {
         assertEquals(960, alonePdcp.downMs)
 
         // Without the RLC item (helper before v21) LTE has no layers.
-        assertNull((SdmDecode.reading(raw()) as Reading.Cells).snapshot.sims.single().diag!!.lteLayers)
+        assertNull((SdmDecode.reading(raw(), sdm) as Reading.Cells).snapshot.sims.single().diag!!.lteLayers)
     }
 
     /** As read off a Pixel 9 during a speed test (that second: MAC 128.32, RLC 128.19, PDCP 304.86). */
@@ -547,7 +551,7 @@ class SdmDecodeTest {
         }
         val sim = (SdmDecode.reading(raw(0x20, SdmRaw.key(0x81, 43) to item(group.bytes(), age = 20_000), SdmRaw.key(0x81, 35) to item(scg()),
             SdmRaw.key(0x81, 13) to item(mac), SdmRaw.key(0x81, 14) to item(rlc),
-            SdmRaw.key(0x81, 15) to item(pdcp), SdmRaw.key(0x82, 28) to item(downlink))) as Reading.Cells).snapshot.sims.single()
+            SdmRaw.key(0x81, 15) to item(pdcp), SdmRaw.key(0x82, 28) to item(downlink)), sdm) as Reading.Cells).snapshot.sims.single()
         val nr = sim.diag!!.nr.first()
         assertEquals(128.32, nr.mbps, 0.001)
         assertEquals(104.0, nr.rbs!!, 0.0)
@@ -568,7 +572,7 @@ class SdmDecodeTest {
         val rrc = hex("2b 00 00 00 01 00 00 00 55 00 00 00 de 93 06 00 01 00 ff ff ff ff")
         val best = hex("1f 00 00 00 01 00 00 00 de 93 06 00 00 00 00 00 55 00 00 00 ea d4 ff ff 50 fb ff ff 60 02 00 00 e4 df ff ff 03")
         val sim = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x81, 35) to item(Out().u32(35).bytes()), SdmRaw.key(0x81, 43) to item(rrc, age = 90_000),
-            SdmRaw.key(0x81, 31) to item(best))) as Reading.Cells).snapshot.sims.single()
+            SdmRaw.key(0x81, 31) to item(best)), sdm) as Reading.Cells).snapshot.sims.single()
         assertEquals(NetworkMode.NR_NSA, sim.mode)
         val nr = sim.cells.single { it.rat == Rat.NR && it.role == CellRole.SECONDARY }
         assertEquals(85, nr.pci)
@@ -611,7 +615,7 @@ class SdmDecodeTest {
             0x20, SdmRaw.key(0x81, 43) to item(hex(nsaRrc), age = 14_649), SdmRaw.key(0x81, 31) to item(hex(nsaBest)),
             SdmRaw.key(0x81, 35) to item(hex(nsaScells)), SdmRaw.key(0x81, 13) to item(nsaMac),
             SdmRaw.key(0x82, 28) to item(hex(pscellDownlink)), SdmRaw.key(0x84, 0x11) to item(hex(scellDownlink)),
-        )) as Reading.Cells).snapshot.sims.single()
+        ), sdm) as Reading.Cells).snapshot.sims.single()
         assertEquals(NetworkMode.NR_NSA, sim.mode)
         val nr = sim.secondary.filter { it.rat == Rat.NR }
         assertEquals(listOf(372750 to 991, 156510 to 221), nr.map { it.arfcn to it.pci })
@@ -642,7 +646,7 @@ class SdmDecodeTest {
         val old = (SdmDecode.reading(raw(
             0x20, SdmRaw.key(0x81, 43) to item(hex(nsaRrc), age = 14_649), SdmRaw.key(0x81, 31) to item(hex(nsaBest)),
             SdmRaw.key(0x81, 35) to item(hex(nsaScells)), SdmRaw.key(0x81, 13) to item(nsaMac), SdmRaw.key(0x82, 28) to item(hex(scellDownlink)),
-        )) as Reading.Cells).snapshot.sims.single().diag!!.nr
+        ), sdm) as Reading.Cells).snapshot.sims.single().diag!!.nr
         assertNull(old[0].cqi)
         assertEquals(15, old[1].cqi)
     }
@@ -662,7 +666,7 @@ class SdmDecodeTest {
             SdmRaw.key(0x81, 55) to item(Out().u32(55).u32(80).u32(80).u32(1).u32(30).u32(3).u32(630_000).u32(630_000).u32(2).bytes(), age = 9_000),
             SdmRaw.key(0x82, 42) to item(hex(scgScellConfig), age = 9_000),
             SdmRaw.key(0x81, 44) to item(hex(saConfig), age = 600_000),
-        )) as Reading.Cells).snapshot.sims.single()
+        ), sdm) as Reading.Cells).snapshot.sims.single()
         val nr = sim.secondary.filter { it.rat == Rat.NR }
         assertEquals(listOf(631968 to 386, 156510 to 424, 372750 to 586), nr.map { it.arfcn to it.pci })
         assertEquals(listOf(78, 28, 3), nr.map { it.band })
@@ -690,7 +694,7 @@ class SdmDecodeTest {
         val rrc = "2b 00 00 00 01 00 00 00 a8 01 00 00 5e 63 02 00 1c 00 02 06 02 00 02 0f d3 40 81 06 00 00 00 00 00 c0 f9 " +
             "4a 02 00 00 0e b0 05 00 03 00 ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff"
         val best = "1f 00 00 00 1c 00 00 00 5e 63 02 00 00 00 00 00 a8 01 00 00 ea d1 ff ff 9f f9 ff ff a1 fe ff ff b9 dd ff ff 03"
-        val sim = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x81, 43) to item(hex(rrc), age = 4_268), SdmRaw.key(0x81, 31) to item(hex(best)))) as Reading.Cells)
+        val sim = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x81, 43) to item(hex(rrc), age = 4_268), SdmRaw.key(0x81, 31) to item(hex(best))), sdm) as Reading.Cells)
             .snapshot.sims.single()
         assertEquals(NetworkMode.LTE_CA, sim.mode)
         assertTrue(sim.secondary.none { it.rat == Rat.NR })
@@ -712,7 +716,7 @@ class SdmDecodeTest {
             scell("1200de930600000000003e030000010000000100")
         val sim = (SdmDecode.reading(raw(
             0x17, SdmRaw.key(0x81, 43) to item(unspaced(rrc), age = 6_747), SdmRaw.key(0x81, 35) to item(unspaced(scells), age = 12),
-        )) as Reading.Cells).snapshot.sims.single()
+        ), sdm) as Reading.Cells).snapshot.sims.single()
         val nr = sim.secondary.filter { it.rat == Rat.NR }
         assertEquals(listOf(47, 816, 830), nr.map { it.pci })
         for (scell in nr.drop(1)) {
@@ -742,7 +746,7 @@ class SdmDecodeTest {
             SdmRaw.key(0x82, 28) to item(unspaced("1c00000000010000000c0000001b000000c6000000040000005000000005000000080002")),
             SdmRaw.key(0x84, 17) to item(unspaced("1c00000002010011000b0000000000000029000000000000003e00000000000000030002"), age = 2_020),
             SdmRaw.key(0x84, 18) to item(unspaced("1c0000000401001200070000000000000074000000000000000d00000000000000070003"), age = 1_730),
-        )) as Reading.Cells).snapshot.sims.single()
+        ), sdm) as Reading.Cells).snapshot.sims.single()
         val carriers = sim.diag!!.nr
         assertEquals(listOf(631968L to 386, 372750L to 586), carriers.map { it.arfcn to it.pci })
         // n3 is index 18: its 34.323 Mbit/s, 116 RBs, CQI 7, not n28's 2.065, 41, 3 under 17.
@@ -783,7 +787,7 @@ class SdmDecodeTest {
         fun read(vararg shared: Pair<Int, SdmItem>) = (SdmDecode.reading(SdmRaw(1_000L, 900, listOf(
             SdmSimRaw(0, 3, "First", true, sa().sims.single().items + shared),
             SdmSimRaw(1, 23, "Second", true, second + shared),
-        ))) as Reading.Cells).snapshot.sims
+        )), sdm) as Reading.Cells).snapshot.sims
 
         val (first, other) = read(ofSecond, up, down)
         assertEquals(NetworkMode.NR_NSA, other.mode)
@@ -979,7 +983,7 @@ class SdmDecodeTest {
         val up = SdmDecode.nrScheduledUp(packed(
             "e8030000cb0100009e010000020b00002d000000cc0100002da80000cc010000000000009c0100000f8b0100" +
                 "000000000000000000000000c100ae0012000a000a00070000000000000001000100000000000000000000000000000000000000000000000000290004000000",
-        ))!!
+        ), sdm)!!
         assertEquals(93.59, up.rbs!!, 0.01)
         assertEquals(6.81, up.mcs!!, 0.01)
         assertEquals("16QAM", up.modulation)
@@ -993,7 +997,7 @@ class SdmDecodeTest {
             "e8030000cb0100009e010000020b00002d000000cc0100002da80000cc010000000000009c0100000f8b0100" +
                 "000000000000000000000000c100ae0012000a000a00070000000000000001000100000000000000000000000000000000000000000000000000290004000000" +
                 "b8880000",
-        ))!!
+        ), sdm)!!
         assertEquals(35.0, withBits.mbps!!, 1e-9)
         // Before v28 no layers: the uplink rank stays empty.
         assertNull(withBits.layers)
@@ -1002,7 +1006,7 @@ class SdmDecodeTest {
             "e8030000cb0100009e010000020b00002d000000cc0100002da80000cc010000000000009c0100000f8b0100" +
                 "000000000000000000000000c100ae0012000a000a00070000000000000001000100000000000000000000000000000000000000000000000000290004000000" +
                 "b888000001", // as kept: the helper drops trailing zeros, the word's own too
-        ))!!
+        ), sdm)!!
         assertEquals(1.0, withLayers.layers!!, 0.0)
         assertEquals(35.0, withLayers.mbps!!, 1e-9)
         // A window the primary cell sent nothing in: the helper drops the trailing 0.
@@ -1010,7 +1014,7 @@ class SdmDecodeTest {
             "e8030000cb0100009e010000020b00002d000000cc0100002da80000cc010000000000009c0100000f8b0100" +
                 "000000000000000000000000c100ae0012000a000a00070000000000000001000100000000000000000000000000000000000000000000000000290004000000" +
                 "b8880000000000",
-        ))!!.layers)
+        ), sdm)!!.layers)
 
         // LTE down, four carriers: what each actually got (not the width's 100 for the first).
         val lte = SdmDecode.lteDownlink(packed(
@@ -1030,10 +1034,12 @@ class SdmDecodeTest {
         assertEquals(55056.0 / (55056 + 57336), pcell[0], 1e-9)
         assertEquals(1.0, pcell.sum(), 1e-9)
         // Its layers from the codewords: two at rank 2; one codeword goes on one layer, two at rank 4 on four.
-        assertEquals(2.0, SdmDecode.lteLayers(lte[0]!!.codewords, rank = 2)!!, 0.0)
-        assertEquals(1.0, SdmDecode.lteLayers(listOf(SdmDecode.Codeword(0, 10, 4)), rank = 1)!!, 0.0)
-        assertEquals(4.0, SdmDecode.lteLayers(lte[0]!!.codewords, rank = 4)!!, 0.0)
-        assertNull(SdmDecode.lteLayers(emptyList(), rank = 2))
+        assertEquals(2.0, SdmDecode.lteLayers(lte[0]!!, rank = 2)!!, 0.0)
+        assertEquals(4.0, SdmDecode.lteLayers(lte[0]!!, rank = 4)!!, 0.0)
+        val single = SdmDecode.Granted(rbs = 50.0, mcs = 10.0, modulation = "16QAM", bler = 0.0, blocks = 150,
+            codewords = listOf(SdmDecode.Codeword(0, 10, 4)), records = 1)
+        assertEquals(1.0, SdmDecode.lteLayers(single, rank = 1)!!, 0.0)
+        assertNull(SdmDecode.lteLayers(SdmDecode.Granted(rbs = 50.0, mcs = null, modulation = null, bler = 0.0, blocks = 150, records = 1), rank = 2))
 
         // LTE up: 32 blocks, MCS 15, 16QAM, 10 % of the blocks again, 22 dBm.
         val lteUp = SdmDecode.lteUplink(packed("e803000070230000200f049808c80084030000182e400600"))!!
@@ -1127,13 +1133,13 @@ class SdmDecodeTest {
         )
         // SCell 1 is carrier 2, SCell 2 carrier 1, as their blocks said.
         val busy = listOf(leg(true, 901, 50.0), leg(false, 902, 120.0), leg(false, 903, 190.0))
-        SdmDecode.rankedCarriers(busy, mapOf(0 to 0, 1 to 2, 2 to 1), listOf(2, 4, 1, null))
+        SdmDecode.rankedCarriers(busy, mapOf(0 to 0, 1 to 2, 2 to 1), listOf(2, 4, 1, null), sdm)
         // Then idle: no blocks, no pairs; the remembered carriers give the ranks.
         val idle = listOf(leg(true, 901, null), leg(false, 902, null), leg(false, 903, null))
-        assertEquals(mapOf(0 to 0, 1 to 2, 2 to 1), SdmDecode.rankedCarriers(idle, emptyMap(), listOf(2, 4, 1, null)))
+        assertEquals(mapOf(0 to 0, 1 to 2, 2 to 1), SdmDecode.rankedCarriers(idle, emptyMap(), listOf(2, 4, 1, null), sdm))
         // Never paired: in order.
         val fresh = listOf(leg(true, 911, null), leg(false, 912, null))
-        assertEquals(mapOf(0 to 0, 1 to 1), SdmDecode.rankedCarriers(fresh, emptyMap(), listOf(1, 1, null, null)))
+        assertEquals(mapOf(0 to 0, 1 to 1), SdmDecode.rankedCarriers(fresh, emptyMap(), listOf(1, 1, null, null), sdm))
     }
 
     /**
@@ -1193,7 +1199,7 @@ class SdmDecodeTest {
 
     @Test
     fun nrUplinkByCarrier() {
-        val list = SdmDecode.nrScheduledUpCarriers(SdmDecode.Bytes(upByCarrier()))
+        val list = SdmDecode.nrScheduledUpCarriers(SdmDecode.Bytes(upByCarrier()), sdm)
         assertEquals(4, list.size)
         val primary = list[0]!!
         val pUp = primary.up!!
@@ -1224,7 +1230,7 @@ class SdmDecodeTest {
         assertNull(list[2])
         assertNull(list[3])
         // A second with no uplink: the span alone, four empty carriers, still per carrier.
-        assertEquals(listOf(null, null, null, null), SdmDecode.nrScheduledUpCarriers(SdmDecode.Bytes(Out().u32(1_000).bytes())))
+        assertEquals(listOf(null, null, null, null), SdmDecode.nrScheduledUpCarriers(SdmDecode.Bytes(Out().u32(1_000).bytes()), sdm))
     }
 
     /**
@@ -1238,11 +1244,11 @@ class SdmDecodeTest {
         val none = ByteArray(144)
         // PCell 3 750 000 bytes = 30 000 kbit (as its kbit word), 3 375 000 of new data; the SCell 32 bytes, all new.
         val bytes = Out().u32(3_750_000).u32(3_375_000).u32(32).u32(32).bytes()
-        val v32 = SdmDecode.nrScheduledUpCarriers(SdmDecode.Bytes(Out().u32(1_000).bytes() + upPrimary.bytes() + tiny.bytes() + none + none + bytes))
+        val v32 = SdmDecode.nrScheduledUpCarriers(SdmDecode.Bytes(Out().u32(1_000).bytes() + upPrimary.bytes() + tiny.bytes() + none + none + bytes), sdm)
         assertEquals(30.0, v32[0]!!.up!!.mbps!!, 1e-9)
         assertEquals(0.000256, v32[1]!!.up!!.mbps!!, 1e-12)
         assertEquals(4.0, v32[1]!!.up!!.rbs!!, 1e-9)
-        val v31 = SdmDecode.nrScheduledUpCarriers(SdmDecode.Bytes(Out().u32(1_000).bytes() + upPrimary.bytes() + tiny.bytes()))
+        val v31 = SdmDecode.nrScheduledUpCarriers(SdmDecode.Bytes(Out().u32(1_000).bytes() + upPrimary.bytes() + tiny.bytes()), sdm)
         assertEquals(30.0, v31[0]!!.up!!.mbps!!, 1e-9)
         assertEquals(0.0, v31[1]!!.up!!.mbps!!, 1e-12)
     }
@@ -1270,7 +1276,7 @@ class SdmDecodeTest {
                 SdmRaw.key(0x82, 28) to item(hex(pscellDownlink)), SdmRaw.key(0x81, 13) to item(mac.bytes()),
                 SdmRaw.key(0x83, 8) to item(byCarrier), SdmRaw.key(0x83, 2) to item(group.bytes()),
             ) + extra),
-        ))) as Reading.Cells).snapshot.sims.single().diag!!
+        )), sdm) as Reading.Cells).snapshot.sims.single().diag!!
 
         val diag = read(SdmRaw.key(0x83, 10) to item(upByCarrier()))
         assertTrue(diag.nrUpByCarrier)
@@ -1396,6 +1402,48 @@ class SdmDecodeTest {
     }
 
     @Test
+    fun lteSecondCodewordShare() {
+        // A second as the helper sums it: records the carrier was scheduled in, blocks over the ms they cover, and the
+        // records whose single TTI had codeword 1.
+        fun second(records: Int, blocks: Int, withSecond: Int, window: Int = records * 200) = SdmDecode.Granted(
+            rbs = 50.0, mcs = 27.0, modulation = "256QAM", bler = 0.0, blocks = blocks, records = records, window = window,
+            codewords = listOfNotNull(SdmDecode.Codeword(0, 27, 8, records = records), withSecond.takeIf { it > 0 }?.let { SdmDecode.Codeword(1, 27, 8, records = it) }),
+        )
+        // One codeword all second, a block a TTI: one layer although the phone asked for two.
+        assertEquals(0.0, SdmDecode.secondShare(second(5, 990, 0))!!, 0.0)
+        assertEquals(1.0, SdmDecode.lteLayers(second(5, 990, 0), rank = 2)!!, 0.0)
+        // Codeword 1 in one of five records and no more blocks than TTIs: the sample's fifth.
+        assertEquals(1.2, SdmDecode.lteLayers(second(5, 1000, 1), rank = 2)!!, 1e-9)
+        // Busy B1 on 200 ms records: codeword 1 in three of five, yet 1830 blocks in 1000 TTIs came as 830 pairs.
+        assertEquals(0.83, SdmDecode.secondShare(second(5, 1830, 3))!!, 1e-9)
+        // Rank 3: codeword 1 on two layers.
+        assertEquals(2.66, SdmDecode.lteLayers(second(5, 1830, 3), rank = 3)!!, 1e-9)
+        // Both every TTI: two blocks a TTI.
+        assertEquals(2.0, SdmDecode.lteLayers(second(5, 2000, 5), rank = 2)!!, 0.0)
+        // A record a second: its one TTI had a single codeword, its 1919 blocks say pairs in nine TTIs of ten.
+        assertEquals(1.919, SdmDecode.lteLayers(second(1, 1919, 0, window = 1000), rank = 2)!!, 1e-9)
+        assertEquals(1.0, SdmDecode.lteLayers(second(1, 962, 0, window = 1000), rank = 1)!!, 0.0)
+        // More than two blocks a TTI is no count (an SCell's counter as the CA list is reordered): the sample alone.
+        assertEquals(1.0, SdmDecode.secondShare(second(1, 4521, 1, window = 1000))!!, 0.0)
+        assertEquals(0.25, SdmDecode.secondShare(second(4, 56728, 1))!!, 0.0)
+        // Without a known window only the sample counts.
+        assertEquals(0.2, SdmDecode.secondShare(second(5, 1830, 1, window = 0))!!, 1e-9)
+        assertNull(SdmDecode.secondShare(SdmDecode.Granted(rbs = 75.0, mcs = null, modulation = null, bler = 0.0, blocks = 56728, records = 4)))
+
+        // Older helpers do not measure the window: n records a second apart fit in a 1000 ms second only up to
+        // 1000 / (n − 1) ms apart; one record is taken to cover at most a second.
+        assertEquals(1250L, SdmDecode.recordsWindow(5, 1_000))
+        assertEquals(2000L, SdmDecode.recordsWindow(2, 1_000))
+        assertEquals(1000L, SdmDecode.recordsWindow(1, 1_000))
+        assertEquals(1336L, SdmDecode.recordsWindow(4, 1_002))
+
+        // The rate follows: codeword 1 at the same MCS in a tenth of the TTIs takes a tenth of codeword 0's.
+        val split = SdmDecode.codewordShares(listOf(SdmDecode.Codeword(0, 27, 8), SdmDecode.Codeword(1, 27, 8)), rank = 2, second = 0.1)!!
+        assertEquals(1 / 1.1, split[0], 1e-9)
+        assertEquals(0.1 / 1.1, split[1], 1e-9)
+    }
+
+    @Test
     fun nrRandomAccessTimingAdvance() {
         // Metric 20 as a Pixel 9 logged one access on Vodafone.de NSA n3 (TA 7): the preamble's record,
         // then the RAR's twice. 37 bytes: nine words and a byte.
@@ -1427,7 +1475,7 @@ class SdmDecodeTest {
             ),
             SdmRaw.key(0x03, 0x07) to item(hex("00")),
         )
-        val reading = SdmDecode.reading(SdmRaw(1_000L, 900, listOf(SdmSimRaw(1, 24, "Telekom.de", true, items)))) as Reading.Cells
+        val reading = SdmDecode.reading(SdmRaw(1_000L, 900, listOf(SdmSimRaw(1, 24, "Telekom.de", true, items))), sdm) as Reading.Cells
         val sim = reading.snapshot.sims.single()
         assertEquals(NetworkMode.GSM, sim.mode)
         val serving = sim.primary!!
@@ -1447,9 +1495,9 @@ class SdmDecodeTest {
         assertTrue(sim.neighbours.all { it.rat == Rat.GSM })
 
         // On LTE the 2G item says no cell (ARFCN 65535): the LTE reading stands.
-        val lte = SdmDecode.reading(raw(0x17, SdmRaw.key(0x03, 0x05) to item(hex("ffff" + "00".repeat(34) + "ffff")))) as Reading.Cells
+        val lte = SdmDecode.reading(raw(0x17, SdmRaw.key(0x03, 0x05) to item(hex("ffff" + "00".repeat(34) + "ffff"))), sdm) as Reading.Cells
         assertEquals(NetworkMode.LTE_CA, lte.snapshot.sims.single().mode)
-        assertNull(SdmDecode.gsmServing(SdmDecode.Bytes(hex("ffff" + "00".repeat(34) + "ffff"))))
+        assertNull(SdmDecode.gsmServing(SdmDecode.Bytes(hex("ffff" + "00".repeat(34) + "ffff")), sdm))
     }
 
     /**
@@ -1470,7 +1518,7 @@ class SdmDecodeTest {
         // UARFCN 10564, PSC 261, RSSI 30 (−71 dBm), Ec/No 41 (−4 dB), RSCP 38 (−78 dBm), transmit power 0.
         val rf = SdmRaw.key(0x04, 0x10) to item(Out().u16(10564).u16(261).u8(30).u8(41).u8(38).bytes())
         fun read(vararg items: Pair<Int, SdmItem>) =
-            (SdmDecode.reading(SdmRaw(2_000L, 900, listOf(SdmSimRaw(0, 1, "lifecell", true, mapOf(*items))))) as Reading.Cells).snapshot.sims.single()
+            (SdmDecode.reading(SdmRaw(2_000L, 900, listOf(SdmSimRaw(0, 1, "lifecell", true, mapOf(*items)))), sdm) as Reading.Cells).snapshot.sims.single()
 
         assertEquals(10564, SdmDecode.umtsCarrier(mapOf(basic)))
         // DC-HSDPA in a call (SIM 2): the middle of 10712 and 10737; the uplink's 9787 pairs with 10737.
@@ -1530,7 +1578,7 @@ class SdmDecodeTest {
         val network = key(0x22) to item(hex("8e25442955026f"))
         // The modem hadn't answered the session start when the app asked: version unknown (0).
         fun read(vararg items: Pair<Int, SdmItem>) =
-            (SdmDecode.reading(SdmRaw(2_000L, 0, listOf(SdmSimRaw(0, 1, "lifecell", true, mapOf(*items))))) as Reading.Cells).snapshot.sims.single()
+            (SdmDecode.reading(SdmRaw(2_000L, 0, listOf(SdmSimRaw(0, 1, "lifecell", true, mapOf(*items)))), sdm) as Reading.Cells).snapshot.sims.single()
 
         // RF: UARFCN 10564, PSC 439, RSSI −95 dBm, Ec/No −6.5 dB, RSCP −100 dBm, transmit power 5 dBm.
         val rf = key(0x10) to item(hex("4429b7010624104c"))
@@ -1617,9 +1665,9 @@ class SdmDecodeTest {
      */
     @Test
     fun theGsmCellIdIsNeverThePadding() {
-        fun cellId(arfcn: Int, bsic: Int, lac: Int, told: Int) = SdmDecode.gsmServing(gsmItem(arfcn, bsic, lac, told))!!.cellId
+        fun cellId(arfcn: Int, bsic: Int, lac: Int, told: Int) = SdmDecode.gsmServing(gsmItem(arfcn, bsic, lac, told), sdm)!!.cellId
         assertEquals(4660L, cellId(101, 12, 4097, 4660))
-        val padded = SdmDecode.gsmServing(gsmItem(101, 12, 4097, 0x2B2B))!!
+        val padded = SdmDecode.gsmServing(gsmItem(101, 12, 4097, 0x2B2B), sdm)!!
         assertEquals(4660L, padded.cellId)
         // The rest of the item still belongs to the cell.
         assertEquals(listOf("001", "01", 4097, 101, 12), listOf(padded.mcc, padded.mnc, padded.tac, padded.arfcn, padded.pci))
@@ -1638,7 +1686,7 @@ class SdmDecodeTest {
     /** A cell may have 0x2B2B as its CID: its own SI 3 then says so. Synthetic. */
     @Test
     fun aGsmCellIdLikeThePaddingIsTakenWhenSi3NamesIt() {
-        fun read() = SdmDecode.gsmServing(gsmItem(103, 20, 4100, 0x2B2B))!!.cellId
+        fun read() = SdmDecode.gsmServing(gsmItem(103, 20, 4100, 0x2B2B), sdm)!!.cellId
         fun si3(lac: Int) = log(
             0x01, 0x03, 0x20, 0, 2, 23, 0,
             0x49, 0x06, 0x1B, 0x2B, 0x2B, 0x00, 0xF1, 0x10, lac shr 8, lac and 0xFF, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0x2B, 0x2B, 0x2B, 0x2B,
@@ -1676,7 +1724,7 @@ class SdmDecodeTest {
             SdmRaw.key(0x03, 0x0B) to item(hex("4a0011001c0000000000000000002100470006001400bbf92800")),
             SdmRaw.key(0x03, 0x12) to item(hex("f90100001a00000000000000bd4c00000a010000d20000000000050d")),
         )
-        fun read(items: Map<Int, SdmItem>) = (SdmDecode.reading(SdmRaw(1_000L, 900, listOf(SdmSimRaw(1, 24, "Telekom.de", true, items)))) as Reading.Cells).snapshot.sims.single()
+        fun read(items: Map<Int, SdmItem>) = (SdmDecode.reading(SdmRaw(1_000L, 900, listOf(SdmSimRaw(1, 24, "Telekom.de", true, items))), sdm) as Reading.Cells).snapshot.sims.single()
         val sim = read(items)
         assertEquals(NetworkMode.GSM, sim.mode)
         assertEquals(true, sim.packet)
@@ -1732,7 +1780,7 @@ class SdmDecodeTest {
             "03020c00000008000000dd01640000000501b44600000501049dfff8ffbaff0d00020a0c000000080000000301ee01220b0000050772" +
                 "510000050700a1fff8ffbdff0d00020c0000000000000000000101ee009c180000031400000000000000a5fff4ffc3ff0b00020b",
         )
-        val diag = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(aggregated), SdmRaw.key(0x02, 0x13) to item(uplink))) as Reading.Cells)
+        val diag = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(aggregated), SdmRaw.key(0x02, 0x13) to item(uplink)), sdm) as Reading.Cells)
             .snapshot.sims.single().diag!!
         val scell = diag.carriers[1]
         assertEquals(3.0, scell.ulRbs!!, 1e-9)
@@ -1757,7 +1805,7 @@ class SdmDecodeTest {
             .bytes()
         // The modem's last 200 ms (0x12) fell between the grants: nothing scheduled.
         val notScheduled = ByteArray(47) { 0xFF.toByte() }
-        fun pcell(vararg items: Pair<Int, SdmItem>) = (SdmDecode.reading(raw(0x17, *items)) as Reading.Cells).snapshot.sims.single().diag!!.carriers[0]
+        fun pcell(vararg items: Pair<Int, SdmItem>) = (SdmDecode.reading(raw(0x17, *items), sdm) as Reading.Cells).snapshot.sims.single().diag!!.carriers[0]
 
         val busy = pcell(SdmRaw.key(0x83, 7) to item(second), SdmRaw.key(0x02, 0x12) to item(notScheduled))
         assertEquals(92.0, busy.rbs!!, 1e-9)
@@ -1766,6 +1814,18 @@ class SdmDecodeTest {
         assertEquals(5.0, busy.bler!!, 1e-9)
         assertEquals(listOf(20.0, 15.0), busy.cwMcs)
         assertEquals(listOf("64QAM", "16QAM"), busy.cwModulation)
+        // Codeword 1 in all four records: two layers.
+        assertEquals(2.0, busy.layers!!, 0.0)
+        // In one of four, 1500 blocks: from an older helper they may cover 1334 ms, so the sample's quarter stands;
+        // v37 says they covered 800 ms, so 700 of those TTIs had both codewords.
+        fun rare(v37: Boolean) = Out().u32(1_000)
+            .u32(4).u32(368).u32(1480).u32(20).u32(80).u32(4).u32(15).u32(1)
+            .u32(0).u32(0).u32(3).u32(1).u32(0)
+            .u32(0).u32(1).u32(0).u32(0).u32(0)
+            .apply { if (v37) { repeat(7 * 18) { u32(0) }; u32(800) } }
+            .bytes()
+        assertEquals(1.25, pcell(SdmRaw.key(0x83, 7) to item(rare(false)), SdmRaw.key(0x02, 0x12) to item(notScheduled)).layers!!, 1e-9)
+        assertEquals(1.875, pcell(SdmRaw.key(0x83, 7) to item(rare(true)), SdmRaw.key(0x02, 0x12) to item(notScheduled)).layers!!, 1e-9)
 
         // A second the carrier was never scheduled: the 200 ms record says nothing either, so no numbers.
         val idle = pcell(SdmRaw.key(0x83, 7) to item(Out().u32(1_000).bytes()), SdmRaw.key(0x02, 0x12) to item(notScheduled))
@@ -1779,7 +1839,7 @@ class SdmDecodeTest {
         // Pixel 9: the serving cell item named the last cell whose SIB1 the modem read (a band 1 cell) while it stayed
         // on B7 2850 / 494, giving B1 with channel 2850 for 29 s and that other cell's identity.
         fun primary(identity: ByteArray) =
-            (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x50) to item(identity, age = 60_000))) as Reading.Cells).snapshot.sims.single().primary!!
+            (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x50) to item(identity, age = 60_000)), sdm) as Reading.Cells).snapshot.sims.single().primary!!
         val ofBand1 = primary(Out().u32(0x2B7E14).u32(0).u32(0).u32(25501).u8(0xC0).u8(0xF9).u16(1).bytes())
         assertEquals(3, ofBand1.band)
         assertNull(ofBand1.cellId)
@@ -1800,7 +1860,7 @@ class SdmDecodeTest {
         fun ca(rsrp: Int, rsrq: Int, rssi: Int, sinr: Int) = Out().u8(0).u8(0).u32(0).u32(0)
             .u16(99).u32(1300).u8(5).u8(3).u32(19300).u8(5).u8(3).u8(4).u16(rsrp).u16(rsrq).u16(rssi).u16(sinr).u8(0).u8(0).u32(0).u32(0)
             .bytes()
-        fun sim(vararg items: Pair<Int, SdmItem>) = (SdmDecode.reading(raw(0x17, *items)) as Reading.Cells).snapshot.sims.single()
+        fun sim(vararg items: Pair<Int, SdmItem>) = (SdmDecode.reading(raw(0x17, *items), sdm) as Reading.Cells).snapshot.sims.single()
 
         val none = sim(SdmRaw.key(0x02, 0x02) to item(cellInfo), SdmRaw.key(0x02, 0x19) to item(ca(-141, -20, -141, -30)))
         val pcell = none.primary!!
@@ -1834,7 +1894,7 @@ class SdmDecodeTest {
     fun theNrAccessesTimingAdvanceOnlyOnItsCell() {
         // Slot 9: no other test's accesses. A = 631968/386 (vodafone.de n78), B = 636768/408 (O2.de n78),
         // C = 156510/424.
-        fun ta(rachAt: Long, now: Long, cell: Pair<Int, Int>?) = SdmDecode.nrTaOfCell(9, rachAt, now, cell?.second, cell?.first, 7)
+        fun ta(rachAt: Long, now: Long, cell: Pair<Int, Int>?) = SdmDecode.nrTaOfCell(9, rachAt, now, cell?.second, cell?.first, 7, sdm)
         val a = 631_968 to 386
         val b = 636_768 to 408
         val c = 156_510 to 424
@@ -1875,7 +1935,7 @@ class SdmDecodeTest {
         val power = SdmDecode.uplinkPower(SdmDecode.Bytes(up))!!
         assertNull(power.pucch)
         assertEquals(119.0, power.pathloss!!, 0.0)
-        val diag = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(ca), SdmRaw.key(0x02, 0x13) to item(up))) as Reading.Cells)
+        val diag = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(ca), SdmRaw.key(0x02, 0x13) to item(up)), sdm) as Reading.Cells)
             .snapshot.sims.single().diag!!
         assertEquals(0.0, diag.totalMbps, 0.0)
         assertEquals(0.0, diag.totalUlMbps, 0.0)
@@ -1886,7 +1946,7 @@ class SdmDecodeTest {
         assertFalse(diag.lteDownModsCounted)
         // A SIM the downlink's 0x12 comes for, quiet since the helper started: no modulation sum yet, still counted.
         val idle = Out().u32(0).u32(0).bytes()
-        val quiet = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(ca), SdmRaw.key(0x02, 0x12) to item(idle))) as Reading.Cells)
+        val quiet = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(ca), SdmRaw.key(0x02, 0x12) to item(idle)), sdm) as Reading.Cells)
             .snapshot.sims.single().diag!!
         assertTrue(quiet.lteDownCounted)
         assertTrue(quiet.lteDownModsCounted)
@@ -1905,7 +1965,7 @@ class SdmDecodeTest {
         for (words in listOf(intArrayOf(4, 20, 51, 3, 8200, 4, 0, 0, 3, 0, 5700, 4), intArrayOf(1, 10, 24, 1, 0, 1, 0, 0, 0, 1, 600, 1))) {
             for (w in words) second.u32(w)
         }
-        val diag = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(aggregated), SdmRaw.key(0x83, 11) to item(second.bytes()))) as Reading.Cells)
+        val diag = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(aggregated), SdmRaw.key(0x83, 11) to item(second.bytes())), sdm) as Reading.Cells)
             .snapshot.sims.single().diag!!
         val (pcell, scell, downOnly) = diag.carriers
         // The uplink's counts from BPSK: QPSK, 16QAM, 64QAM, 256QAM after it.
@@ -1922,7 +1982,7 @@ class SdmDecodeTest {
         assertTrue(diag.lteUpModsCounted)
         // A second the PCell sent nothing in: no grant, and the counts are the helper's to say (LinkHold puts 0 there).
         val quiet = Out().u32(1000).bytes()
-        val none = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(aggregated), SdmRaw.key(0x83, 11) to item(quiet))) as Reading.Cells)
+        val none = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(aggregated), SdmRaw.key(0x83, 11) to item(quiet)), sdm) as Reading.Cells)
             .snapshot.sims.single().diag!!
         assertNull(none.carriers.first().ulMods)
         assertNull(none.carriers.first().ulRbs)

@@ -10,7 +10,6 @@ import com.efira.app.modem.Sample
 import com.efira.app.modem.log.Timed
 import kotlin.math.ceil
 import kotlin.math.roundToInt
-import kotlin.math.roundToLong
 import org.json.JSONObject
 import org.maplibre.android.maps.ImageContent
 import org.maplibre.android.maps.ImageStretches
@@ -23,16 +22,22 @@ import org.maplibre.android.style.sources.GeoJsonOptions
 import org.maplibre.android.style.sources.GeoJsonSource
 
 /**
- * Labels beside the modem track: the value the track is coloured by, and DL / UL throughput there (Mbps), each averaged
- * over the time it covers: the value over readings that had it, a direction's rate over the time it moved data (idle
- * time between tests weighs nothing).
+ * Labels beside the modem track: the value the track is coloured by, and DL / UL throughput there (Mbps).
  *
- * [geoJson] gives the map one point per fix the readings were placed on (readings more frequent than fixes add up on
- * one): `mt` time (ms) the readings had the value, `mv` value × time; `dt` / `ut` time spent moving data down / up (at
- * least [MOVING_MBPS]), `dv` / `uv` rate × time (Mbps × ms); `h` the track direction there (cos 2θ × ms: above 0
- * east–west, below 0 north–south, 0 standing); `t` the first reading's time. The map clusters nearby points into one
- * label and sums their properties ([TrackLabelLayers], MapLibre clusters), so a label is the average of what it covers
- * at any zoom: a stretch of road far out, a few metres close in.
+ * A moving phone's label is one reading, the last one on the fix its dot sits on: it says what that dot's colour and a
+ * tap on it say. A standing phone (readings within [STOP_METRES] of the first for at least [STOP_MS]) gets one label for
+ * the whole stop: the value averaged over the readings that had it, a direction's rate over the time it moved data (idle
+ * time between tests weighs nothing), and how long the phone stood there.
+ *
+ * Which readings are labelled is decided here, not by the map: each label gets the first zoom at which it is at least
+ * [SPACING_DP] along the track from the label before it, coarse zooms first. Zooming in only adds labels between those
+ * already shown, and a label's numbers never depend on the zoom. Only earlier labels decide, so a recording growing at
+ * its end leaves the labels before it as they are.
+ *
+ * [geoJson] gives one point per label: `z` that zoom; `k` the placement order (coarser first, at one zoom a stop before
+ * a moving label); `h` the track direction there (cos 2θ: above 0 east–west, below 0 north–south, 0 standing); `t` when
+ * the phone was there (a stop's first reading); the texts `v` the value, `d` / `u` the DL / UL rate, `s` the stop's
+ * duration. A text is left out where the label has none.
  */
 object TrackLabels {
     /** Minimum rate for a reading to count as moving data; slower is background traffic between tests. */
@@ -42,6 +47,25 @@ object TrackLabels {
     private const val GAP_MS = 6_000L
 
     /**
+     * A stop: readings within [STOP_METRES] of its first one (GPS wander of a standing phone) for at least [STOP_MS],
+     * none further than [STOP_GAP_MS] apart in time. Walking covers more than that distance in that time.
+     */
+    private const val STOP_METRES = 15.0
+    private const val STOP_MS = 20_000L
+    private const val STOP_GAP_MS = 30_000L
+
+    /**
+     * Labels' spacing along the track at their zoom (dp: the map's 512 px tiles). The map lays a zoom's labels out at
+     * whole zoom levels (tiles), so between them the spacing grows to twice this.
+     */
+    private const val SPACING_DP = 45.0
+    private const val EQUATOR_METRES = 40_075_016.686
+
+    /** Zooms labels are spread over, coarsest first; the map zooms in to 19.5 (MapEngine). Finer readings get none. */
+    private const val FIRST_ZOOM = 4
+    private const val LAST_ZOOM = 19
+
+    /**
      * Track direction at a fix: the chord from the fix this far before to the one this far after (along the track,
      * within [AXIS_MS]); a chord shorter than [STANDING_METRES] means the phone is standing.
      */
@@ -49,76 +73,185 @@ object TrackLabels {
     private const val AXIS_MS = 20_000L
     private const val STANDING_METRES = 5.0
 
-    /** [value]: the labelled value of a reading (ModemTrack.valueOf), or null for speeds only. */
-    fun geoJson(places: List<Timed<LatLon>>, samples: List<Sample>, value: ((Sample) -> Double?)? = null): String {
-        val out = StringBuilder()
-        var point = -1
-        var pointAt = 0L
-        var valueTime = 0L
-        var valueSum = 0.0
-        var downTime = 0L
-        var downSum = 0.0
-        var upTime = 0L
-        var upSum = 0.0
-        var axis = 0.0
-        var axisTime = 0L
-        fun flush() {
-            if (point < 0 || valueTime + downTime + upTime == 0L) return
-            val place = places[point].value
-            if (out.isNotEmpty()) out.append(',')
-            out.append("""{"type":"Feature","geometry":{"type":"Point","coordinates":[""").append(place.lon).append(',').append(place.lat)
-            out.append("""]},"properties":{"mt":""").append(valueTime).append(""","mv":""").append(valueSum.roundToLong())
-            out.append(""","dt":""").append(downTime).append(""","dv":""").append(downSum.roundToLong())
-            out.append(""","ut":""").append(upTime).append(""","uv":""").append(upSum.roundToLong())
-            out.append(""","h":""").append((axis * axisTime).roundToLong()).append(""","t":""").append(pointAt).append("}}")
-        }
+    /** A reading placed on fix [fix]; its value and rates are null where it has none (or they are not labelled). */
+    private class Reading(val at: Long, val fix: Int, val number: Double?, val down: Double?, val up: Double?, val weight: Long) {
+        val labelled: Boolean get() = number != null || down != null || up != null
+    }
 
+    /** A label: one reading's place, or a stop's middle reading's; [stopMs] null for a moving one. */
+    private class Label(
+        val lat: Double, val lon: Double, val at: Long, val fix: Int, val number: Double?, val down: Double?, val up: Double?,
+        val stopMs: Long?, val axis: Double,
+    ) {
+        var zoom = Int.MAX_VALUE
+    }
+
+    /**
+     * [value]: the labelled value of a reading (ModemTrack.valueOf), or null for none; [down] / [up]: whether the
+     * rates are labelled.
+     */
+    fun geoJson(
+        places: List<Timed<LatLon>>, samples: List<Sample>, value: ((Sample) -> Double?)? = null, down: Boolean = true, up: Boolean = true,
+    ): String {
+        // Each reading on the fix its dot sits on (ModemTrack.build): the last one before it, or the next one just after.
+        val readings = ArrayList<Reading>()
         var fix = 0
-        for (index in 1 until samples.size) {
-            val sample = samples[index]
-            val weight = sample.at - samples[index - 1].at
-            if (weight <= 0 || weight > GAP_MS) continue
-            val number = value?.invoke(sample)
-            val down = sample.down?.takeIf { it >= MOVING_MBPS }
-            val up = sample.up?.takeIf { it >= MOVING_MBPS }
-            if (number == null && down == null && up == null) continue
-            // The fix the reading's dot sits on (ModemTrack.build): the last one before it, or the next one just after.
+        var before = Long.MIN_VALUE
+        for (sample in samples) {
+            val gap = sample.at - before
+            before = sample.at
             while (fix < places.size && places[fix].at <= sample.at) fix++
             val at = when {
                 fix > 0 && sample.at - places[fix - 1].at <= ModemTrack.FIX_REACH_MS -> fix - 1
                 fix < places.size && places[fix].at - sample.at <= ModemTrack.SAMPLE_REACH_MS -> fix
                 else -> continue
             }
-            if (at != point) {
-                flush()
-                point = at
-                pointAt = sample.at
-                valueTime = 0L
-                valueSum = 0.0
-                downTime = 0L
-                downSum = 0.0
-                upTime = 0L
-                upSum = 0.0
-                axisTime = 0L
-                axis = axisAt(places, at)
-            }
-            if (number != null) {
-                valueTime += weight
-                valueSum += number * weight
-            }
-            if (down != null) {
-                downTime += weight
-                downSum += down * weight
-            }
-            if (up != null) {
-                upTime += weight
-                upSum += up * weight
-            }
-            axisTime += weight
+            readings += Reading(
+                sample.at, at, value?.invoke(sample),
+                sample.down?.takeIf { down && it >= MOVING_MBPS }, sample.up?.takeIf { up && it >= MOVING_MBPS },
+                if (gap in 1..GAP_MS) gap else 0L,
+            )
         }
-        flush()
+
+        val labels = ArrayList<Label>()
+        var index = 0
+        while (index < readings.size) {
+            val end = stopEnd(places, readings, index)
+            if (end > index) {
+                stop(places, readings, index, end)?.let(labels::add)
+                index = end + 1
+                continue
+            }
+            val reading = readings[index++]
+            if (!reading.labelled) continue
+            // Readings more frequent than fixes share a dot: the later one is drawn on top.
+            val last = labels.lastOrNull()
+            if (last != null && last.stopMs == null && last.fix == reading.fix) labels.removeAt(labels.size - 1)
+            val place = places[reading.fix].value
+            labels += Label(place.lat, place.lon, reading.at, reading.fix, reading.number, reading.down, reading.up, null, axisAt(places, reading.fix))
+        }
+        spread(labels)
+
+        val out = StringBuilder()
+        for (label in labels) {
+            if (label.zoom > LAST_ZOOM) continue
+            if (out.isNotEmpty()) out.append(',')
+            out.append("""{"type":"Feature","geometry":{"type":"Point","coordinates":[""").append(label.lon).append(',').append(label.lat)
+            out.append("""]},"properties":{"z":""").append(label.zoom).append(""","k":""").append(label.zoom * 2 + if (label.stopMs == null) 1 else 0)
+            out.append(""","h":""").append(Math.round(label.axis * 100) / 100.0).append(""","t":""").append(label.at)
+            label.number?.let { out.append(""","v":""").append(JSONObject.quote(valueText(it))) }
+            label.down?.let { out.append(""","d":""").append(JSONObject.quote(rateText(it))) }
+            label.up?.let { out.append(""","u":""").append(JSONObject.quote(rateText(it))) }
+            label.stopMs?.let { out.append(""","s":""").append(JSONObject.quote(durationText(it))) }
+            out.append("}}")
+        }
         return if (out.isEmpty()) MapEngine.EMPTY else """{"type":"FeatureCollection","features":[$out]}"""
     }
+
+    /** The last reading of the stop starting at [from], or [from] itself when the phone did not stand there. */
+    private fun stopEnd(places: List<Timed<LatLon>>, readings: List<Reading>, from: Int): Int {
+        val anchor = places[readings[from].fix].value
+        var end = from
+        while (end + 1 < readings.size) {
+            val next = readings[end + 1]
+            if (next.at - readings[end].at > STOP_GAP_MS) break
+            val place = places[next.fix].value
+            if (next.fix != readings[from].fix && Geo.distance(anchor.lat, anchor.lon, place.lat, place.lon) > STOP_METRES) break
+            end++
+        }
+        return if (readings[end].at - readings[from].at >= STOP_MS) end else from
+    }
+
+    /** The label of the stop [from]..[to]: its averages at its middle reading's place; null when nothing is labelled. */
+    private fun stop(places: List<Timed<LatLon>>, readings: List<Reading>, from: Int, to: Int): Label? {
+        var valueTime = 0L
+        var valueSum = 0.0
+        var downTime = 0L
+        var downSum = 0.0
+        var upTime = 0L
+        var upSum = 0.0
+        for (index in from..to) {
+            val reading = readings[index]
+            val weight = reading.weight
+            reading.number?.let {
+                valueTime += weight
+                valueSum += it * weight
+            }
+            reading.down?.let {
+                downTime += weight
+                downSum += it * weight
+            }
+            reading.up?.let {
+                upTime += weight
+                upSum += it * weight
+            }
+        }
+        if (valueTime + downTime + upTime == 0L) return null
+        val middle = readings[(from + to) / 2]
+        val place = places[middle.fix].value
+        return Label(
+            place.lat, place.lon, readings[from].at, -1,
+            if (valueTime > 0) valueSum / valueTime else null, if (downTime > 0) downSum / downTime else null, if (upTime > 0) upSum / upTime else null,
+            readings[to].at - readings[from].at, 0.0,
+        )
+    }
+
+    /**
+     * Gives each label its zoom: zoom by zoom, coarse first, a label at least [SPACING_DP] along the track after the
+     * label chosen before it is chosen; stops first among themselves, then moving labels between everything chosen.
+     */
+    private fun spread(labels: List<Label>) {
+        if (labels.isEmpty()) return
+        val along = DoubleArray(labels.size)
+        val shrink = DoubleArray(labels.size) { Math.cos(Math.toRadians(labels[it].lat)) }
+        for (index in 1 until labels.size) {
+            val a = labels[index - 1]
+            val b = labels[index]
+            along[index] = along[index - 1] + Geo.distance(a.lat, a.lon, b.lat, b.lon)
+        }
+        for (zoom in FIRST_ZOOM..LAST_ZOOM) {
+            val metresPerDp = EQUATOR_METRES / (512.0 * Math.pow(2.0, zoom.toDouble()))
+            for (stops in listOf(true, false)) {
+                var chosen = Double.NEGATIVE_INFINITY
+                for (index in labels.indices) {
+                    val label = labels[index]
+                    if (label.zoom <= zoom) {
+                        chosen = along[index]
+                        continue
+                    }
+                    if ((label.stopMs != null) != stops) continue
+                    if (along[index] - chosen >= SPACING_DP * metresPerDp * shrink[index]) {
+                        label.zoom = zoom
+                        chosen = along[index]
+                    }
+                }
+            }
+        }
+    }
+
+    /** A value to one decimal with a true minus ("−95.3"), halves away from zero. */
+    internal fun valueText(value: Double): String {
+        val tenth = away(value * 10) / 10
+        val digits = String.format(java.util.Locale.ROOT, "%.1f", Math.abs(tenth))
+        return if (tenth < 0) "−$digits" else digits
+    }
+
+    /** A rate in Mbps: whole numbers from 10 up ("245"), one decimal below ("2.4", "2"). */
+    internal fun rateText(mbps: Double): String {
+        if (mbps >= 10) return away(mbps).toLong().toString()
+        val tenth = away(mbps * 10) / 10
+        return if (tenth == Math.floor(tenth)) tenth.toLong().toString() else String.format(java.util.Locale.ROOT, "%.1f", tenth)
+    }
+
+    /** "1:40", "12:05", "1:02:05". */
+    internal fun durationText(ms: Long): String {
+        val seconds = ms / 1_000
+        val hours = seconds / 3_600
+        return if (hours > 0) String.format(java.util.Locale.ROOT, "%d:%02d:%02d", hours, seconds / 60 % 60, seconds % 60)
+        else String.format(java.util.Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60)
+    }
+
+    private fun away(value: Double): Double = Math.signum(value) * Math.floor(Math.abs(value) + 0.5)
 
     /**
      * Cell labels for a track coloured by cell: a point at the middle of each stretch a cell served
@@ -173,10 +306,10 @@ object TrackLabels {
 }
 
 /**
- * Draws [TrackLabels] on the map. Nearby points form one label (MapLibre clusters: sums added, averages written); where
- * labels would overlap, the one covering more data stays. Labels sit off the track: above or below an east–west
- * stretch, left or right of a north–south one. A track coloured by cell gets each cell's name at the middle of its
- * stretches instead. The text uses the map's own glyphs ([FONT]).
+ * Draws [TrackLabels] on the map: each label from its zoom (`z`) on; where labels still overlap, the coarser one stays
+ * (`k`). Labels sit off the track: above or below an east–west stretch, left or right of a north–south one. A stop's
+ * label ends with "avg" and its duration. A track coloured by cell gets each cell's name at the middle of its stretches
+ * instead. The text uses the map's own glyphs ([FONT]).
  *
  * At a past moment (MapEngine.setModemMoment) labels on the track ahead are muted like the track there
  * (ModemTrack.ahead) and yield to the others: they are separate layers ([AHEAD]) underneath.
@@ -228,11 +361,11 @@ object TrackLabelLayers {
     /** A ring with an arrow looks ≈ 0.7 dp higher than a dot of its height, so it is set that much lower. */
     private const val MARK_NUDGE_DP = -0.7f
 
-    /** Points within this distance (screen px at 512 px tiles, ≈ dp) form one label, up to [CLUSTER_MAX_ZOOM]. */
-    private const val CLUSTER_RADIUS = 44
-    private const val CLUSTER_MAX_ZOOM = 18
-
-    private val SUMS = listOf("mt", "mv", "dt", "dv", "ut", "uv", "h")
+    /**
+     * Tiles of the labels up to this zoom, past the last zoom that gets labels (TrackLabels.LAST_ZOOM), so their filter
+     * sees that zoom itself.
+     */
+    private const val SOURCE_MAX_ZOOM = 20
 
     /**
      * A font every base map's glyphs include: OpenFreeMap's (its vector style, and MapStyles.GLYPHS for raster ones)
@@ -251,6 +384,10 @@ object TrackLabelLayers {
     private const val BETWEEN = "   "
     private const val MARK_GAP = " \u2009"
 
+    /** After a stop's last part: two spaces, then "avg · 1:40" in the unit colour. */
+    private const val STOP_GAP = "  "
+    private const val STOP_WORD = "avg · "
+
     private var dark = false
 
     fun setGeoJson(style: Style, json: String) {
@@ -261,20 +398,11 @@ object TrackLabelLayers {
         (style.getSource(SOURCE_CELLS) as? GeoJsonSource)?.setGeoJson(json)
     }
 
-    /**
-     * Adds the sources, images and layers for [parts], above everything but the phone's dot. Labels are placed without
-     * fading: the label at the phone's position changes with each reading, MapLibre treats changed text as a new label,
-     * and a fade would keep it invisible about a third of the time while recording.
-     */
-    fun add(style: Style, json: String, cellsJson: String, dark: Boolean, density: Float, parts: Parts, until: Long, opacity: Float) {
+    /** Adds the sources, images and layers for [parts], above everything but the phone's dot; [fade] as in [setFade]. */
+    fun add(style: Style, json: String, cellsJson: String, dark: Boolean, density: Float, parts: Parts, until: Long, opacity: Float, fade: Boolean) {
         this.dark = dark
-        val transition = style.transition
-        style.transition = org.maplibre.android.style.layers.TransitionOptions(transition.duration, transition.delay, false)
-        val options = GeoJsonOptions().withCluster(true).withClusterRadius(CLUSTER_RADIUS).withClusterMaxZoom(CLUSTER_MAX_ZOOM)
-        for (name in SUMS) options.withClusterProperty(name, Expression.literal("+"), Expression.get(name))
-        // A label is ahead only while everything it covers is.
-        options.withClusterProperty("t", Expression.literal("min"), Expression.get("t"))
-        style.addSource(GeoJsonSource(SOURCE, json, options))
+        setFade(style, fade)
+        style.addSource(GeoJsonSource(SOURCE, json, GeoJsonOptions().withMaxZoom(SOURCE_MAX_ZOOM)))
         style.addSource(GeoJsonSource(SOURCE_CELLS, cellsJson))
         addPlate(style, dark, density)
         style.addImage(DOWN_MARK, mark(up = false, if (dark) DOWN_DARK else DOWN_LIGHT, density))
@@ -289,8 +417,8 @@ object TrackLabelLayers {
         val along = arrayOf(Property.TEXT_ANCHOR_LEFT, Property.TEXT_ANCHOR_RIGHT)
         for (ahead in listOf(AHEAD, "")) for ((id, anchors) in listOf(LAYER_ACROSS to across, LAYER_ALONG to along, LAYER_CELLS to across + along)) {
             val source = if (id == LAYER_CELLS) SOURCE_CELLS else SOURCE
-            // Where two labels would overlap, the one covering more of the test wins.
-            val weight = if (id == LAYER_CELLS) Expression.get("k") else Expression.sum(Expression.get("mt"), Expression.get("dt"), Expression.get("ut"))
+            // Where two labels would overlap: the longer cell stretch, or the label of the coarser zoom.
+            val order = if (id == LAYER_CELLS) Expression.product(Expression.literal(-1), Expression.get("k")) else Expression.get("k")
             style.addLayer(
                 SymbolLayer(id + ahead, source).withProperties(
                     PropertyFactory.textFont(arrayOf(FONT)),
@@ -305,7 +433,7 @@ object TrackLabelLayers {
                     PropertyFactory.iconTextFit(Property.ICON_TEXT_FIT_BOTH),
                     // ≈ 6 dp each side, ≈ 3.5 dp above and below the digits.
                     PropertyFactory.iconTextFitPadding(arrayOf(1.5f, 6.5f, 1.5f, 6.5f)),
-                    PropertyFactory.symbolSortKey(Expression.product(Expression.literal(-1), weight)),
+                    PropertyFactory.symbolSortKey(order),
                 ),
             )
         }
@@ -334,18 +462,31 @@ object TrackLabelLayers {
     }
 
     /**
+     * Whether labels fade in and out as they are placed or give way (MapLibre's placement transitions, for the whole
+     * map). Off while recording: a stop's label at the phone changes with each reading, MapLibre treats changed text as
+     * a new label, and a fade would keep it invisible about a third of the time.
+     */
+    fun setFade(style: Style, on: Boolean) {
+        val transition = style.transition
+        if (transition.isEnablePlacementTransitions == on) return
+        style.transition = org.maplibre.android.style.layers.TransitionOptions(transition.duration, transition.delay, on)
+    }
+
+    /**
      * Splits labels into those passed by [until] and those ahead, each in its own layers (only enabled ones: a filter
-     * change lays out the source's labels again).
+     * change lays out the source's labels again). A label shows from its zoom on (whole zoom levels: the filter sees the
+     * tile's).
      */
     fun setUntil(style: Style, parts: Parts, until: Long) {
         val wanted = wanted(parts, "")
         val across = Expression.gte(Expression.get("h"), 0)
+        val zoomed = Expression.gte(Expression.zoom(), Expression.get("z"))
         for (ahead in listOf("", AHEAD)) {
             val moment = MapEngine.moment(until)
             val side = if (ahead.isEmpty()) Expression.lte(Expression.get("t"), moment) else Expression.gt(Expression.get("t"), moment)
             if (wanted.isNotEmpty()) for (id in LAYERS) {
                 val written = Expression.any(*wanted.map { it.first }.toTypedArray())
-                (style.getLayer(id + ahead) as? SymbolLayer)?.setFilter(Expression.all(side, written, if (id == LAYER_ACROSS) across else Expression.not(across)))
+                (style.getLayer(id + ahead) as? SymbolLayer)?.setFilter(Expression.all(zoomed, side, written, if (id == LAYER_ACROSS) across else Expression.not(across)))
             }
             if (parts.cells) (style.getLayer(LAYER_CELLS + ahead) as? SymbolLayer)?.setFilter(side)
         }
@@ -362,20 +503,24 @@ object TrackLabelLayers {
     /** Enabled parts in order: the condition that a label has each, and its text (marks muted when [ahead]). */
     private fun wanted(parts: Parts, ahead: String): List<Pair<Expression, Array<Expression.FormatEntry>>> {
         val wanted = ArrayList<Pair<Expression, Array<Expression.FormatEntry>>>()
-        parts.unit?.let { unit -> wanted += Expression.gt(Expression.get("mt"), 0) to level(unit) }
-        if (parts.down) wanted += Expression.gt(Expression.get("dt"), 0) to way(DOWN_MARK + ahead, "dv", "dt")
-        if (parts.up) wanted += Expression.gt(Expression.get("ut"), 0) to way(UP_MARK + ahead, "uv", "ut")
+        parts.unit?.let { unit -> wanted += Expression.has("v") to level(unit) }
+        if (parts.down) wanted += Expression.has("d") to way(DOWN_MARK + ahead, "d")
+        if (parts.up) wanted += Expression.has("u") to way(UP_MARK + ahead, "u")
         return wanted
     }
 
     /**
      * Text of the [wanted] parts a label has, in order: the value ([numbered]: the first part) on its own line, the
-     * speeds below separated by [BETWEEN] (one line does not fit). One case per subset (largest first), since a label
-     * may have the value without speeds, or one direction without the other.
+     * speeds below separated by [BETWEEN] (one line does not fit), and a stop's "avg · 1:40" last. One case per subset
+     * (largest first), since a label may have the value without speeds, or one direction without the other.
      */
     private fun text(wanted: List<Pair<Expression, Array<Expression.FormatEntry>>>, numbered: Boolean): Expression {
-        if (wanted.size == 1) return Expression.format(*wanted[0].second)
         val number = if (numbered) wanted[0] else null
+        val stopped = Expression.has("s")
+        val stop = arrayOf(
+            Expression.formatEntry(STOP_GAP),
+            Expression.formatEntry(Expression.concat(Expression.literal(STOP_WORD), Expression.get("s")), Expression.FormatOption.formatTextColor(unitColor())),
+        )
         val cases = ArrayList<Expression>()
         for (mask in (1 until (1 shl wanted.size)).sortedByDescending { Integer.bitCount(it) }) {
             val chosen = wanted.filterIndexed { index, _ -> mask and (1 shl index) != 0 }
@@ -387,42 +532,29 @@ object TrackLabelLayers {
                 }
                 before + part.second
             }
-            cases += Expression.all(*wanted.mapIndexed { index, part -> if (mask and (1 shl index) != 0) part.first else Expression.not(part.first) }.toTypedArray())
+            val has = wanted.mapIndexed { index, part -> if (mask and (1 shl index) != 0) part.first else Expression.not(part.first) }
+            cases += Expression.all(*(has + stopped).toTypedArray())
+            cases += Expression.format(*(entries + stop).toTypedArray())
+            cases += Expression.all(*has.toTypedArray())
             cases += Expression.format(*entries.toTypedArray())
         }
         cases += Expression.format(Expression.formatEntry(""))
         return Expression.switchCase(*cases.toTypedArray())
     }
 
-    /** The value to one decimal with a true minus ("−95.3"), then [unit] in the muted colour. */
-    private fun level(unit: String): Array<Expression.FormatEntry> {
-        val mean = Expression.division(Expression.get("mv"), Expression.get("mt"))
-        val tenth = Expression.division(Expression.round(Expression.product(mean, Expression.literal(10))), Expression.literal(10))
-        fun digits(value: Expression) = Expression.numberFormat(
-            value,
-            Expression.NumberFormatOption.locale("en"),
-            Expression.NumberFormatOption.minFractionDigits(1),
-            Expression.NumberFormatOption.maxFractionDigits(1),
-        )
-        val number = Expression.switchCase(Expression.lt(tenth, 0), Expression.concat(Expression.literal("−"), digits(Expression.abs(tenth))), digits(tenth))
-        return arrayOf(
-            Expression.formatEntry(number),
-            Expression.formatEntry(" $unit", Expression.FormatOption.formatTextColor(if (dark) UNIT_DARK else UNIT_LIGHT)),
-        )
-    }
+    private fun unitColor(): Int = if (dark) UNIT_DARK else UNIT_LIGHT
 
-    /** Direction mark, [MARK_GAP], then the average: [sum] over [time]. */
-    private fun way(mark: String, sum: String, time: String): Array<Expression.FormatEntry> = arrayOf(
-        Expression.formatEntry(Expression.image(Expression.literal(mark))),
-        Expression.formatEntry(MARK_GAP),
-        Expression.formatEntry(rate(Expression.division(Expression.get(sum), Expression.get(time)))),
+    /** The value (TrackLabels.valueText), then [unit] in the muted colour. */
+    private fun level(unit: String): Array<Expression.FormatEntry> = arrayOf(
+        Expression.formatEntry(Expression.get("v")),
+        Expression.formatEntry(" $unit", Expression.FormatOption.formatTextColor(unitColor())),
     )
 
-    /** Mbps format: whole numbers from 10 up ("245", "38"), one decimal below ("2.4"). */
-    private fun rate(value: Expression): Expression = Expression.step(
-        value,
-        Expression.toString(Expression.division(Expression.round(Expression.product(value, Expression.literal(10))), Expression.literal(10))),
-        Expression.stop(10, Expression.toString(Expression.round(value))),
+    /** Direction mark, [MARK_GAP], then the rate written under [key] (TrackLabels.rateText). */
+    private fun way(mark: String, key: String): Array<Expression.FormatEntry> = arrayOf(
+        Expression.formatEntry(Expression.image(Expression.literal(mark))),
+        Expression.formatEntry(MARK_GAP),
+        Expression.formatEntry(Expression.get(key)),
     )
 
     /** Label background like FileSiteImages.chip: 4 dp corners, theme glass, hairline border; its centre stretches. */

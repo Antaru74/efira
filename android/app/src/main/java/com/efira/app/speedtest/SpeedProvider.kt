@@ -40,6 +40,38 @@ internal interface SpeedProvider {
 
     /** Typeface for the dial's figure on the whole page (not only its servers); null: [DialFigures.OPEN]. */
     val dialFigures: DialFigures? get() = null
+
+    /** A note under its list's search field; null: none. */
+    @get:StringRes
+    val note: Int? get() = null
+
+    /** Terms to agree to before its servers are picked (and tested); null: none. */
+    @get:StringRes
+    val consent: Int? get() = null
+
+    /** The page with the full terms behind [consent]. */
+    val consentLink: String? get() = null
+
+    /** The most tests its servers take from one person in 24 hours, counted on the phone; null: no limit. */
+    val testsPerDay: Int? get() = null
+
+    /**
+     * Its list shows each server's ping, taken in its own protocol ([Protocol.ping]), and puts the nearest first once
+     * all have answered.
+     */
+    val pingsList: Boolean get() = false
+
+    /** Listed after LibreSpeed in the server sheet; other providers come first. */
+    val afterLibreSpeed: Boolean get() = false
+
+    /** Its servers may run in scripts (unattended and repeated). */
+    val inScripts: Boolean get() = true
+
+    /** The most connections a direction may use; null: any. */
+    val mostStreams: Int? get() = null
+
+    /** The longest a direction may run, seconds; null: as set. */
+    val longestSeconds: Int? get() = null
 }
 
 /** Typeface of the dial's figure: font, size and letter spacing. */
@@ -61,6 +93,24 @@ internal object SpeedProviders {
     val all: List<SpeedProvider> get() = speedProviders
 }
 
+/** Tests a day ([SpeedProvider.testsPerDay]), over the last 24 hours rather than the calendar day. */
+internal object DailyTests {
+    const val DAY_MS = 24 * 60 * 60_000L
+
+    /** Start times of the last 24 hours, oldest first; ones after [now] by more than a minute (the clock went back) are dropped. */
+    fun recent(times: List<Long>, now: Long): List<Long> = times.filter { it > now - DAY_MS && it <= now + 60_000L }.sorted()
+
+    /** Tests left of [limit] now. */
+    fun left(times: List<Long>, limit: Int, now: Long): Int = (limit - recent(times, now).size).coerceAtLeast(0)
+
+    /** When the next test may start (epoch ms), or null if now: 24 hours after the start that used up the limit. */
+    fun nextAt(times: List<Long>, limit: Int, now: Long): Long? {
+        val recent = recent(times, now)
+        if (recent.size < limit) return null
+        return recent[recent.size - limit] + DAY_MS
+    }
+}
+
 /**
  * How one test measures a provider's server instead of [Meter]'s HTTP requests: ping, connections, loaded ping, its own
  * figure and stop rule ([Figure]), auto connection counts, packet loss. A direction's connections close together
@@ -70,8 +120,8 @@ internal interface Protocol : Closeable {
     /** Idle ping before the transfers: [count] replies, each passed to [onSample], ms. */
     suspend fun ping(count: Int, onSample: (Double) -> Unit): PingResult
 
-    /** A direction starts: allows its connections. */
-    fun open()
+    /** A direction of at most [maxMs] with [streams] connections starts: allows its connections. */
+    fun open(upload: Boolean, maxMs: Long, streams: Int)
 
     /** The direction ended or was stopped: closes all its connections, and any opened before the next [open]. */
     fun shut()
@@ -91,8 +141,8 @@ internal interface Protocol : Closeable {
     /** Result of the loaded ping [samples]; null without any. */
     fun pingResult(samples: List<Double>): PingResult?
 
-    /** Its figure and stop rule for one direction of at most [maxMs]. */
-    fun figure(maxMs: Long, upload: Boolean): Figure
+    /** Its figure and stop rule for one direction of at most [maxMs]; null: as for HTTP servers. */
+    fun figure(maxMs: Long, upload: Boolean): Figure?
 
     /** Auto: initial connections of a direction; null: as for HTTP servers. */
     fun autoFirst(upload: Boolean): Int?
@@ -108,6 +158,9 @@ internal interface Protocol : Closeable {
 
     /** Starts packet-loss pings beside the transfers over a socket from [udp]; null where unsupported. */
     suspend fun startLoss(udp: () -> DatagramSocket): LossCount?
+
+    /** Where the measuring server is, once known (after [ping]); null: the picked server's location. */
+    val place: String? get() = null
 }
 
 /** Upload bytes received, as reported by the server. */

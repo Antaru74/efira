@@ -34,6 +34,8 @@ class LteBandsTest {
         assertEquals(mapOf(LteCellId(1444, 386) to 10.0, LteCellId(3749, 140) to 10.0), tracker.snapshot().getValue(0).lteWidths)
         // B3 got an uplink (ul-Configuration-r10 in its common part), B8 none.
         assertEquals(mapOf(LteCellId(1444, 386) to true, LteCellId(3749, 140) to false), tracker.snapshot().getValue(0).lteUplinks)
+        // Both cells send on two antenna ports (antennaPortsCount an2).
+        assertEquals(mapOf(LteCellId(1444, 386) to 2, LteCellId(3749, 140) to 2), tracker.snapshot().getValue(0).lteTxPorts)
         // A repeat changes nothing.
         assertFalse(tracker.on(added))
     }
@@ -105,10 +107,29 @@ class LteBandsTest {
     }
 
     @Test
+    fun anScellsTransmitAntennasFromRrc() {
+        // Dimensity 8400 on Telekom.de: B20 PCell with its PBCH's two antennas, B3 SCell without (the modem decodes the
+        // PBCH of its PCell only).
+        val diag = DiagStats.parse(org.json.JSONObject("""{"ok":true,"ms":1000,"carriers":[
+            {"slot":0,"earfcn":6300,"pci":129,"state":2,"tx":2,"rx":2},
+            {"slot":1,"earfcn":1801,"pci":108,"state":2,"rx":4}],"nr":[]}"""))
+        val pcell = RadioCell(rat = Rat.LTE, role = CellRole.PRIMARY, pci = 129, arfcn = 6300)
+        val sim = ResolvedSim(SimRadio(1, 0, "Telekom.de", NetworkMode.LTE_CA, listOf(pcell), diag = diag), null, ResolvedCell(pcell, null), emptyList(), emptyList())
+        fun antennas(frame: NrFrame?) = sim.withLteBands(frame).sim.diag!!.carriers.map { "${it.txAntennas} x ${it.rxAntennas}" }
+        assertEquals(listOf("2 x 2", "null x 4"), antennas(null))
+        // The ports RRC gave the cell; another PCI on the channel is another cell.
+        assertEquals(listOf("2 x 2", "4 x 4"), antennas(NrFrame(lteTxPorts = mapOf(LteCellId(1801, 108) to 4))))
+        assertEquals(listOf("2 x 2", "null x 4"), antennas(NrFrame(lteTxPorts = mapOf(LteCellId(1801, 109) to 4))))
+        // The modem's own count wins.
+        assertEquals(listOf("2 x 2", "4 x 4"), antennas(NrFrame(lteTxPorts = mapOf(LteCellId(6300, 129) to 4, LteCellId(1801, 108) to 4))))
+    }
+
+    @Test
     fun aSimWithNothingMissingIsTheSame() {
         val diag = DiagStats.parse(org.json.JSONObject("""{"ok":true,"ms":1000,"carriers":[{"slot":0,"earfcn":3025,"pci":74,"state":2,"band":7,"bw":15.0},{"slot":1}],"nr":[]}"""))
         val pcell = RadioCell(rat = Rat.LTE, role = CellRole.PRIMARY, pci = 74, arfcn = 3025)
         val resolved = ResolvedSim(SimRadio(1, 0, "Vodafone", NetworkMode.LTE, listOf(pcell), diag = diag), null, ResolvedCell(pcell, null), emptyList(), emptyList())
         assertSame(resolved, resolved.withLteBands(NrFrame(lteWidths = mapOf(LteCellId(1500, 5) to 20.0))))
+        assertSame(resolved, resolved.withLteBands(NrFrame(lteTxPorts = mapOf(LteCellId(1500, 5) to 2))))
     }
 }

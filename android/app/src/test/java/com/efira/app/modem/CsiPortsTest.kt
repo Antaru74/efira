@@ -4,6 +4,7 @@ import com.efira.app.modem.asn1.MessageDecoder
 import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.qc.QcLogRaw
 import com.efira.app.modem.sec.SdmDecode
+import com.efira.app.modem.sec.SdmState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -11,13 +12,16 @@ import java.io.File
 
 /** CSI-RS ports from RRC logged by a Pixel 9 (Shannon) on Vodafone.de. */
 class CsiPortsTest {
+    /** What the Shannon decoder keeps between readings and packets: each test its own. */
+    private val sdm = SdmState()
+
     private val decoder = MessageDecoder { File("src/main/assets", it).inputStream() }
     private fun hex(text: String) = text.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
     private var number = 0L
 
     /** A signalling packet as the helper passes it: LTE RRC OTA (0x02 0x52) or NR RRC (0x01 0x08). */
     private fun message(group: Int, command: Int, payload: String): L3Message =
-        SdmDecode.log(QcLogRaw(++number, 1_000L + number, 1, 0x6000 + group * 256 + command, hex(payload))) as L3Message
+        SdmDecode.log(QcLogRaw(++number, 1_000L + number, 1, 0x6000 + group * 256 + command, hex(payload)), sdm) as L3Message
 
     private val saReconfiguration =
         "01013e04004302068a81463026817004817efc3141043ea80561221ef5f90020cbd8016280638c6fa0841f0b70214f1e38319200" +
@@ -277,7 +281,7 @@ class CsiPortsTest {
 
     private val setup = node("rrcSetup", null, node("masterCellGroup", null, node("spCellConfig", null, node("spCellConfigDedicated", null, node("firstActiveDownlinkBWP-Id", "0")))))
 
-    /** The SA PCell's dedicated config: BWPs [ids], the first active, a CQI report on a 4-port codebook (2 × 2 × 1). */
+    /** The SA PCell's dedicated config: BWPs [ids], the first active, [fourPortReport]. */
     private fun reconfiguration(vararg ids: Int) = node(
         "rrcReconfiguration", null,
         node("nonCriticalExtension", null, node("masterCellGroup", null, node("cellGroupId", "0"), node(
@@ -285,13 +289,33 @@ class CsiPortsTest {
                 "spCellConfigDedicated", null,
                 node("downlinkBWP-ToAddModList", null, *ids.mapIndexed { at, id -> node("[$at]", null, node("bwp-Id", "$id")) }.toTypedArray()),
                 node("firstActiveDownlinkBWP-Id", "${ids.first()}"),
-                node("csi-MeasConfig", null, node("setup", null, node("csi-ReportConfigToAddModList", null, node(
-                    "[0]", null, node("reportConfigId", "0"), node("resourcesForChannelMeasurement", "0"), node("reportQuantity", null, node("cri-RI-PMI-CQI", "")),
-                    node("codebookConfig", null, node("typeI-SinglePanel", null, node("nrOfAntennaPorts", null, node("moreThanTwo", null, node("n1-n2", null, node("two-one-TypeI-SinglePanel-Restriction", "")))))),
-                )))),
+                fourPortReport(),
             ),
         ))),
     )
+
+    /** A CQI report on a 4-port codebook (2 × 2 × 1). */
+    private fun fourPortReport() = node("csi-MeasConfig", null, node("setup", null, node("csi-ReportConfigToAddModList", null, node(
+        "[0]", null, node("reportConfigId", "0"), node("resourcesForChannelMeasurement", "0"), node("reportQuantity", null, node("cri-RI-PMI-CQI", "")),
+        node("codebookConfig", null, node("typeI-SinglePanel", null, node("nrOfAntennaPorts", null, node("moreThanTwo", null, node("n1-n2", null, node("two-one-TypeI-SinglePanel-Restriction", "")))))),
+    ))))
+
+    /** LTE's reconfiguration adding the SCG on [pci] / [ssb] with [fourPortReport], as EN-DC does. */
+    private fun scgAdded(pci: Int, ssb: Long) = node(
+        "rrcConnectionReconfiguration", null, node("nr-SecondaryCellGroupConfig-r15", null, node(
+            "rrcReconfiguration", null, node(
+                "secondaryCellGroup", null, node("cellGroupId", "1"), node(
+                    "spCellConfig", null, node("servCellIndex", "1"),
+                    node("reconfigurationWithSync", null, node("spCellConfigCommon", null, node("physCellId", "$pci"),
+                        node("downlinkConfigCommon", null, node("frequencyInfoDL", null, node("absoluteFrequencySSB", "$ssb"))))),
+                    node("spCellConfigDedicated", null, fourPortReport()),
+                ),
+            ),
+        )),
+    )
+
+    private fun lte(name: String) =
+        L3Message(++number, number, 1, com.efira.app.modem.qc.L3Layer.LTE_RRC, false, "DL-DCCH", name, null, 453, 1300, ByteArray(0))
 
     private fun nr(name: String, pci: Int? = null, arfcn: Int? = null) =
         L3Message(++number, number, 1, com.efira.app.modem.qc.L3Layer.NR_RRC, false, "DL-DCCH", name, null, pci, arfcn, ByteArray(0))
@@ -351,5 +375,29 @@ class CsiPortsTest {
         assertEquals(4 to 1, shown(tracker.snapshot(), "IDLE", 221, 154570))
         assertEquals(true, tracker.serving(0, NetworkMode.LTE, null))
         assertEquals(null to null, shown(tracker.snapshot(), "IDLE", 221, 154570))
+    }
+
+    @Test
+    fun endedSaConnectionLeavesTheScgAlone() {
+        // Telekom.de, MediaTek: SA rejected (N1 mode not allowed) with no RRC Release logged, then EN-DC on LTE with its
+        // SCG on the same n1 cell. The SA SpCell, known only by the cell its setup came on, must not hide the SCG's ports.
+        var tree = setup
+        val tracker = CsiPortsTracker { tree }
+        tracker.on(nr("RRC Setup", 517, 431070))
+        tree = node("rrcConnectionSetup")
+        tracker.on(lte("RRC Connection Setup"))
+        tree = scgAdded(517, 431070)
+        tracker.on(lte("RRC Connection Reconfiguration"))
+        assertEquals(4, shown(tracker.snapshot(), "CONNECTED", 517, 431070, NetworkMode.NR_NSA).first)
+        // A handover from NR to LTE has no setup: LTE's reconfiguration alone ends the SA one.
+        tree = setup
+        tracker.on(nr("RRC Setup", 517, 431070))
+        tree = scgAdded(517, 431070)
+        tracker.on(lte("RRC Connection Reconfiguration"))
+        assertEquals(4, shown(tracker.snapshot(), "CONNECTED", 517, 431070, NetworkMode.NR_NSA).first)
+        // Re-establishment releases the SCG.
+        tree = node("rrcConnectionReestablishment")
+        tracker.on(lte("RRC Connection Reestablishment"))
+        assertNull(shown(tracker.snapshot(), "CONNECTED", 517, 431070, NetworkMode.NR_NSA).first)
     }
 }

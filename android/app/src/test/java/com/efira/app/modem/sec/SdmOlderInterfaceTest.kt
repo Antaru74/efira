@@ -18,6 +18,9 @@ import java.io.ByteArrayOutputStream
  * modem.
  */
 class SdmOlderInterfaceTest {
+    /** What the Shannon decoder keeps between readings and packets: each test its own. */
+    private val sdm = SdmState()
+
     private class Out {
         val stream = ByteArrayOutputStream()
         fun u8(v: Int) = apply { stream.write(v and 0xFF) }
@@ -68,7 +71,7 @@ class SdmOlderInterfaceTest {
         ),
     )
 
-    private fun sim(raw: SdmRaw) = (SdmDecode.reading(raw) as Reading.Cells).snapshot.sims.single()
+    private fun sim(raw: SdmRaw) = (SdmDecode.reading(raw, sdm) as Reading.Cells).snapshot.sims.single()
 
     private fun besideLte(icd: Int) = raw(
         icd, 0x20,

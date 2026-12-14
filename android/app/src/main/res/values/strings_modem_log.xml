@@ -24,10 +24,13 @@
     <string name="modem_logs_title">Modem logs</string>
     <string name="modem_log_current">Recording now</string>
     <string name="modem_log_current_none">Not recording yet.</string>
+    <string name="modem_log_current_next">A new log starts with the next reading.</string>
     <string name="modem_log_save">Save</string>
     <string name="modem_log_saved">Saved</string>
     <string name="modem_log_new">Start new log</string>
     <string name="modem_log_new_hint">Recording goes on into this log.</string>
+    <string name="modem_log_discard">Discard</string>
+    <string name="modem_log_discard_confirm">Delete it and start a new log?</string>
     <string name="modem_log_saved_group">Saved</string>
     <string name="modem_log_recent_group">Sessions not saved</string>
     <string name="modem_log_recent_note">Unsaved: the last 3 sessions, up to 7 days.</string>

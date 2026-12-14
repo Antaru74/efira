@@ -37,7 +37,8 @@ internal class Phone(
  * watched afterwards, and what was learnt is kept ([Memory]).
  *
  * [sight] gives a SIM's cells (fresh: read after the call); null when none came in time. [restartRadio] cycles a SIM's
- * radio and returns what went wrong, if anything.
+ * radio and returns what went wrong, if anything. [remembered] gives the channels of a RAT seen on the SIM's network
+ * before, for radios that lock bands only by their channels.
  */
 internal class SearchForcing(
     private val radio: PhoneRadio,
@@ -49,6 +50,7 @@ internal class SearchForcing(
     private val pause: suspend (Long) -> Unit = { delay(it) },
     /** Android's boot count; null where unknown. */
     private val boot: () -> Int? = { null },
+    private val remembered: (sim: Sim, rat: Rat) -> List<Int> = { _, _ -> emptyList() },
 ) {
     /** The radio rejected a request (as opposed to: couldn't be asked, didn't answer). */
     private class Rejected(remark: Remark) : Refusal(remark)
@@ -73,7 +75,8 @@ internal class SearchForcing(
      * reboot may be gone: a radio that reports its locks is believed; otherwise the entry is marked [uncertain].
      */
     fun kept(sim: Sim): KeptSearches {
-        val own = memory[key(sim)]?.let(KeptSearches::of) ?: return reported(sim)?.let(KeptSearches::reported) ?: KeptSearches.NONE
+        val own = memory[key(sim)]?.let(KeptSearches::of)
+        if (own == null || own.all.isEmpty() && phone.qualcomm) return leftBehind(sim, own)
         val now = boot() ?: return own
         val then = memory[bootKey(sim)]
         when {
@@ -100,6 +103,30 @@ internal class SearchForcing(
         }
         return own
     }
+
+    /**
+     * Locks the radio holds while the app holds none ([own]: the app's empty record, or null when it never sent one):
+     * channels set elsewhere (only without a record), and a GSM list that left 1800 out ([narrowGsm]).
+     */
+    private fun leftBehind(sim: Sim, own: KeptSearches?): KeptSearches {
+        val said = reported(sim) ?: return own ?: KeptSearches.NONE
+        val pins = if (own == null) KeptSearches.reported(said).all else emptyList()
+        return KeptSearches(listOfNotNull(narrowGsm(said)) + pins)
+    }
+
+    /**
+     * GSM held as the four bands without 1800, as a request naming every band leaves a Qualcomm radio (its radio
+     * interface drops 1800 from band lists): a lock, as only "anything" gives 1800 back. A Samsung radio lists bands of
+     * its own while unlocked, so it is left out.
+     */
+    private fun narrowGsm(said: List<Search>): Kept? {
+        if (!phone.qualcomm || samsung || unseen1800) return null
+        val gsm = gsmOf(said).toSet()
+        if (gsm != GsmBands.numbers(GsmBands.all).toSet() - GsmBands.DCS_1800) return null
+        return Kept(Rat.GSM, GsmBands.names(gsm), emptyList(), pinned = false)
+    }
+
+    private val samsung: Boolean get() = phone.model.startsWith("samsung.", ignoreCase = true)
 
     /** True when the SIM's kept lock predates the last reboot and the radio can't report what it holds. */
     fun uncertain(sim: Sim): Boolean = memory[bootKey(sim)]?.endsWith(UNKNOWN) == true && memory[key(sim)]?.let(KeptSearches::of)?.all?.isNotEmpty() == true
@@ -128,12 +155,29 @@ internal class SearchForcing(
             memory["${PreferencesMemory.BANDS_ALONE}.${phone.model}"] = if (value) "1" else null
         }
 
+    /** After "anything" this radio reported GSM without 1800: its modem lacks the band or doesn't report it. */
+    private var unseen1800: Boolean
+        get() = memory["${PreferencesMemory.UNSEEN_1800}.${phone.model}"] != null
+        set(value) {
+            memory["${PreferencesMemory.UNSEEN_1800}.${phone.model}"] = if (value) "1" else null
+        }
+
     /** What was learnt about this phone's radio, for the debug archive. */
-    fun learnt(): String = "wants channels: $wantsChannels, holds bands alone: $bandsAloneHold, names every network: $namesEveryNetwork, first list: " +
+    fun learnt(): String = "wants channels: $wantsChannels, holds bands alone: $bandsAloneHold, names every network: $namesEveryNetwork, " +
+        "no GSM 1800 after release: $unseen1800, first list: " +
         listOf("lte", "nr", "lte+nr").joinToString(", ") { "$it=${memory["${PreferencesMemory.FIRST_LIST}.${phone.model}.$it"] ?: 0}" }
 
     /** An old Qualcomm radio: can't report what it holds, and "anything" only restores its last list. */
     private fun silentQualcomm(sim: Sim): Boolean = phone.qualcomm && reported(sim) == null
+
+    /** Per SIM, whether its radio failed to report what it holds the first time it was asked (reads come often). */
+    private val silentSims = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
+
+    /**
+     * An old Qualcomm radio, asked once per SIM: one tested keeps only the last of the GSM and UMTS entries and leaves its
+     * lists on "anything", so a 2G or 3G lock can't be taken back fully there.
+     */
+    fun oldQualcomm(sim: Sim): Boolean = phone.qualcomm && silentSims.getOrPut(sim.number) { reported(sim) == null }
 
     // ── Sending ──
 
@@ -166,14 +210,19 @@ internal class SearchForcing(
         val unnamed = ALL_RATS.filter { rat -> (rat != Rat.NR || Rat.NR in known) && request.none { it.rat == rat } }.toSet()
         when {
             !phone.qualcomm -> deliver(sim, request)
-            namesEveryNetwork -> withEveryBand(sim, request, unnamed, known)
+            // "Anything": a newer Qualcomm radio interface then sets every band of the modem, GSM 1800 too, which no
+            // list can name; an older one leaves the lists as they are.
             request.isEmpty() -> deliver(sim, request)
+            namesEveryNetwork -> withEveryBand(sim, request, unnamed, known)
             else -> {
+                // GSM and UMTS share one band mask in a Qualcomm modem: a list naming one leaves the other with none.
+                // Some radio interfaces keep only the last of the two entries, so the lock goes last.
+                val paired = listOfNotNull(partner(request, known)) + request
                 val before = reported(sim)
-                deliver(sim, request)
+                deliver(sim, paired)
                 val after = reported(sim)
                 fun List<Search>.has(rat: Rat) = any { it.rat == rat && it.bands.isNotEmpty() }
-                if (before != null && after != null && unnamed.any { before.has(it) && !after.has(it) }) {
+                if (before != null && after != null && (unnamed - paired.map { it.rat }.toSet()).any { before.has(it) && !after.has(it) }) {
                     log("the radio switched off the networks the lock did not name: from now on every request names them all")
                     namesEveryNetwork = true
                     withEveryBand(sim, request, unnamed, known)
@@ -181,6 +230,16 @@ internal class SearchForcing(
             }
         }
         keep(sim, kept.text())
+    }
+
+    /** Every band of GSM or UMTS where [request] names only the other of the two and it is not locked. */
+    private fun partner(request: List<Search>, known: Map<Rat, List<Int>>): Search? {
+        val named = request.map { it.rat }.toSet()
+        return when {
+            Rat.GSM in named && Rat.WCDMA !in named && Rat.WCDMA in known -> Search(Rat.WCDMA, fewWcdma())
+            Rat.WCDMA in named && Rat.GSM !in named && Rat.GSM in known -> Search(Rat.GSM, GsmBands.numbers(GsmBands.all))
+            else -> null
+        }
     }
 
     /** Whether [work] went through; its failure goes into [failures]. */
@@ -265,10 +324,12 @@ internal class SearchForcing(
                 log("LTE's saved list, ${list.size} bands: ${failures.first().detail ?: "refused"}")
             }
         }
-        val older = buildList {
-            if (Rat.GSM in freed) add(Search(Rat.GSM, GsmBands.numbers(GsmBands.all)))
-            if (Rat.WCDMA in freed) add(Search(Rat.WCDMA, fewWcdma()))
-        }
+        // GSM and UMTS share one band mask: both are named, or the one left out loses every band. Some radio interfaces
+        // keep only the last entry, so a released RAT goes last.
+        val older = if (Rat.GSM !in freed && Rat.WCDMA !in freed) emptyList() else listOfNotNull(
+            Search(Rat.GSM, GsmBands.numbers(GsmBands.all)).takeIf { Rat.GSM in known },
+            Search(Rat.WCDMA, fewWcdma()).takeIf { Rat.WCDMA in known },
+        ).sortedBy { it.rat in freed }
         if (older.isNotEmpty() && !trySend { deliver(sim, older, cut = false) }) log("the saved lists of 2G and 3G were not taken")
     }
 
@@ -388,6 +449,17 @@ internal class SearchForcing(
 
     /** Locks one RAT to [bands] ([known]: bands per RAT). Returns remarks; on a [Refusal] the previous locks remain. */
     suspend fun lockBands(sim: Sim, rat: Rat, bands: List<Int>, known: Map<Rat, List<Int>>): List<Remark> {
+        if (rat == Rat.GSM && 1800 in bands && phone.qualcomm) {
+            // Qualcomm's radio interface has no DCS 1800 in its GERAN mapping: the band is dropped from any list it gets.
+            val rest = bands - 1800
+            if (rest.isEmpty()) throw Refusal(Remark(R.string.shizuku_gsm_1800_alone))
+            return listOf(Remark(R.string.shizuku_gsm_1800_left_out, rest.map { label(rat, it) })) + lockTo(sim, rat, rest, known)
+        }
+        if (phone.mediatek && (rat == Rat.LTE || rat == Rat.NR)) return channelLockTo(sim, rat, bands, known)
+        return lockTo(sim, rat, bands, known) + listOfNotNull(gsm1800Note(sim, kept(sim), known))
+    }
+
+    private suspend fun lockTo(sim: Sim, rat: Rat, bands: List<Int>, known: Map<Rat, List<Int>>): List<Remark> {
         val was = kept(sim)
         val saved = memory[key(sim)]
         if (rat == Rat.NR && bands.size > FEW && silentQualcomm(sim)) throw Refusal(Remark(R.string.shizuku_nr_too_many, FEW))
@@ -431,7 +503,6 @@ internal class SearchForcing(
             }
         }
 
-        fun List<RadioCell>.onModern() = any { it.role == CellRole.PRIMARY && (it.rat == Rat.LTE || it.rat == Rat.NR) }
         if (blind) {
             // Finding a cell on the chosen bands means the radio obeys: no need to wait longer.
             val now = settled(sim, BLIND_RECHECKS, quick = true) { !it.onModern() || strayBand(kept, it) != null }
@@ -443,11 +514,14 @@ internal class SearchForcing(
             strayBand(kept, now)?.let { notes += ignored(rat, it) }
             return notes
         }
-        // Bands alone to a radio not yet known: give it time to show how it handles them.
+        // Bands alone to a radio not yet known: give it time to show how it handles them. A phone on no cell is still
+        // searching, or was left without one.
         val unknown = modern && !wantsChannels && !bandsAloneHold
-        val now = settled(sim, DEFAULT_RECHECKS, quick = !unknown) { strayBand(kept, it) != null } ?: return notes
+        val now = settled(sim, DEFAULT_RECHECKS, quick = !unknown) { !it.onCell() || strayBand(kept, it) != null } ?: return notes
         if (unknown && now.onModern()) bandsAloneHold = true
-        if (modern && !wantsChannels && now.any { it.role == CellRole.PRIMARY } && !now.onModern()) {
+        // Never left without service: back to the bands of before.
+        if (modern && registered && !now.onCell()) revert(sim, was, saved, rat, known)
+        if (modern && !wantsChannels && now.onCell() && !now.onModern()) {
             // Some Shannon radios read a bands-only lock as "no channel allowed" and fall back to 2G or 3G.
             if (unseen) revert(sim, was, saved, rat, known)
             wantsChannels = true
@@ -459,6 +533,54 @@ internal class SearchForcing(
         strayBand(kept, now)?.let { notes += ignored(rat, it) }
         return notes
     }
+
+    // ── MediaTek ──
+
+    /**
+     * MediaTek's radio turns a system selection request into the modem's own channel lock (`+EMMCHLCK`: off, one entry
+     * per RAT with a band mask and the channels listed, on) and takes no NR entry. An entry without channels is no band
+     * lock: the phone keeps its cell, or finds none once it searches. So bands go out with their channels, those in
+     * sight and those seen on the SIM's network before; with none known the lock is refused before anything is sent.
+     */
+    private suspend fun channelLockTo(sim: Sim, rat: Rat, bands: List<Int>, known: Map<Rat, List<Int>>): List<Remark> {
+        val was = kept(sim)
+        val saved = memory[key(sim)]
+        val cells = sight(sim, false).orEmpty()
+        val inSight = channelsInSight(cells, rat, bands)
+        val before = remembered(sim, rat).filter { channel -> bandsOfChannel(rat, channel).any { it in bands } }
+        val channels = (inSight + before).distinct().take(MOST_CHANNELS)
+        if (channels.isEmpty()) throw Refusal(Remark(R.string.shizuku_mtk_needs_channel, rat.label, bands.map { label(rat, it) }))
+        val kept = KeptSearches(withBands(was, mapOf(rat to bands), known, cells, channels = true).all.map { if (!it.pinned && it.rat == rat) it.copy(channels = channels) else it })
+        val failures = ArrayList<Refusal>()
+        if (!trySend(failures) { send(sim, kept, known) }) {
+            val failure = failures.first()
+            if (rat != Rat.NR || failure !is Rejected) throw failure
+            // The radio switches its lock off before reading the entries, so the locks of before go out again.
+            if (!trySend { send(sim, was, known) }) log("the locks of before were not sent again after the refused NR lock")
+            keep(sim, saved)
+            throw Refusal(Remark(R.string.shizuku_mtk_no_nr_lock))
+        }
+        log("SIM ${sim.number}: ${rat.label} ${bands.joinToString(" ") { label(rat, it) }} locked by ${channelName(rat)} ${channels.joinToString(" ")}")
+        val held = Remark(R.string.shizuku_mtk_channels, channelName(rat), channels)
+        // The phone moves only once it searches: a radio restart if it doesn't by itself.
+        val now = settled(sim, if (inSight.isEmpty()) BLIND_RECHECKS else DEFAULT_RECHECKS, quick = true) { !it.onModern() || strayBand(kept, it) != null }
+        if (now == null) {
+            log("no cell list came after the lock: it stays, unchecked")
+            return listOf(held)
+        }
+        if (!now.onModern()) revert(sim, was, saved, rat, known)
+        return listOfNotNull(held, strayBand(kept, now)?.let { ignored(rat, it) })
+    }
+
+    private fun bandsOfChannel(rat: Rat, channel: Int): List<Int> = when (rat) {
+        Rat.LTE -> lteBandsForEarfcn(channel)
+        Rat.NR -> nrBandsForArfcn(channel.toLong())
+        else -> emptyList()
+    }
+
+    private fun List<RadioCell>.onCell() = any { it.role == CellRole.PRIMARY }
+
+    private fun List<RadioCell>.onModern() = any { it.role == CellRole.PRIMARY && (it.rat == Rat.LTE || it.rat == Rat.NR) }
 
     private fun ignored(rat: Rat, stray: String): Remark {
         val ignored = Remark(R.string.shizuku_band_lock_ignored, rat.label, stray)
@@ -495,6 +617,7 @@ internal class SearchForcing(
     /** Releases one RAT's bands (and its channel lock); other RATs' locks stay. */
     suspend fun freeBands(sim: Sim, rat: Rat, known: Map<Rat, List<Int>>): List<Remark> {
         val was = kept(sim)
+        val before = reportedBefore(sim)
         overwriteLists(sim, setOf(rat), known)
         val kept = withBands(was, mapOf(rat to emptyList()), known, emptyList(), channels = false)
         try {
@@ -505,7 +628,7 @@ internal class SearchForcing(
             withEveryBand(sim, kept.request(), setOf(rat), known)
             keep(sim, kept.text())
         }
-        return afterRelease(sim, setOf(rat), was, kept, known)
+        return afterRelease(sim, setOf(rat), was, kept, known, before)
     }
 
     // ── Channels ──
@@ -514,7 +637,10 @@ internal class SearchForcing(
      * Locks the SIM to one LTE or NR [channel] ([band]: its band). The interface holds no PCI; [pciAsked] only adds a
      * remark. Forms tried: band with channel, channel alone, then the band lock alone.
      */
-    suspend fun lockChannel(sim: Sim, rat: Rat, channel: Int, band: Int, pciAsked: Boolean, known: Map<Rat, List<Int>>): List<Remark> {
+    suspend fun lockChannel(sim: Sim, rat: Rat, channel: Int, band: Int, pciAsked: Boolean, known: Map<Rat, List<Int>>): List<Remark> =
+        channelTo(sim, rat, channel, band, pciAsked, known) + listOfNotNull(gsm1800Note(sim, kept(sim), known))
+
+    private suspend fun channelTo(sim: Sim, rat: Rat, channel: Int, band: Int, pciAsked: Boolean, known: Map<Rat, List<Int>>): List<Remark> {
         val was = kept(sim)
         val forms = listOf(
             KeptSearches(listOf(Kept(rat, listOf(band), listOf(channel), pinned = true)) + was.bandLocks),
@@ -547,20 +673,25 @@ internal class SearchForcing(
     suspend fun freeChannels(sim: Sim, known: Map<Rat, List<Int>>): List<Remark> {
         val was = kept(sim)
         val freed = was.pins.map { it.rat }.filter { was.bands(it) == null }.toSet()
+        val before = reportedBefore(sim)
         overwriteLists(sim, freed, known)
         val kept = KeptSearches(was.bandLocks)
         send(sim, kept, known)
-        return afterRelease(sim, freed, was, kept, known)
+        return afterRelease(sim, freed, was, kept, known, before)
     }
 
     /** Releases everything. */
     suspend fun freeAll(sim: Sim, known: Map<Rat, List<Int>>): List<Remark> {
         val was = kept(sim)
         val held = was.all.map { it.rat }.toSet()
+        val before = reportedBefore(sim)
         overwriteLists(sim, held + Rat.LTE, known)
         send(sim, KeptSearches.NONE, known)
-        return afterRelease(sim, held, was, KeptSearches.NONE, known)
+        return afterRelease(sim, held, was, KeptSearches.NONE, known, before)
     }
+
+    /** What a Qualcomm radio reports before a release, to tell after it what went missing. */
+    private fun reportedBefore(sim: Sim): List<Search>? = if (phone.qualcomm && !phone.mediatek) reported(sim) else null
 
     /** Releases everything where no lock is known to be held: sends "anything", whatever the radio says. */
     fun letGo(sim: Sim) {
@@ -575,47 +706,122 @@ internal class SearchForcing(
     }
 
     /**
-     * Follow-up after a release ([freed]: RATs released, [was]: previous locks, [kept]: remaining). A MediaTek radio
-     * moves only after a restart; a Qualcomm one may keep the old lock or lose a RAT, and is then told every band.
+     * Follow-up after a release ([freed]: RATs released, [was]: previous locks, [kept]: remaining, [before]: what the
+     * radio reported before). A MediaTek radio moves only after a restart. A Qualcomm one may keep the old lock or lose
+     * a RAT, and is then told every band; after "anything" its modem takes every band it has, GSM 1800 too.
      */
-    private suspend fun afterRelease(sim: Sim, freed: Set<Rat>, was: KeptSearches, kept: KeptSearches, known: Map<Rat, List<Int>>): List<Remark> {
+    private suspend fun afterRelease(sim: Sim, freed: Set<Rat>, was: KeptSearches, kept: KeptSearches, known: Map<Rat, List<Int>>, before: List<Search>?): List<Remark> {
         if (phone.mediatek) {
             val failure = restartRadio(sim)
             return listOf(if (failure == null) Remark(R.string.shizuku_radio_restarted) else Remark(R.string.shizuku_radio_not_restarted, failure))
         }
-        if (!phone.qualcomm || namesEveryNetwork) return emptyList()
-        val now = reported(sim) ?: return listOfNotNull(Remark(R.string.shizuku_old_nr_bands, FEW).takeIf { Rat.NR in freed })
-        fun bands(rat: Rat) = now.filter { it.rat == rat }.flatMap { it.bands }
+        if (!phone.qualcomm) return emptyList()
         val request = kept.request()
-        val older = listOf(Rat.GSM, Rat.WCDMA).filter { rat -> request.none { it.rat == rat } }
-        val lostOlder = older.isNotEmpty() && older.all { bands(it).isEmpty() }
-        val lostLte = bands(Rat.LTE).isEmpty()
-        val lostNr = Rat.NR in known && bands(Rat.NR).isEmpty()
-        // Still only on the bands it was locked to.
-        val stuck = freed.filter { rat ->
-            val locked = was.all.filter { it.rat == rat }.flatMap { if (rat == Rat.GSM) GsmBands.numbers(it.bands) else it.bands }
-            val has = bands(rat)
-            has.isNotEmpty() && locked.isNotEmpty() && locked.containsAll(has)
+        // A lock stays, and every network was named beside it.
+        if (request.isNotEmpty() && namesEveryNetwork) return listOfNotNull(gsm1800Note(sim, kept, known))
+        val check = { now: List<Search> -> amiss(now, before, freed, was, request, known) }
+        val now = settledReport(sim) { check(it) != null || request.isEmpty() && !unseen1800 && gsmOf(it).let { gsm -> gsm.isNotEmpty() && GsmBands.DCS_1800 !in gsm } }
+            ?: return listOfNotNull(Remark(R.string.shizuku_old_nr_bands, FEW).takeIf { Rat.NR in freed })
+        val wrong = check(now)
+        if (wrong == null) {
+            if (request.isEmpty()) learn1800(now)
+            return listOfNotNull(gsm1800Note(sim, kept, known))
         }
-        if (!lostOlder && !lostLte && !lostNr && stuck.isEmpty()) return emptyList()
         log("after the release the radio reports $now: every band is named to it")
-        if (lostOlder) namesEveryNetwork = true
+        if (wrong.lostOlder && request.isNotEmpty()) namesEveryNetwork = true
         val locked = request.map { it.rat }.toSet()
-        val open = (if (namesEveryNetwork) ALL_RATS.filter { it != Rat.NR || Rat.NR in known } else listOfNotNull(Rat.LTE, Rat.NR.takeIf { lostNr }) + stuck).toSet() - locked
+        val open = (if (namesEveryNetwork || wrong.lostOlder) everyRat(known) else listOf(Rat.LTE) + wrong.rats).toSet() - locked
         val nrOn = try {
             withEveryBand(sim, request, open, known)
         } catch (failure: Refusal) {
             if (failure is Unanswered) throw failure
             return listOf(Remark(R.string.shizuku_kept_lock))
         }
-        // On newer phones "anything" restores every band once the lists are overwritten.
-        if (!namesEveryNetwork && request.isEmpty() && !trySend { deliver(sim, emptyList(), cut = false) }) log("the request for «anything» after the lists was refused")
+        var stayedOff = false
+        if (request.isEmpty()) {
+            // "Anything" once more: a radio that goes back to its last lists now finds every band in them, and one that
+            // resets takes GSM 1800 back too. One that brings the old lock back is told every band again.
+            if (!trySend { deliver(sim, emptyList(), cut = false) }) {
+                log("the request for «anything» after the lists was refused")
+            } else {
+                val after = settledReport(sim) { check(it) != null }
+                if (after != null && check(after) != null) {
+                    log("after «anything» the radio reports $after: every band is named once more")
+                    if (!trySend { withEveryBand(sim, request, open, known) }) log("every band named once more was refused")
+                }
+                val gsm = after?.let(::gsmOf).orEmpty()
+                if (gsm.isNotEmpty() && GsmBands.DCS_1800 !in gsm && 1800 in known[Rat.GSM].orEmpty()) {
+                    // Not even "anything" after the lists gives GSM 1800 back: a list without it is no lock on this radio.
+                    stayedOff = !unseen1800
+                    unseen1800 = true
+                } else if (after != null) {
+                    learn1800(after)
+                }
+            }
+        }
         return listOfNotNull(
             Remark(R.string.shizuku_named_every_band),
             Remark(R.string.shizuku_nr_limit, FEW, nrOn.map { label(Rat.NR, it) }).takeIf { nrOn.size in 1..FEW },
-            Remark(R.string.shizuku_legacy_back).takeIf { lostOlder },
+            if (stayedOff) Remark(R.string.shizuku_gsm_1800_stayed_off) else gsm1800Note(sim, kept, known),
         )
     }
+
+    /** What a release left wrong: RATs it switched off ([lostOlder]: 2G and 3G), and RATs to name again ([rats]). */
+    private class Amiss(val lostOlder: Boolean, val rats: List<Rat>)
+
+    /** What [now] shows wrong after a release that left [request]; null when nothing. */
+    private fun amiss(now: List<Search>, before: List<Search>?, freed: Set<Rat>, was: KeptSearches, request: List<Search>, known: Map<Rat, List<Int>>): Amiss? {
+        // Nothing reported after "anything": nothing narrows the radio.
+        if (now.isEmpty() && request.isEmpty()) return null
+        fun bands(rat: Rat) = now.filter { it.rat == rat }.flatMap { it.bands }
+        val older = listOf(Rat.GSM, Rat.WCDMA).filter { rat -> request.none { it.rat == rat } }
+        val lostOlder = older.isNotEmpty() && older.all { bands(it).isEmpty() }
+        val lostLte = bands(Rat.LTE).isEmpty()
+        // NR counts only where the radio reported it before: some radios never list it.
+        val lostNr = Rat.NR in known && bands(Rat.NR).isEmpty() && before.orEmpty().any { it.rat == Rat.NR && it.bands.isNotEmpty() }
+        // Still only on the bands it was locked to.
+        val stuck = freed.filter { rat ->
+            val locked = was.all.filter { it.rat == rat }.flatMap { if (rat == Rat.GSM) GsmBands.numbers(it.bands) else it.bands }
+            val has = bands(rat)
+            has.isNotEmpty() && locked.isNotEmpty() && locked.containsAll(has)
+        }
+        if (!lostOlder && !lostLte && !lostNr && stuck.isEmpty()) return null
+        return Amiss(lostOlder, listOfNotNull(Rat.NR.takeIf { lostNr }) + stuck)
+    }
+
+    /**
+     * What the radio reports after a request, read once more [SECOND_LOOK_MS] later while it looks [unsettled]: sent
+     * without a callback, a request may not show yet. Null for a radio that can't report.
+     */
+    private suspend fun settledReport(sim: Sim, unsettled: (List<Search>) -> Boolean): List<Search>? {
+        val now = reported(sim) ?: return null
+        if (!unsettled(now)) return now
+        pause(SECOND_LOOK_MS)
+        return reported(sim) ?: now
+    }
+
+    /** After "anything": a radio that reports GSM without 1800 lacks the band or doesn't report it. */
+    private fun learn1800(now: List<Search>) {
+        val gsm = gsmOf(now)
+        if (gsm.isNotEmpty()) unseen1800 = GsmBands.DCS_1800 !in gsm
+    }
+
+    /**
+     * Said when GSM 1800 is off after a change: a Qualcomm radio told the GSM bands as a list (beside a lock, or kept
+     * from before a release) has no 1800 in it. Not where GSM itself is locked, or where the radio reports 1800 held.
+     */
+    private fun gsm1800Note(sim: Sim, kept: KeptSearches, known: Map<Rat, List<Int>>): Remark? {
+        if (!phone.qualcomm || unseen1800 || 1800 !in known[Rat.GSM].orEmpty() || kept.bands(Rat.GSM) != null) return null
+        val request = kept.request()
+        val gsm = reported(sim)?.let(::gsmOf)
+        val off = if (gsm != null) gsm.isNotEmpty() && GsmBands.DCS_1800 !in gsm else namesEveryNetwork && request.isNotEmpty()
+        if (!off) return null
+        return Remark(if (request.isEmpty()) R.string.shizuku_gsm_1800_stayed_off else R.string.shizuku_gsm_1800_off)
+    }
+
+    private fun gsmOf(said: List<Search>): List<Int> = said.filter { it.rat == Rat.GSM }.flatMap { it.bands }
+
+    private fun everyRat(known: Map<Rat, List<Int>>): List<Rat> = ALL_RATS.filter { it != Rat.NR || Rat.NR in known }
 
     companion object {
         /** Bands per entry an old radio accepts, and NR bands an old Qualcomm radio holds. */
@@ -650,6 +856,9 @@ internal class SearchForcing(
         private const val QUICK_LOOK_MS = 1_500L
         private const val QUICK_STEP_MS = 2_000L
         private const val DEFAULT_RECHECKS = 2
+
+        /** A second read of what the radio holds, for a request whose answer wasn't awaited. */
+        private const val SECOND_LOOK_MS = 1_000L
 
         /** After a lock with no cell in sight the phone must search, so it gets longer. */
         private const val BLIND_RECHECKS = 8

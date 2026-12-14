@@ -12,8 +12,11 @@ class Guti(val plmn: String, val mmeGroup: String, val mmeCode: String, val tmsi
 /** An EPS bearer as set up by the network. */
 class Bearer(
     val identity: Int,
-    /** A connection's default bearer, or a dedicated one linked to bearer [linked]. */
-    val default: Boolean,
+    /**
+     * A connection's default bearer, or a dedicated one linked to bearer [linked]; null for a bearer set up before the
+     * app listened and known only from a modification, which says neither (nor the APN or addresses).
+     */
+    val default: Boolean?,
     val linked: Int?,
     val qci: String?,
     val apn: String?,
@@ -153,9 +156,14 @@ class SessionTracker {
         when (m[3].toInt() and 0xFF) {
             0xC2 -> state.pdu[identity] = Nas5g.accepted(m) ?: return false
             0xCB -> {
-                val known = state.pdu[identity] ?: return false
+                val known = state.pdu[identity]
                 val (down, up) = Nas5g.modifiedAmbr(m) ?: return false
-                state.pdu[identity] = PduSession(identity, known.fiveQi, known.dnn, known.ipv4, known.ipv6, down ?: known.ambrDown, up ?: known.ambrUp, known.sst, known.sd, known.pcscf)
+                // A session set up before the app listened: only its rates are known.
+                state.pdu[identity] = if (known == null) {
+                    PduSession(identity, null, null, null, null, down, up, null, null)
+                } else {
+                    PduSession(identity, known.fiveQi, known.dnn, known.ipv4, known.ipv6, down ?: known.ambrDown, up ?: known.ambrUp, known.sst, known.sd, known.pcscf)
+                }
             }
             0xD3 -> if (state.pdu.remove(identity) == null) return false
             else -> return false
@@ -205,11 +213,17 @@ class SessionTracker {
                 apn = null, ipv4 = null, ipv6 = null, ambrDown = null, ambrUp = null,
             )
             "0xc9" -> {
-                if (known == null) return false
-                state.bearers[identity] = Bearer(
-                    identity, known.default, known.linked, part("newEpsQos")?.find("qci")?.value ?: known.qci, known.apn, known.ipv4, known.ipv6,
-                    ambr?.first ?: known.ambrDown, ambr?.second ?: known.ambrUp, known.pcscf,
-                )
+                val qci = part("newEpsQos")?.find("qci")?.value
+                val pcscf = (Pco.pcscf(part("protocolConfigurationOptions")) + Pco.pcscf(part("extendedProtocolConfigurationOptions"))).distinct()
+                state.bearers[identity] = if (known == null) {
+                    if (qci == null && ambr == null && pcscf.isEmpty()) return false
+                    Bearer(identity, default = null, linked = null, qci, apn = null, ipv4 = null, ipv6 = null, ambr?.first, ambr?.second, pcscf)
+                } else {
+                    Bearer(
+                        identity, known.default, known.linked, qci ?: known.qci, known.apn, known.ipv4, known.ipv6,
+                        ambr?.first ?: known.ambrDown, ambr?.second ?: known.ambrUp, pcscf.ifEmpty { known.pcscf },
+                    )
+                }
             }
             "0xcd" -> if (state.bearers.remove(identity) == null) return false
             else -> return false

@@ -29,6 +29,35 @@ class MessageDecoder(private val open: (String) -> InputStream) {
     }
 
     /**
+     * An LTE or NR message's UE capability containers as sent: RAT ("eutra", "nr", "eutra-nr"…) and the container's
+     * bytes, in the message's order. Empty for a message without any or one that doesn't decode.
+     */
+    fun capabilityContainers(message: L3Message): List<Pair<String, ByteArray>> {
+        val type = message.asnType ?: return emptyList()
+        val tree = try {
+            when (message.layer) {
+                L3Layer.LTE_RRC -> lte.decode(type, message.pdu)
+                L3Layer.NR_RRC -> nr.decode(type, message.pdu)
+                else -> return emptyList()
+            }
+        } catch (_: AsnFailure) {
+            return emptyList()
+        }
+        val out = ArrayList<Pair<String, ByteArray>>()
+        fun walk(node: AsnNode) {
+            val rat = node.children.firstOrNull { it.name == "rat-Type" }?.value
+            val container = node.children.firstOrNull { it.name == "ueCapabilityRAT-Container" || it.name == "ue-CapabilityRAT-Container" }?.value
+            if (rat != null && container != null) {
+                (if (container.isEmpty()) ByteArray(0) else bytes(container))?.let { out += rat to it }
+                return
+            }
+            node.children.forEach(::walk)
+        }
+        walk(tree)
+        return out
+    }
+
+    /**
      * Decodes a reassembled block: a 3G SIB by its type, a 2G BCCH message as RR, a PBCCH one as RLC/MAC. A 3G block
      * must decode to its end with only zeros after it: a modem that doesn't say which cell a BCH block is from
      * (Shannon) may mix a neighbour's segment into the serving cell's, and such a mix is rejected.

@@ -55,6 +55,9 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
     val shotTrim by settings.screenshotTrim.state.collectAsStateWithLifecycle()
     val diagMemoryDevice by settings.modemDiagMemoryDevice.state.collectAsStateWithLifecycle()
     val rawDiag by settings.modemRawDiag.state.collectAsStateWithLifecycle()
+    val menuOverPort by settings.shannonMenuOverPort.state.collectAsStateWithLifecycle()
+    // Phones without the vendor's engineering interface; on a Pixel only in a debug build.
+    val menuPortOffered = remember { com.efira.app.modem.sec.ShannonForcing.portOffered }
     // Modem family as ModemMonitor picks it: Shannon, MediaTek, or else Qualcomm.
     val shannon = remember { com.efira.app.modem.sec.ShannonSource.likely() }
     val mediatekModem = remember { !shannon && com.efira.app.modem.mtk.MediatekSource.likely() }
@@ -160,6 +163,9 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
                                 settings.modemRawDiag.set(if (it) com.efira.app.core.RawDiag.STANDARD else com.efira.app.core.RawDiag.OFF)
                             }
                         }
+                        if (shannon && menuPortOffered) {
+                            SwitchRow(stringResource(R.string.set_menu_over_port), stringResource(R.string.set_menu_over_port_hint), menuOverPort) { settings.shannonMenuOverPort.set(it) }
+                        }
                     }
                 }
 
@@ -183,6 +189,7 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
                     SwitchRow(stringResource(R.string.set_shot_full_page), stringResource(R.string.set_shot_full_page_hint), shotFullPage) { settings.screenshotFullPage.set(it) }
                     SwitchRow(stringResource(R.string.set_shot_trim), stringResource(R.string.set_shot_trim_hint), shotTrim) { settings.screenshotTrim.set(it) }
                     SwitchRow(stringResource(R.string.set_shot_caption), stringResource(R.string.set_shot_caption_hint), shotCaption) { settings.screenshotCaption.set(it) }
+                    ShotPopupRows(settings)
                 }
 
                 BackupGroup(services)

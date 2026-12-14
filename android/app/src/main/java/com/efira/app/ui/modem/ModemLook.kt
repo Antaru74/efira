@@ -1,5 +1,7 @@
 package com.efira.app.ui.modem
 
+import com.efira.app.core.HighlightPlace
+import com.efira.app.core.Highlights
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -81,7 +83,11 @@ internal enum class Level(val limits: DoubleArray, val low: Double, val high: Do
     /** GSM RxQual: 0, then up to 2 / 4 / 5 (1, 3, 5 and 6 start the next step). */
     RXQUAL(doubleArrayOf(0.0, 2.0, 4.0, 5.0), 0.0, 7.0, worseUp = true),
     /** GSM transmit power: up to 5 / 10 / 20 / 25 dBm (33 dBm, the GSM 900 maximum, fills nine tenths). */
-    GSM_TX_POWER(doubleArrayOf(5.0, 10.0, 20.0, 25.0), -3.0, 37.0, worseUp = true);
+    GSM_TX_POWER(doubleArrayOf(5.0, 10.0, 20.0, 25.0), -3.0, 37.0, worseUp = true),
+    /** DL rate on the map track: 500 / 150 / 50 / 10 Mbps. */
+    DOWN(doubleArrayOf(500.0, 150.0, 50.0, 10.0), 0.0, 2_000.0),
+    /** UL rate on the map track: 100 / 30 / 10 / 3 Mbps. */
+    UP(doubleArrayOf(100.0, 30.0, 10.0, 3.0), 0.0, 400.0);
 
     /** More is better; a value on a limit takes the step above it. */
     val betterUp: Boolean get() = !worseUp
@@ -114,6 +120,19 @@ internal val LocalValueInk = staticCompositionLocalOf<Color?> { null }
  */
 @Composable
 internal fun carrierInk(slot: Int): Color? = if (slot == 0) null else opaque(LocalSccInk.current.rgb(slot, appColors.isDark))
+
+/**
+ * An LTE carrier's colour on the CA pages: its highlight (its EARFCN's, else its band's) in place of its SCell colour;
+ * null for a PCell without one.
+ */
+@Composable
+internal fun carrierInk(carrier: com.efira.app.modem.qc.DiagCarrier): Color? =
+    LocalHighlights.current.at(HighlightPlace.MATRIX).marked(carrierInk(carrier.slot), Highlights.lteBand(carrier.band), Highlights.earfcn(carrier.earfcn))
+
+/** An NR carrier's colour: its highlight (its NR-ARFCN's, else its band's) over [base], its SCell colour or null. */
+@Composable
+internal fun carrierInk(carrier: com.efira.app.modem.qc.DiagNrCarrier, base: Color?): Color? =
+    LocalHighlights.current.at(HighlightPlace.MATRIX).marked(base, Highlights.nrBand(carrier.band), Highlights.nrArfcn(carrier.arfcn))
 
 internal fun opaque(rgb: Int) = Color(0xFF000000 or (rgb.toLong() and 0xFFFFFF))
 
@@ -227,7 +246,7 @@ internal fun LevelBar(level: Level, value: Double?, text: String?, modifier: Mod
 /** Bar height, including the value text. */
 internal val LEVEL_BAR_HEIGHT = 22.dp
 
-/** An amount bar from 0 to [top]. */
+/** An amount bar from 0 to [top]: resource blocks, MCS, CQI, written as whole numbers ([whole]) unless [text] says otherwise. */
 @Composable
-internal fun AmountBar(value: Double?, top: Double, text: String? = value?.let(::trim), modifier: Modifier = Modifier.barLimit(), color: Color = AmountBlue) =
+internal fun AmountBar(value: Double?, top: Double, text: String? = value?.let(::whole), modifier: Modifier = Modifier.barLimit(), color: Color = AmountBlue) =
     Bar(text, color, ratio(value, 0.0, top), modifier)

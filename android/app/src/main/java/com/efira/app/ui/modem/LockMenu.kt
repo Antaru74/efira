@@ -36,6 +36,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.efira.app.R
+import com.efira.app.core.Highlight
+import com.efira.app.core.Highlights
 import com.efira.app.modem.CellLock
 import com.efira.app.ui.components.GlassBox
 import com.efira.app.ui.components.AppIcon
@@ -45,9 +47,12 @@ import com.efira.app.ui.theme.appColors
 
 /**
  * A long-pressed cell: SIM slot, the cell (LTE, or [nr]), its row's screen bounds, and the PCIs heard on its channel,
- * now or [then] (when the page was held).
+ * now or [then] (when the page was held). [locks]: the cell can be locked here; [band] and [channel]: its highlight keys.
  */
-internal class LockMenu(val slot: Int, val cell: CellLock, val bounds: Rect, val heard: List<Int>, val nr: Boolean = false, val then: Boolean = false)
+internal class LockMenu(
+    val slot: Int, val cell: CellLock, val bounds: Rect, val heard: List<Int>, val nr: Boolean = false, val then: Boolean = false,
+    val locks: Boolean = true, val band: String? = null, val channel: String? = null,
+)
 
 /**
  * Locks to a cell's whole channel or to the cell alone (channel + PCI), or releases a lock. [wholeChannel]: the modem
@@ -69,6 +74,10 @@ internal fun LockMenuOverlay(
     /** Null when a lock can't include a PCI (Android's radio HAL, without root): only the channel is offered. */
     onCell: (() -> Unit)?,
     onRelease: () -> Unit,
+    /** The highlights in use, to show which of the cell's band and channel are marked. */
+    highlights: Highlights,
+    /** Adds the highlight of a band or channel key, or removes it if set. */
+    onHighlight: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = appColors
@@ -85,25 +94,39 @@ internal fun LockMenuOverlay(
                 GlassBox(colors.glassSheet, RoundedCornerShape(10.dp), Modifier.widthIn(min = 240.dp, max = 320.dp), shadow = 8.dp) {
                     Column(Modifier.padding(4.dp).width(IntrinsicSize.Max)) {
                         val channel = if (menu.nr) (if (standalone) "NR SA · ARFCN" else "NR-ARFCN") else "EARFCN"
-                        Text("$channel ${cell.earfcn} · PCI ${cell.pci}", style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 4.dp))
-                        val channelHeld = locked.isNotEmpty() && locked.all { it.earfcn == cell.earfcn } && (CellLock(cell.earfcn, -1) in locked || locked.size > 1)
-                        val restart = stringResource(R.string.modem_lock_restarts)
-                        val heldWhole = locked.any { it.pci < 0 }
-                        fun said(detail: String, restarting: Boolean) = if (restarts && !menu.nr && restarting) "$detail · $restart" else detail
-                        Item(
-                            stringResource(if (menu.nr) R.string.modem_lock_channel_nr else R.string.modem_lock_channel, cell.earfcn),
-                            if (wholeChannel) said(stringResource(R.string.modem_lock_channel_any), CellLock(cell.earfcn, -1) !in locked)
-                            else stringResource(if (menu.then) R.string.modem_lock_channel_heard_then else R.string.modem_lock_channel_heard, menu.heard.joinToString(", ")),
-                            checked = channelHeld, onClick = onChannel,
-                        )
-                        if (onCell != null) Item(
-                            stringResource(R.string.modem_lock_cell, cell.earfcn, cell.pci),
-                            said(stringResource(R.string.modem_lock_cell_only, cell.pci), heldWhole),
-                            checked = locked == listOf(cell), onClick = onCell,
-                        )
-                        if (locked.isNotEmpty()) {
-                            Box(Modifier.padding(vertical = 4.dp).fillMaxWidth().height(1.dp).background(colors.border))
-                            Item(stringResource(R.string.modem_lock_release), said(locked.joinToString(", "), heldWhole), checked = false, icon = R.drawable.ic_unlock, onClick = onRelease)
+                        val head = if (menu.locks) "$channel ${cell.earfcn} · PCI ${cell.pci}" else listOfNotNull(menu.band, menu.channel?.let(::highlightName)).joinToString(" · ")
+                        Text(head, style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 4.dp))
+                        if (menu.locks) {
+                            val channelHeld = locked.isNotEmpty() && locked.all { it.earfcn == cell.earfcn } && (CellLock(cell.earfcn, -1) in locked || locked.size > 1)
+                            val restart = stringResource(R.string.modem_lock_restarts)
+                            val heldWhole = locked.any { it.pci < 0 }
+                            fun said(detail: String, restarting: Boolean) = if (restarts && !menu.nr && restarting) "$detail · $restart" else detail
+                            Item(
+                                stringResource(if (menu.nr) R.string.modem_lock_channel_nr else R.string.modem_lock_channel, cell.earfcn),
+                                if (wholeChannel) said(stringResource(R.string.modem_lock_channel_any), CellLock(cell.earfcn, -1) !in locked)
+                                else stringResource(if (menu.then) R.string.modem_lock_channel_heard_then else R.string.modem_lock_channel_heard, menu.heard.joinToString(", ")),
+                                checked = channelHeld, onClick = onChannel,
+                            )
+                            if (onCell != null) Item(
+                                stringResource(R.string.modem_lock_cell, cell.earfcn, cell.pci),
+                                said(stringResource(R.string.modem_lock_cell_only, cell.pci), heldWhole),
+                                checked = locked == listOf(cell), onClick = onCell,
+                            )
+                            if (locked.isNotEmpty()) {
+                                Box(Modifier.padding(vertical = 4.dp).fillMaxWidth().height(1.dp).background(colors.border))
+                                Item(stringResource(R.string.modem_lock_release), said(locked.joinToString(", "), heldWhole), checked = false, icon = R.drawable.ic_unlock, onClick = onRelease)
+                            }
+                        }
+                        // The cell's band and channel in their own colours (Customize → Highlights).
+                        val keys = listOfNotNull(menu.band, menu.channel)
+                        if (menu.locks && keys.isNotEmpty()) Box(Modifier.padding(vertical = 4.dp).fillMaxWidth().height(1.dp).background(colors.border))
+                        for (key in keys) {
+                            val set = highlights.all.firstOrNull { it.key == key }
+                            Item(
+                                stringResource(R.string.highlight_menu, highlightName(key)), null,
+                                checked = set != null, icon = R.drawable.ic_palette, tint = set?.let { highlightInk(it, colors.isDark) },
+                                onClick = { onHighlight(key) },
+                            )
                         }
                     }
                 }
@@ -124,19 +147,25 @@ internal fun LockMenuOverlay(
 }
 
 @Composable
-private fun Item(title: String, detail: String, checked: Boolean, icon: Int = R.drawable.ic_lock, onClick: () -> Unit) {
+private fun Item(title: String, detail: String?, checked: Boolean, icon: Int = R.drawable.ic_lock, tint: androidx.compose.ui.graphics.Color? = null, onClick: () -> Unit) {
     val colors = appColors
     Row(
         Modifier.fillMaxWidth().pressable(onClick, shape = RoundedCornerShape(6.dp), pressedScale = 0.99f).padding(horizontal = 8.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        AppIcon(icon, tint = colors.foreground, size = 16.dp)
+        AppIcon(icon, tint = tint ?: colors.foreground, size = 16.dp)
         Column(Modifier.weight(1f)) {
             Text(title, style = AppType.smMedium, color = colors.foreground, maxLines = 1)
-            Text(detail, style = AppType.xs, color = colors.mutedForeground, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (detail != null) Text(detail, style = AppType.xs, color = colors.mutedForeground, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         if (checked) AppIcon(R.drawable.ic_check, tint = colors.primary, size = 16.dp)
         else Box(Modifier.size(16.dp))
     }
+}
+
+/** A band ("B20") as it is, a channel key as "EARFCN 1300" or "NR-ARFCN 636666". */
+private fun highlightName(key: String): String {
+    val item = Highlight(key, 0)
+    return if (!item.carrier) key else "${if (item.nr) "NR-ARFCN" else "EARFCN"} ${item.number}"
 }

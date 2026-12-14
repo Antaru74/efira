@@ -10,6 +10,7 @@ import com.efira.app.modem.Reading
 import com.efira.app.modem.SimRadio
 import com.efira.app.modem.SourceKind
 import com.efira.app.modem.asn1.MessageDecoder
+import com.efira.app.modem.sec.SdmState
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -57,7 +58,7 @@ class RawDiagLogTest {
     /** A live log of [seconds] readings, with a raw-stream reply of [perReply] bytes every second. */
     private fun liveLog(file: File, seconds: Int, perReply: Int): Pair<ModemSession, ByteArray> {
         val random = Random(7)
-        val live = ModemSession.live(file, meta, ModemProcessor(decoder))
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), SdmState())
         val all = ByteArrayOutputStream()
         var at = 1_000_000L
         for (second in 0 until seconds) {
@@ -174,7 +175,7 @@ class RawDiagLogTest {
         val event = byteArrayOf(0x34, 0x02, 1, 2, 3, 4, 5, 6, 7, 8)
         val entries = entry(0x10, 2, 5, first) + entry(0x60, 1, 6, event) + entry(0x10, 0, 7, second)
         val file = File(temp(), "qc.mlog")
-        val live = ModemSession.live(file, meta, ModemProcessor(decoder))
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), SdmState())
         val snapshot = snapshot(1_001_000, -90.0)
         live.addReading(CellsRecord(snapshot), Reading.Cells(snapshot))
         live.addDiag(DiagRecord(1_001_001, DiagRecord.QUALCOMM, entries))
@@ -199,7 +200,7 @@ class RawDiagLogTest {
         val frameA = byteArrayOf(0x7F, 0x0F, 0, 0, 0x0C, 0, 0, 0, 0xA1.toByte(), 0x22, 0x10, 0, 0, 0, 0, 1, 0x7E)
         val frameB = byteArrayOf(0x7F, 0x0F, 0, 0, 0x0C, 0, 0, 0, 0xA1.toByte(), 0x41, 0x12, 0, 0, 0, 0, 2, 0x7E)
         val file = File(temp(), "sec.mlog")
-        val live = ModemSession.live(file, meta, ModemProcessor(decoder))
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), SdmState())
         val snapshot = snapshot(1_001_000, -90.0)
         live.addReading(CellsRecord(snapshot), Reading.Cells(snapshot))
         live.addDiag(DiagRecord(1_001_001, DiagRecord.SHANNON, entry(0x7F, 1, 5, frameA) + entry(0x7F, 2, 6, frameB)))
@@ -224,7 +225,7 @@ class RawDiagLogTest {
 
     private fun mtkLog(name: String, vararg replies: ByteArray): File {
         val file = File(temp(), name)
-        val live = ModemSession.live(file, meta, ModemProcessor(decoder))
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), SdmState())
         val snapshot = snapshot(1_001_000, -90.0)
         live.addReading(CellsRecord(snapshot), Reading.Cells(snapshot))
         replies.forEachIndexed { i, reply -> live.addDiag(DiagRecord(1_001_001L + i, DiagRecord.MEDIATEK, reply)) }

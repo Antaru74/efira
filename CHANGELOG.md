@@ -1,5 +1,35 @@
 # What's new in Efira for Android
 
+## v1.5-beta (1122) · 2026-12-14
+
+- Speed test: M-Lab servers — the nearest or a city from the list.
+- Speed test: a busy server says «Rate limited» and offers «Pick another server».
+- Highlights: bands and carriers in your own colours (Customize → Highlights) — pick where they show; also from a Cell Table row's long-press menu and in Info → UE Caps.
+- Map: each track label is the reading at its point, a stop shows its average; the track is coloured by DL / UL, labels sit closer.
+- Forcing: All / Invert in the quick band row; seen bands grouped by region.
+- Modem restart: where the phone can't restart the modem alone, the button says why, and a channel lock waits for a phone restart.
+- Forcing without root (Qualcomm): GSM 1800 no longer goes missing after a lock or «Clear all»; a warning before a 2G/3G lock on older radios.
+- Forcing without root (MediaTek): LTE locks by channel fixed; a lock that leaves the phone without service is undone.
+- No service from the start (flight mode): Cell Table, Signalling and Events stay, «No service» in red in the title.
+- Modem logs: «Discard» deletes the current log; a new one starts with the next reading.
+- Modem logs: an opened log no longer starts with «No service».
+- Screenshots: «Hide pop-ups» chooses which pop-ups stay; «Pop-ups» in the viewer and on full pages; with the timeline hidden, the caption names the log and its moment.
+- Info → SIM: emergency numbers from the card; Signalling names the service of an emergency call.
+- UE Capability: answers to separate requests are joined — EN-DC with layers, every list of the exchange, «Message in hex».
+- Cell Configurations: NW requested / UE reported bands on separate LTE and NR rows.
+- Sessions: a session set up before recording started shows up once it's modified.
+- LTE / NR pages: RB, MCS and CQI as whole numbers; Qualcomm CQI 0 reports stay out of the average.
+- Scripts: ping counts toward the data limit; on Android 17 local network addresses ask for permission instead of showing 100% loss.
+- Pixel 6/6a: Forcing reads bands, technologies, NR mode and PLMN, LTE locks by channel; Info → CA from the last UE Capability Information.
+- Pixel 7/8: Info → CA with EN-DC and NR CA from the carrier's file for the phone's hardware variant.
+- Shannon: outgoing SIP INVITE back in Signalling; signalling sent at session start keeps its own times; LTE Layers from the share of two-codeword TTIs.
+- Galaxy with root (testing): «Modem menu via diagnostic port» for Forcing and the engineering menu.
+- MediaTek: Cell Configurations rows from signalling, Vendor too; LTE Rx only from four-chain records, SCell Tx from RRC.
+- Qualcomm: the QMI helper runs on old kernels without QRTR (4.4 / 4.9).
+- Fixes: a gone NSA leg no longer lingers; an NR SA SCell with the PCell's PCI keeps its own width; NR PCell CSI ports in EN-DC.
+- Android 10–13: the modem service keeps location in the background.
+- Other fixes.
+
 ## v1.41-beta (1022) · 2026-12-13
 
 - Signalling: SMS shows its text, sender and time; SMS over IMS is no longer garbled.

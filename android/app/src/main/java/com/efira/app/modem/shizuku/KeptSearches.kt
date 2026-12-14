@@ -148,5 +148,8 @@ internal class PreferencesMemory(private val preferences: SharedPreferences) : M
 
         /** The first "every band" list it accepts ("….lte", "….nr", "….lte+nr"). */
         const val FIRST_LIST = "firstList"
+
+        /** After "anything" it reported GSM without 1800. */
+        const val UNSEEN_1800 = "unseen1800"
     }
 }

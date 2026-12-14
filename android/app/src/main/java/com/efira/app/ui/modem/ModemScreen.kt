@@ -1,5 +1,7 @@
 package com.efira.app.ui.modem
 
+import com.efira.app.core.Highlight
+import com.efira.app.core.HighlightPlace
 import androidx.compose.animation.animateContentSize
 
 import androidx.compose.ui.semantics.contentDescription
@@ -181,7 +183,6 @@ import com.efira.app.ui.components.FingerOn
 import com.efira.app.ui.components.GlassModalSheet
 import com.efira.app.ui.components.AppButton
 import com.efira.app.ui.components.AppIcon
-import com.efira.app.ui.components.hiddenInLongScreenshot
 import com.efira.app.ui.components.pressable
 import com.efira.app.ui.components.watchFinger
 import com.efira.app.ui.glass.GlassState
@@ -347,8 +348,10 @@ private fun ModemPage(
     DisposableEffect(Unit) { onDispose { fullScreen(false) } }
     val held by services.modem.forcing.collectAsStateWithLifecycle()
 
-    // Empty callback: the monitor picks up the grant on its next reading.
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
+    // The monitor picks up the grant on its next reading; the service takes location in for the background.
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (!accessPage) com.efira.app.modem.ModemService.start(context)
+    }
 
     // The decoded session fills what the modem doesn't report: CSI-RS ports from RRC (Shannon),
     val configured = view?.csiPorts
@@ -379,6 +382,9 @@ private fun ModemPage(
     val stale = sim?.takeIf { it.primary == null && !state.waiting && state.blocked == null }?.let {
         if (holding) frame?.served?.get(it.sim.slot) else served[it.sim.slot]
     }
+    // No serving cell and none kept (no service since the app started or the log began): the pages that need no cell
+    // still show, for signalling over Wi-Fi in flight mode.
+    val unserved = sim != null && sim.primary == null && stale == null && !state.waiting && state.blocked == null
     // 0 = live, 1 = the kept reading.
     val staleness = androidx.compose.animation.core.animateFloatAsState(
         if (stale != null) 1f else 0f, androidx.compose.animation.core.tween(STALE_FADE_MS), label = "stale",
@@ -628,6 +634,7 @@ private fun ModemPage(
             voice = voiceOf(stale?.first ?: sim),
             noServiceSince = stale?.second,
             noServiceAt = if (holding) frame?.cursor?.at else null,
+            unserved = unserved,
             onOptions = { options = true },
             onMore = { more = true },
             modifier = Modifier.onGloballyPositioned { topBarBottom = it.boundsInRoot().bottom - origin.y },
@@ -708,7 +715,10 @@ private fun ModemPage(
                         LaunchedEffect(Unit) { nav.section = ModemSection.MODEM }
                     }
                     ModemSection.FORCING -> ForcingPage(services.modem, forcingSim, forcingSims, simPicked, ::pickSim, rooted, overBar + 16.dp)
-                    ModemSection.INFO -> CapsPage(services, sim, sims, simPicked, ::pickSim, liveState.source, overBar + 8.dp)
+                    // Info sits outside ModemSized; its combination lists show the highlighted bands too.
+                    ModemSection.INFO -> CompositionLocalProvider(LocalHighlights provides rememberHighlightInks(custom.highlights, custom.highlightPlaces).at(HighlightPlace.CAPS)) {
+                        CapsPage(services, sim, sims, simPicked, ::pickSim, liveState.source, overBar + 8.dp)
+                    }
                     ModemSection.MODEM -> Column(Modifier.fillMaxSize()) {
                         // Room for the head, which is drawn over the sections.
                         Spacer(Modifier.headRoom { head.titleHeight })
@@ -745,15 +755,15 @@ private fun ModemPage(
                                         Text(stringResource(R.string.modem_waiting), style = AppType.sm, color = colors.mutedForeground)
                                     }
                                 }
-                                sim.primary == null && stale == null -> Notice { CardMessage(stringResource(R.string.modem_no_service_title), stringResource(R.string.modem_no_service_text)) }
                                 else -> {
-                                    // No service: the SIM's last reading with a serving cell.
+                                    // No service: the SIM's last reading with a serving cell, if there was one.
                                     val sim = stale?.first ?: sim
-                                    val primary = sim.primary ?: return@Column
                                     val rooted = state.source?.rooted == true
                                     // MediaTek L1 may come through the RIL without root; it gets the rooted pages.
                                     val l1 = state.source == SourceKind.SHIZUKU && (services.modem.shellL1 || sim.sim.diag != null)
-                                    val pages = remember(state.source, sim.sim.mode, nsa(sim), sa(sim), primary.cell.rat, l1, pageOrders) { pagesFor(state.source, sim, l1, pageOrders) }
+                                    val pages = remember(state.source, sim.sim.mode, nsa(sim), sa(sim), sim.primary?.cell?.rat, l1, pageOrders, unserved) {
+                                        pagesFor(state.source, sim, l1, pageOrders).let { all -> if (unserved) all.filter { it in UNSERVED_PAGES } else all }
+                                    }
                                     val slot = sim.sim.slot
                                     val sessions = view?.sessions.orEmpty()
                                     val accesses = view?.rach.orEmpty()
@@ -817,7 +827,7 @@ private fun ModemPage(
                                                 CompositionLocalProvider(LocalDensity provides pageDensity, LocalPageResizing provides (kotlin.math.abs(drawn - scale) > 0.0005f)) { MatrixNamesPage {
                                                 when (val page = pages.getOrElse(index) { ModemPage.CELLS }) {
                                                     // These two lists scroll themselves.
-                                                    ModemPage.SIGNALLING -> SignallingPage(view?.messages?.get(slot).orEmpty(), services.modem.decoder::decode, moment, services.settings.modemMessageZoom, services.settings.modemSignallingHidden, services.settings.modemSignallingTemplates, listPadding, newestLast, custom.signallingHints, custom.signallingHeaders, follow = custom.signallingFollow && holding, firstPane = custom.messagePane, logs = services.modem.logs, originOf = { message -> (cursor?.session ?: liveSession)?.let { capabilityOrigin(it, slot, message.at) } })
+                                                    ModemPage.SIGNALLING -> SignallingPage(view?.messages?.get(slot).orEmpty(), services.modem.decoder::decode, moment, services.settings.modemMessageZoom, services.settings.modemSignallingHidden, services.settings.modemSignallingTemplates, listPadding, newestLast, custom.signallingHints, custom.signallingHeaders, follow = custom.signallingFollow && holding, firstPane = custom.messagePane, logs = services.modem.logs, originOf = { message -> (cursor?.session ?: liveSession)?.let { capabilityOrigin(it, slot, message.at) } }, wholeList = { (cursor?.session ?: liveSession)?.messagesUpTo(slot) }, containersOf = services.modem.decoder::capabilityContainers)
                                                     ModemPage.EVENTS -> EventsPage(view?.events?.get(slot).orEmpty(), moment, listPadding, newestLast)
                                                     else -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState().also { scroll ->
                                                         // A page left for another starts at its top when swiped back to; the
@@ -896,7 +906,7 @@ private fun ModemPage(
                                                                 if (shown.primary?.cell?.rat == Rat.GSM) GsmConfigPage(shown, gsmCells[shown.sim.slot])
                                                                 else ConfigPage(
                                                                     shown, agreed, androidSides[shown.sim.slot]?.network, capabilityBands[shown.sim.slot],
-                                                                    signalled = state.source == SourceKind.QUALCOMM || state.source == SourceKind.SHANNON,
+                                                                    signalled = state.source == SourceKind.QUALCOMM || state.source == SourceKind.SHANNON || state.source == SourceKind.MEDIATEK,
                                                                     vendor = shown.primary?.cell?.let(com.efira.app.modem.VendorTracker::keyOf)?.let(enbVendors::get),
                                                                     frame = nrFrames[shown.sim.slot],
                                                                 )
@@ -923,23 +933,38 @@ private fun ModemPage(
                                                                 val known = if (serving?.arfcn != null && serving.pci != null) uplinkPrefixes[BroadcastTracker.key(shown.sim.slot, serving.arfcn, serving.pci)] else null
                                                                 DedicatedPage(shown, past, problem, known, next)
                                                             }
-                                                            else -> CellsPage(
+                                                            // Without a serving cell: the reason, and the cells heard while searching.
+                                                            // Keyed by having a cell, so the side fading out keeps its own reading.
+                                                            else -> androidx.compose.animation.AnimatedContent(
+                                                                shown, contentKey = { it.primary == null }, label = "no-service-cells",
+                                                                transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(160)) },
+                                                            ) { shown -> Column {
+                                                            if (shown.primary == null) Card { CardMessage(stringResource(R.string.modem_no_service_title), stringResource(R.string.modem_no_service_text)) }
+                                                            if (shown.primary != null || shown.neighbours.isNotEmpty()) CellsPage(
                                                                 shown, gsm = gsmCells[shown.sim.slot], umts = umtsCells[shown.sim.slot],
                                                                 locked = held[shown.sim.slot]?.lteCells.orEmpty(),
                                                                 nrLocked = held[shown.sim.slot]?.nrCells.orEmpty(),
                                                                 // Whether the live modem can lock NR cells.
                                                                 nrLockable = held[shown.sim.slot].let { if (it == null) liveState.source == SourceKind.SHANNON else it.nrCells != null },
-                                                                // Only from the live or held page: a log may come from
-                                                                // another phone or SIM.
-                                                                onLock = if (canForce && cursor?.log == null) { rat, cell, bounds ->
+                                                                // A modem that can't report its LTE lock gets none.
+                                                                lteLockable = held[shown.sim.slot].let { it == null || it.lteCells != null },
+                                                                onLock = { rat, cell, bounds, lockable ->
                                                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                    // Locks only from the live or held page: a log may come
+                                                                    // from another phone or SIM. Highlights work anywhere.
+                                                                    val lock = if (cell.arfcn != null && cell.pci != null) CellLock(cell.arfcn, cell.pci) else null
+                                                                    val locks = lockable && canForce && cursor?.log == null && lock != null
                                                                     // Cells heard on the channel, used by a channel
                                                                     // lock where the modem can't lock a whole channel.
                                                                     val heard = (listOfNotNull(shown.primary) + shown.secondary + shown.neighbours)
-                                                                        .map { it.cell }.filter { it.rat == rat && it.arfcn == cell.earfcn }.mapNotNull { it.pci }.distinct()
-                                                                    lockMenu = LockMenu(shown.sim.slot, cell, bounds, heard, nr = rat == Rat.NR, then = holding)
-                                                                } else null,
+                                                                        .map { it.cell }.filter { it.rat == rat && it.arfcn == cell.arfcn }.mapNotNull { it.pci }.distinct()
+                                                                    lockMenu = LockMenu(
+                                                                        shown.sim.slot, lock ?: CellLock(cell.arfcn ?: 0, cell.pci ?: 0), bounds, heard, nr = rat == Rat.NR, then = holding,
+                                                                        locks = locks, band = bandKey(cell), channel = channelKey(cell),
+                                                                    )
+                                                                },
                                                             )
+                                                            } }
                                                         }
                                                     }
                                                 }
@@ -965,12 +990,13 @@ private fun ModemPage(
                     pageOrder = true
                 }
             }
+            val inShot = com.efira.app.ui.shot.inShotFrame()
             val barModifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(horizontal = 12.dp)
                 .padding(bottom = overBar)
-                .onSizeChanged { barHeight = with(density) { it.height.toDp() } }
-                .hiddenInLongScreenshot()
+                .onSizeChanged { if (!inShot()) barHeight = with(density) { it.height.toDp() } }
+                .then(com.efira.app.ui.shot.popupColumn())
             Column(barModifier) {
                 // Each bar's room opens and closes with it, so bars above don't jump; a stashed bar leaves a tab.
                 val place = StashPlace(
@@ -981,10 +1007,11 @@ private fun ModemPage(
                     several = listOf(scriptShown, speedShown, holding && loading == null, updateShown).count { it } > 1,
                 )
                 com.efira.app.ui.settings.UpdateBar(services, updateStash, updateShown, place, compact = scriptShown || speedShown || holding || loading != null)
-                AnimatedVisibility(scriptShown, enter = POPUP_ENTER, exit = POPUP_EXIT) {
+                AnimatedVisibility(scriptShown, com.efira.app.ui.shot.shotPopup(com.efira.app.ui.shot.ShotPopup.SCRIPT), enter = POPUP_ENTER, exit = POPUP_EXIT) {
                     StashedPopup(
                         scriptStash, scriptShown, place, stringResource(R.string.popup_back, stringResource(R.string.script_title)), R.drawable.ic_task_daily,
                         hidden = { scriptPopup.fold < 1f },
+                        inPlace = com.efira.app.ui.shot.keptInShot(com.efira.app.ui.shot.ShotPopup.SCRIPT),
                         tint = { com.efira.app.ui.speedtest.scriptTint(services) },
                         barModifier = Modifier
                             .onGloballyPositioned { coordinates ->
@@ -999,10 +1026,11 @@ private fun ModemPage(
                         com.efira.app.ui.speedtest.ScriptBar(services, onExpand = { scriptPopup.expand(scope) }, onClose = ::closeScripts)
                     }
                 }
-                AnimatedVisibility(speedShown, enter = POPUP_ENTER, exit = POPUP_EXIT) {
+                AnimatedVisibility(speedShown, com.efira.app.ui.shot.shotPopup(com.efira.app.ui.shot.ShotPopup.SPEED_TEST), enter = POPUP_ENTER, exit = POPUP_EXIT) {
                     StashedPopup(
                         speedStash, speedShown, place, stringResource(R.string.popup_back, stringResource(R.string.speed_title)), R.drawable.ic_speed,
                         hidden = { speedFold < 1f },
+                        inPlace = com.efira.app.ui.shot.keptInShot(com.efira.app.ui.shot.ShotPopup.SPEED_TEST),
                         tint = { com.efira.app.ui.speedtest.speedTint(services) },
                         // While expanding or open, the page replaces this bar, which keeps only its room and the drag.
                         barModifier = Modifier
@@ -1047,6 +1075,16 @@ private fun ModemPage(
                         }
                     },
                     onRelease = { force(menu.slot, if (menu.nr) ForcingCommand.ReleaseNrCell else ForcingCommand.ReleaseCells, context.getString(R.string.modem_forcing_released)) },
+                    highlights = custom.highlights,
+                    onHighlight = { key ->
+                        lockMenu = null
+                        // The SIM's own highlights where it has them, else the ones for all SIMs.
+                        val stored = services.settings.modemHighlights
+                        val own = stored.own(menu.slot).state.value
+                        val now = own ?: stored.all.state.value
+                        val next = if (now.all.any { it.key == key }) now.without(key) else now.with(Highlight(key, now.nextHue()))
+                        stored.set(if (own != null) menu.slot else null, next)
+                    },
                     onDismiss = { lockMenu = null },
                 )
             }
@@ -1280,6 +1318,7 @@ internal fun ModemSized(scale: Float, custom: ModemCustom, span: ChartSpan? = nu
     CompositionLocalProvider(
         LocalDensity provides sized, LocalRowAir provides rowAir, LocalNciShow provides custom.nci, LocalPciFormat provides custom.pci, LocalIdFormats provides custom.ids,
         LocalNamesSide provides custom.namesSide, LocalCellsHead provides custom.cellsHead, LocalCaLayout provides custom.caLayout, LocalSccInk provides custom.sccInk, LocalLegends provides custom.legends,
+        LocalHighlights provides rememberHighlightInks(custom.highlights, custom.highlightPlaces),
         LocalChartLook provides custom.chart, LocalChartSpan provides (span ?: LocalChartSpan.current), LocalTableRows provides custom.rows,
         com.efira.app.ui.settings.LocalCardFoot provides remember(rowAir) { Modifier.cardFoot(rowAir) },
         content = content,
@@ -1311,15 +1350,17 @@ internal fun ColumnScope.ReplayBars(
     val lastShown = remember { arrayOfNulls<Cursor>(1) }
     if (opening != null) lastOpening[0] = opening
     if (cursor != null) lastShown[0] = cursor
-    AnimatedVisibility(opening != null, enter = BAR_ENTER, exit = BAR_EXIT) { Gapped { LoadingBar(opening ?: lastOpening[0]) } }
+    AnimatedVisibility(opening != null, com.efira.app.ui.shot.shotPopup(com.efira.app.ui.shot.ShotPopup.NEVER), enter = BAR_ENTER, exit = BAR_EXIT) { Gapped { LoadingBar(opening ?: lastOpening[0]) } }
     val shown = opening == null && cursor != null
-    AnimatedVisibility(shown, enter = POPUP_ENTER, exit = POPUP_EXIT) {
+    AnimatedVisibility(shown, com.efira.app.ui.shot.shotPopup(com.efira.app.ui.shot.ShotPopup.REPLAY), enter = POPUP_ENTER, exit = POPUP_EXIT) {
         // The cursor holds its session (an 8-hour log is ~150 MB of heap): dropped once the bar has gone.
         DisposableEffect(Unit) { onDispose { lastShown[0] = null } }
+        com.efira.app.ui.shot.ShotMomentSource { cursor?.let { com.efira.app.ui.shot.ShotMoment(it.at, it.log?.nameWithoutExtension) } }
         StashedPopup(
             stash, shown, place, stringResource(R.string.popup_back, stringResource(R.string.modem_replay_timeline)),
             if ((cursor ?: lastShown[0])?.log != null) R.drawable.ic_folder else R.drawable.ic_lock,
             tint = { if (cursor?.playing == true) appColors.primary else Color.Transparent },
+            inPlace = com.efira.app.ui.shot.keptInShot(com.efira.app.ui.shot.ShotPopup.REPLAY),
         ) {
             (cursor ?: lastShown[0])?.let { ReplayBar(it, revision, player, logName = logName) }
         }
@@ -1421,6 +1462,8 @@ private fun TopBar(
     noServiceSince: Long?,
     /** Held or in a log: the moment the age is measured to. Live (null), it counts up to now. */
     noServiceAt: Long?,
+    /** No serving cell and none kept, so no age either. */
+    unserved: Boolean,
     onOptions: () -> Unit,
     onMore: () -> Unit,
     held: String?,
@@ -1433,7 +1476,7 @@ private fun TopBar(
     val read = sims.map { it.sim.slot }
     TitleBar(
         title?.mode, title?.aggregation, sim?.sim?.limited == true, sim?.let(::networkName), voice, remember(read) { read }, picked, onSim,
-        noServiceSince, noServiceAt, onOptions, onMore, held, lock?.held, lock?.onClick, modifier,
+        noServiceSince, noServiceAt, unserved, onOptions, onMore, held, lock?.held, lock?.onClick, modifier,
     )
 }
 
@@ -1450,6 +1493,7 @@ private fun TitleBar(
     onSim: (Int) -> Unit,
     noServiceSince: Long?,
     noServiceAt: Long?,
+    unserved: Boolean,
     onOptions: () -> Unit,
     onMore: () -> Unit,
     held: String?,
@@ -1488,7 +1532,7 @@ private fun TitleBar(
             network,
         )
         // Only the switch to and from no service animates; mode changes don't.
-        val noService = since != null
+        val noService = since != null || unserved
         TitleLines(
             {
                 androidx.compose.animation.AnimatedContent(
@@ -1721,7 +1765,7 @@ internal fun ServingPanel(sim: ResolvedSim, primary: ResolvedCell, modifier: Mod
         CompositionLocalProvider(LocalValueInk provides colors.foreground) {
             PanelCard(card) {
                 Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Cell(if (nr) "SSB-ARFCN" else channelLabel(cell.rat), cell.arfcn?.toString(), 1f)
+                    Cell(if (nr) "SSB-ARFCN" else channelLabel(cell.rat), cell.arfcn?.toString(), 1f, ink = LocalHighlights.current.at(HighlightPlace.PANEL).marked(null, null, channelKey(cell)))
                     Cell(idLabel(cell.rat), hideId(cell.pci?.let { pci.id(cell.rat, it) }), 0.7f, hides)
                     // NR without SS levels (Android, some modems in NSA) falls back to the CSI levels.
                     val csiPower = nr && cell.rsrp == null && cell.csiRsrp != null
@@ -1744,6 +1788,7 @@ internal fun ServingPanel(sim: ResolvedSim, primary: ResolvedCell, modifier: Mod
                         stringResource(R.string.modem_band),
                         if (anchor.rat == Rat.GSM) gsmBandShort(anchor.arfcn, anchor.mcc) else (leg ?: anchor).bandName?.let(::bandLabel),
                         0.7f,
+                        ink = LocalHighlights.current.at(HighlightPlace.PANEL).marked(null, bandKey(leg ?: anchor)),
                     )
                     Cell(ids.areaLabel(anchor.rat), hideId(anchor.tac?.let { ids.area(anchor.rat, it) }), 1.3f, hides)
                     Cell(
@@ -1801,7 +1846,9 @@ internal val LocalOpenFileSite = androidx.compose.runtime.staticCompositionLocal
 
 @Composable
 private fun CellsPage(
-    sim: ResolvedSim, locked: List<CellLock>, nrLocked: List<CellLock>, nrLockable: Boolean, onLock: ((Rat, CellLock, Rect) -> Unit)?,
+    sim: ResolvedSim, locked: List<CellLock>, nrLocked: List<CellLock>, nrLockable: Boolean, lteLockable: Boolean,
+    /** A long-pressed LTE or NR row: its cell, bounds and whether it can be locked here. */
+    onLock: ((Rat, RadioCell, Rect, Boolean) -> Unit)?,
     /** The GSM cell's broadcast info (radio link timeout). */
     gsm: GsmCellInfo? = null,
     /** 3G RRC info (state, the cell's uplink interference). */
@@ -1843,7 +1890,7 @@ private fun CellsPage(
         // LTE cells can be locked here, NR cells where the modem supports it. GSM: C1 and C2 by ARFCN as the modem
         // computed them (Qualcomm).
         val c1c2 = if (rat == Rat.GSM) sim.sim.diag?.gsm?.reselection.orEmpty().associate { it.arfcn to (it.c1 to it.c2) } else emptyMap()
-        val lockable = rat == Rat.LTE || (rat == Rat.NR && nrLockable)
+        val lockable = (rat == Rat.LTE && lteLockable) || (rat == Rat.NR && nrLockable)
         val held = when (rat) {
             Rat.LTE -> locked
             Rat.NR -> nrLocked
@@ -1851,7 +1898,8 @@ private fun CellsPage(
         }
         // NR-DC's PSCell as named by RRC (withPscell).
         val pscell = if (rat == Rat.NR) sim.sim.diag?.nr?.firstOrNull { it.pscell }?.let { CellLock(it.arfcn.toInt(), it.pci) } else null
-        CellTable(rat, rows, held, onLock?.takeIf { lockable }?.let { lock -> { cell, bounds -> lock(rat, cell, bounds) } }, c1c2, pscell)
+        val press = onLock?.takeIf { rat == Rat.LTE || rat == Rat.NR }?.let { menu -> { cell: RadioCell, bounds: Rect -> menu(rat, cell, bounds, lockable) } }
+        CellTable(rat, rows, held, press, c1c2, pscell)
         if (rat == Rat.GSM) sim.sim.diag?.gsm?.channels?.takeIf { it.isNotEmpty() }?.let { GsmChannelsTable(it, cell?.mcc) }
     }
     if (sim.neighbours.isEmpty()) {
@@ -1869,6 +1917,8 @@ private fun LteHead(sim: ResolvedSim, cell: RadioCell) {
     val primary = sim.primary
     val first = sim.sim.diag?.let { diag -> diag.caCarriers.ifEmpty { diag.carriers.filter { it.slot == 0 } } }?.firstOrNull()
     val name = cell.bandName
+    // A highlighted band in its colour; its note stays quiet.
+    val marked = SpanStyle(color = LocalHighlights.current.at(HighlightPlace.PANEL).marked(null, bandKey(cell)) ?: Color.Unspecified)
     val quiet = SpanStyle(fontSize = 13.sp, fontWeight = FontWeight(500), color = appColors.mutedForeground)
     val far = cell.timingAdvanceMetres?.let { "≈ " + distanceText(it) }
     val unknown = SpanStyle(color = appColors.mutedForeground)
@@ -1879,7 +1929,7 @@ private fun LteHead(sim: ResolvedSim, cell: RadioCell) {
         first = first,
         band = name?.let {
             buildAnnotatedString {
-                append(bandLabel(it))
+                withStyle(marked) { append(bandLabel(it)) }
                 bandNote(it, cell, sim)?.let { note -> withStyle(quiet) { append(" $note") } }
             }
         },
@@ -2058,7 +2108,7 @@ private fun LteHeadTiles(head: LteHeadValues) {
         Column(Modifier.padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Tiles {
                 Rich("LTE Band", head.band, 1f)
-                Cell("EARFCN", cell.arfcn?.toString(), 0.8f)
+                Cell("EARFCN", cell.arfcn?.toString(), 0.8f, ink = LocalHighlights.current.at(HighlightPlace.PANEL).marked(null, null, channelKey(cell)))
                 Cell("Freq DL", head.frequency, 1.2f)
                 Cell(stringResource(R.string.modem_bandwidth), head.width, 0.9f)
             }
@@ -2152,7 +2202,7 @@ private fun NrLegHead(sim: ResolvedSim, leg: RadioCell, anchor: RadioCell) {
     }
     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Cell(stringResource(R.string.modem_band), null, if (modem) 1f else 0.8f, content = band?.let { text ->
-            { FitText(text, TableNumber, LocalValueInk.current ?: ModemInk.value) }
+            { FitText(text, TableNumber, LocalHighlights.current.at(HighlightPlace.PANEL).marked(LocalValueInk.current, bandKey(leg)) ?: ModemInk.value) }
         })
         if (modem) {
             Cell("Freq.", null, 1f, content = frequency?.let { text ->
@@ -2196,7 +2246,7 @@ internal fun PageHeading(text: String, under: Boolean = false) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CellTable(
-    rat: Rat, rows: List<ResolvedCell>, locked: List<CellLock>, onLock: ((CellLock, Rect) -> Unit)?,
+    rat: Rat, rows: List<ResolvedCell>, locked: List<CellLock>, onLock: ((RadioCell, Rect) -> Unit)?,
     c1c2: Map<Int, Pair<Int, Int>> = emptyMap(),
     pscell: CellLock? = null,
 ) {
@@ -2222,6 +2272,7 @@ private fun CellTable(
     val bandWeight = if (nr) NR_BAND_WEIGHT else if (withWidth) TIGHT_BAND_WEIGHT else BAND_WEIGHT
     val widthWeight = if (nr) NR_WIDTH_WEIGHT else WIDTH_WEIGHT
     val dense = LocalTableRows.current.dense
+    val highlights = LocalHighlights.current.at(HighlightPlace.CELLS)
     // Cells in use on the theme's grey (#EEF3F6 on the light card).
     val shade = if (LocalTableRows.current.shade) (if (colors.isDark) colors.foreground.copy(alpha = SHADE_DARK) else colors.muted) else null
     // The switch fades the tiles; which rows have one follows the readings at once, like their values.
@@ -2264,7 +2315,7 @@ private fun CellTable(
             val held = lock != null && (lock in locked || CellLock(lock.earfcn, -1) in locked)
             val open = resolved.file?.let { found -> openFile?.let { opener -> { opener(found) } } }
             var bounds by remember { mutableStateOf(Rect.Zero) }
-            val press = if (onLock != null && lock != null) { { onLock(lock, bounds) } } else null
+            val press = if (onLock != null && (lock != null || bandKey(cell) != null)) { { onLock(cell, bounds) } } else null
             val ink = if (neighbour) colors.foreground.copy(alpha = if (colors.isDark) 0.62f else 0.55f) else colors.foreground
             val number = if (neighbour) TableNumber.copy(fontWeight = FontWeight(400)) else TableNumber
             // Keyed by the cell, so a row that now shows another cell takes its state at once instead of animating.
@@ -2292,19 +2343,26 @@ private fun CellTable(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(role, style = roleStyle, color = roleInk, textAlign = TextAlign.Center, maxLines = 1, modifier = Modifier.width(ROLE_WIDTH))
                     val bandName = cell.bandName
+                    // Highlighted bands and channels in their colours, a neighbour's a little quieter.
+                    val bandKey = bandKey(cell)
+                    val channelKey = channelKey(cell)
                     if (nr && dense) {
-                        Value(cell.arfcn?.toString(), NR_BAND_WEIGHT, ink, number)
+                        // The ARFCN stands in for the band here, so it takes the band's colour too.
+                        Value(cell.arfcn?.toString(), NR_BAND_WEIGHT, highlights.tint(ink, bandKey, channelKey, neighbour), number)
                         if (withWidth) Value(cell.bandwidthKhz?.let(::mhz), widthWeight, ink, number)
                     } else if (nr) {
                         Column(Modifier.weight(NR_BAND_WEIGHT), horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(bandName?.let(::bandLabel) ?: "–", style = number.copy(lineHeight = 17.sp), color = ink, maxLines = 1)
-                            Text(cell.arfcn?.toString() ?: "–", style = AppType.px11.copy(fontFeatureSettings = "tnum", lineHeight = 13.sp), color = colors.mutedForeground, maxLines = 1)
+                            Text(bandName?.let(::bandLabel) ?: "–", style = number.copy(lineHeight = 17.sp), color = highlights.tint(ink, bandKey, quiet = neighbour), maxLines = 1)
+                            Text(
+                                cell.arfcn?.toString() ?: "–", style = AppType.px11.copy(fontFeatureSettings = "tnum", lineHeight = 13.sp),
+                                color = highlights.tint(colors.mutedForeground, null, channelKey, neighbour), maxLines = 1,
+                            )
                         }
                         if (withWidth) Value(cell.bandwidthKhz?.let(::mhz), widthWeight, ink, number)
                     } else {
-                        Value(if (rat == Rat.GSM) gsmBandShort(cell.arfcn, cell.mcc) else bandName?.let(::bandNumber), bandWeight, ink, number)
+                        Value(if (rat == Rat.GSM) gsmBandShort(cell.arfcn, cell.mcc) else bandName?.let(::bandNumber), bandWeight, highlights.tint(ink, bandKey, quiet = neighbour), number)
                         if (withWidth) Value(cell.bandwidthKhz?.let(::mhz), widthWeight, ink, number)
-                        Value(cell.arfcn?.toString(), CHANNEL_WEIGHT, ink, number)
+                        Value(cell.arfcn?.toString(), CHANNEL_WEIGHT, highlights.tint(ink, null, channelKey, neighbour), number)
                     }
                     LinkedId(hideId(cell.pci?.let { pci.id(rat, it) }), idWeight, ink, number, if (lock != null && lock in linked) beamsOn else 0f)
                     if (withBeam) Value(cell.beam?.toString(), BEAM_WEIGHT, ink, number)
@@ -2449,14 +2507,14 @@ internal val TableNumber = TextStyle(fontFamily = AppType.number.fontFamily, fon
 
 @Composable
 // [modifier] lets the serving panel's IDs take a double tap (togglesHiddenIds).
-internal fun RowScope.Cell(label: String, value: String?, weight: Float, modifier: Modifier = Modifier, content: (@Composable () -> Unit)? = null) {
+internal fun RowScope.Cell(label: String, value: String?, weight: Float, modifier: Modifier = Modifier, ink: Color? = null, content: (@Composable () -> Unit)? = null) {
     val colors = appColors
     Column(Modifier.weight(weight).then(modifier), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         FitText(label, AppType.px11, colors.mutedForeground)
         Box(Modifier.height(22.dp), contentAlignment = Alignment.Center) {
             when {
                 content != null -> content()
-                value != null -> FitText(value, TableNumber, LocalValueInk.current ?: ModemInk.value)
+                value != null -> FitText(value, TableNumber, ink ?: LocalValueInk.current ?: ModemInk.value)
                 else -> Dash()
             }
         }

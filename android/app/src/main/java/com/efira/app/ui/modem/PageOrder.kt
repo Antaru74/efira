@@ -76,6 +76,9 @@ internal fun defaultPages(source: SourceKind?, set: PageSet, l1: Boolean = false
 /** Pages kept in the code but left out of the pager. */
 private val HIDDEN_PAGES = setOf(ModemPage.CARRIERS, ModemPage.GNSS)
 
+/** Pages that need no serving cell: all the pager shows while there is none and none kept. */
+internal val UNSERVED_PAGES = setOf(ModemPage.CELLS, ModemPage.SIGNALLING, ModemPage.EVENTS)
+
 /** Returns the pages for the SIM's mode, in the saved order for that mode or the default. */
 internal fun pagesFor(source: SourceKind?, sim: ResolvedSim, l1: Boolean, orders: PageOrders): List<ModemPage> {
     val set = pageSetOf(source, sim, l1)
