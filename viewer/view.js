@@ -82,8 +82,15 @@
   // Each change worth knowing of gets a version and its lines here. The pill in the window (and the link under the
   // page before a log) opens the list; a browser that had seen an older version gets a dot on the pill until the list
   // is opened. Nothing opens by itself.
-  const VIEWER = '0.2-alpha';
+  const VIEWER = '0.3-alpha';
   const NEWS = [
+    ['0.3-alpha', '14 Dec 2026', [
+      'Opens .trp drive-test logs from Qualcomm phones.',
+      'Signalling: SMS shows its text, sender and time; SMS over IMS is no longer garbled.',
+      'Sessions: AMBR from Extended APN-AMBR too, up to Tbps; a session set up before the recording appears once it is modified.',
+      'RB, MCS and CQI as whole numbers, as in the app.',
+      'Fixes from the app: NSA legs, NR SA SCell widths, Shannon LTE layers, MediaTek Rx.',
+    ]],
     ['0.2-alpha', '13 Dec 2026', [
       'Signalling: a phone’s UE Capability Information says «↓1024QAM» after LTE or 5G where it has DL 1024-QAM.',
       'Calls: the technology as in the app — VoWiFi when the call’s media, SIP or Android’s IMS registration goes over Wi-Fi; «VoNR Analysis» only for VoNR calls.',
@@ -1457,6 +1464,308 @@
     return /\.gpx$/i.test(file.name);
   }
 
+  /** A drive-test log (.trp), by its name: a ZIP package with the modem's own DIAG packets of a Qualcomm phone. */
+  function isTrp(file) {
+    return /\.trp$/i.test(file.name);
+  }
+
+  /**
+   * The entries of the ZIP [file] by name ({ method, flags, packed: its packed size, local: where its local header is }),
+   * from the central directory alone: a .trp of a long drive runs to gigabytes and only a few entries are read, each by
+   * file.slice. ZIP64 as large packages write it: the end record's locator, sizes and offsets in extra field 1 (in the
+   * order unpacked size, packed size, offset, each there only where the plain field is 0xFFFFFFFF).
+   */
+  async function zipEntries(file) {
+    const view = async (from, to) => new DataView(await file.slice(from, to).arrayBuffer());
+    const broken = () => new Error(file.name + ' could not be read: it is not a whole .trp (a ZIP package).');
+    const tail = await view(Math.max(0, file.size - 22 - 65535 - 20), file.size);
+    let end = -1;
+    for (let i = tail.byteLength - 22; i >= 0; i--) if (tail.getUint32(i, true) === 0x06054b50) { end = i; break; }
+    if (end < 0) throw broken();
+    let count = tail.getUint16(end + 10, true);
+    let size = tail.getUint32(end + 12, true);
+    let at = tail.getUint32(end + 16, true);
+    if (end >= 20 && tail.getUint32(end - 20, true) === 0x07064b50) {
+      const where = Number(tail.getBigUint64(end - 12, true));
+      const z64 = await view(where, where + 56);
+      if (z64.byteLength < 56 || z64.getUint32(0, true) !== 0x06064b50) throw broken();
+      count = Number(z64.getBigUint64(32, true));
+      size = Number(z64.getBigUint64(40, true));
+      at = Number(z64.getBigUint64(48, true));
+    }
+    if (at + size > file.size) throw broken();
+    const dir = await view(at, at + size);
+    const names = new TextDecoder();
+    const entries = new Map();
+    for (let p = 0, k = 0; k < count && p + 46 <= dir.byteLength && dir.getUint32(p, true) === 0x02014b50; k++) {
+      const flags = dir.getUint16(p + 8, true);
+      const method = dir.getUint16(p + 10, true);
+      let packed = dir.getUint32(p + 20, true);
+      const plain = dir.getUint32(p + 24, true);
+      const nameLength = dir.getUint16(p + 28, true);
+      const extraEnd = p + 46 + nameLength + dir.getUint16(p + 30, true);
+      let local = dir.getUint32(p + 42, true);
+      if (extraEnd > dir.byteLength) break;
+      const name = names.decode(new Uint8Array(dir.buffer, p + 46, nameLength));
+      for (let e = p + 46 + nameLength; e + 4 <= extraEnd;) {
+        const id = dir.getUint16(e, true);
+        const length = dir.getUint16(e + 2, true);
+        if (id === 1) {
+          let q = e + 4;
+          if (plain === 0xffffffff) q += 8;
+          if (packed === 0xffffffff && q + 8 <= extraEnd) { packed = Number(dir.getBigUint64(q, true)); q += 8; }
+          if (local === 0xffffffff && q + 8 <= extraEnd) local = Number(dir.getBigUint64(q, true));
+        }
+        e += 4 + length;
+      }
+      entries.set(name, { method, flags, packed, local });
+      p = extraEnd + dir.getUint16(p + 32, true);
+    }
+    return entries;
+  }
+
+  /** An entry of [file] ([zipEntries]) as a stream of its unpacked bytes; [counted] sees the packed ones go by. */
+  async function zipStream(file, entry, counted) {
+    const head = new DataView(await file.slice(entry.local, entry.local + 30).arrayBuffer());
+    if (head.byteLength < 30 || head.getUint32(0, true) !== 0x04034b50) throw new Error(file.name + ' is damaged: an entry of it is not where its index says.');
+    if (entry.flags & 1) throw new Error(file.name + ' is encrypted.');
+    const from = entry.local + 30 + head.getUint16(26, true) + head.getUint16(28, true);
+    let stream = file.slice(from, from + entry.packed).stream();
+    if (counted) stream = stream.pipeThrough(counted);
+    if (entry.method === 8) return stream.pipeThrough(new DecompressionStream('deflate-raw'));
+    if (entry.method === 0) return stream;
+    throw new Error(file.name + ' packs its entries in a way the site does not read.');
+  }
+
+  /** The text of the entry [name] of [file], '' where there is none or it cannot be read; UTF-16 by its byte order mark. */
+  async function zipText(file, entries, name) {
+    const entry = entries.get(name);
+    if (!entry) return '';
+    try {
+      const bytes = new Uint8Array(await new Response(await zipStream(file, entry)).arrayBuffer());
+      if (bytes[0] === 0xFF && bytes[1] === 0xFE) return new TextDecoder('utf-16le').decode(bytes);
+      if (bytes[0] === 0xFE && bytes[1] === 0xFF) return new TextDecoder('utf-16be').decode(bytes);
+      return new TextDecoder().decode(bytes);
+    } catch (err) {
+      return '';
+    }
+  }
+
+  /** The text of the first element [tag] in [xml] holding text alone, with or without a namespace prefix; null if none. */
+  function xmlValue(xml, tag) {
+    const m = new RegExp('<(?:[\\w.-]+:)?' + tag + '(?:\\s[^>]*)?>([^<]*)</(?:[\\w.-]+:)?' + tag + '>').exec(xml);
+    return m ? xmlUnescape(m[1]).trim() : null;
+  }
+
+  /** The block of the element [tag] in [xml] (its inside), '' if none. */
+  function xmlBlock(xml, tag) {
+    const m = new RegExp('<(?:[\\w.-]+:)?' + tag + '(?:\\s[^>]*)?>([\\s\\S]*?)</(?:[\\w.-]+:)?' + tag + '>').exec(xml);
+    return m ? m[1] : '';
+  }
+
+  /**
+   * A property of a .trp's description file: <Property><Name>[name]</Name><Value>…</Value></Property>, its value the
+   * first text-only Value inside (a typed one nests it: <Value i:type="…"><Id>1</Id><Value>AirInterface</Value></Value>).
+   */
+  function trpProperty(xml, name) {
+    const at = xml.search(new RegExp('<(?:[\\w.-]+:)?Name>\\s*' + name + '\\s*</(?:[\\w.-]+:)?Name>'));
+    if (at < 0) return null;
+    const rest = xml.slice(at);
+    const end = rest.search(/<\/(?:[\w.-]+:)?Property>/);
+    return xmlValue(end < 0 ? rest : rest.slice(0, end), 'Value');
+  }
+
+  function xmlUnescape(text) {
+    return text.replace(/&(#x[0-9a-f]+|#[0-9]+|amp|lt|gt|quot|apos);/gi, (all, code) => {
+      const c = code.toLowerCase();
+      if (c[0] === '#') return String.fromCodePoint(c[1] === 'x' ? parseInt(c.slice(2), 16) : parseInt(c.slice(1), 10));
+      return { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[c];
+    });
+  }
+
+  /** Where the log of a DIAG packet begins: 0, or behind the multi-SIM header (8 bytes, or 12–24 as diag_md.h reads); −1 for none. */
+  function diagLogAt(p) {
+    if (p[0] === 0x10) return 0;
+    if (p[0] !== 0x98 || p.length < 9) return -1;
+    if (p[8] === 0x10) return 8;
+    const n = p.length - 8;
+    for (let more = 4; more <= 16; more += 4) {
+      const o = 8 + more;
+      if (n >= more + 16 && p[o] === 0x10 && p[o + 1] === 0 && (p[o + 2] | p[o + 3] << 8) === n - more - 4 && (p[o + 4] | p[o + 5] << 8) === n - more - 4) return o;
+    }
+    return -1;
+  }
+
+  /**
+   * What the page sends of a .trp, a drive-test log of a phone: the DIAG packets of its Qualcomm modem, as an iPhone's
+   * trace goes (Iphone.java on the service makes a log of them). The package (ZIP, ZIP64 for big ones):
+   * trp/content.xml (start and stop of the recording, UTC offset), trp/systeminformation.xml (the phone, or the PC where
+   * a PC recorded), trp/positions/wptrack.xml (GPX of the drive), and per device trp/providers/spN/ with
+   * serviceprovider.xml (its model and modem firmware; also its IMEI, IMSI and number, never read) and channels/chM/: the channel whose
+   * serviceproviderchannel.xml says category AirInterface, producer QualcommGenericFrame, has the modem's packets in
+   * channel.log — 8 bytes, then one zlib stream of records [u64 .NET DateTime.ToBinary: low 62 bits ticks of 100 ns
+   * since 0001-01-01 UTC][u16][u64 message type][u16 length L][L bytes: 10 of the recorder's own, then the DIAG packet
+   * as the modem sent it, no HDLC]. Packets that open otherwise are the recorder's own (the phone's name and such).
+   * Each log gets the record's time in its header (the modem's clock in these files is often minutes off, sometimes
+   * decades); in time order (records come a little out of it now and then); only the recording ± 60 s (a phone's
+   * recorder saves what the modem had buffered an hour before its start too); a record [0xED] before a pause over 5 min
+   * (efira-qdss does not follow its clock past a jump over 10). A file copied while it was written ends mid-stream: what
+   * came before is kept. Of several phones, the one with the most packets.
+   * Out: "EFIRADG1" [u32 meta length][meta JSON], then [u32 length][packet]…, gzipped; or an Error to show.
+   */
+  async function trpTrace(file, told) {
+    const entries = await zipEntries(file);
+    const channels = [...entries.keys()]
+      .filter((n) => /^trp\/providers\/[^/]+\/channels\/[^/]+\/serviceproviderchannel\.xml$/i.test(n))
+      .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+    const qualcomm = [];
+    let otherModem = false;
+    for (const name of channels) {
+      const xml = await zipText(file, entries, name);
+      if (trpProperty(xml, 'ChannelCategory') !== 'AirInterface') continue;
+      const log = name.replace(/serviceproviderchannel\.xml$/i, 'channel.log');
+      if (!entries.has(log)) continue;
+      const producer = trpProperty(xml, 'ProducerIdentity');
+      if (producer && producer !== 'QualcommGenericFrame') { otherModem = true; continue; }
+      qualcomm.push({ provider: name.split('/')[2], log, packed: entries.get(log).packed });
+    }
+    if (!qualcomm.length) {
+      throw new Error(otherModem ? 'The phone of this .trp does not have a Qualcomm modem: only Qualcomm phones’ modem packets are read.'
+        : 'This .trp has no raw modem packets, only values decoded on the phone: the site reads the modem’s own packets of a Qualcomm phone.');
+    }
+    const channel = qualcomm.reduce((best, c) => (c.packed > best.packed ? c : best));
+    const content = await zipText(file, entries, 'trp/content.xml');
+    const started = Date.parse(xmlValue(xmlBlock(content, 'StartTime'), 'Time') || '');
+    const stopped = Date.parse(xmlValue(xmlBlock(content, 'StopTime'), 'Time') || '');
+    const from = Number.isFinite(started) ? started - 60_000 : -Infinity;
+    const to = Number.isFinite(stopped) ? stopped + 60_000 : Infinity;
+    // The phone: the model of the device whose channel is read; without it, the system's maker and model where that
+    // system is the phone (the file describes the PC where a Windows PC recorded). Its modem firmware: Revision.
+    const provider = await zipText(file, entries, 'trp/providers/' + channel.provider + '/serviceprovider.xml');
+    let device = trpProperty(provider, 'ManufacturerModelName');
+    if (!device) {
+      const system = await zipText(file, entries, 'trp/systeminformation.xml');
+      if (!/Windows/i.test(xmlValue(system, 'Caption') || '')) device = [xmlValue(system, 'Manufacturer'), xmlValue(system, 'Model')].filter(Boolean).join(' ') || null;
+    }
+    const firmware = trpProperty(provider, 'Revision');
+    const offset = parseInt(xmlValue(xmlBlock(content, 'StartTime'), 'UtcOffset'), 10);
+    const zone = Number.isFinite(offset) && Math.abs(offset) < 24 * 60
+      ? (offset < 0 ? '-' : '+') + String(Math.floor(Math.abs(offset) / 60)).padStart(2, '0') + String(Math.abs(offset) % 60).padStart(2, '0') : null;
+
+    // channel.log: its 8 bytes, then the zlib stream, read as it unpacks.
+    const entry = entries.get(channel.log);
+    let read = 0;
+    const counted = new TransformStream({ transform(chunk, ctl) { read += chunk.length; told(entry.packed ? read / entry.packed : 0); ctl.enqueue(chunk); } });
+    let skip = 8;
+    const headless = new TransformStream({
+      transform(chunk, ctl) {
+        if (skip) {
+          const cut = Math.min(skip, chunk.length);
+          skip -= cut;
+          chunk = chunk.subarray(cut);
+          if (!skip && chunk.length && ((chunk[0] & 0x0F) !== 8 || ((chunk[0] << 8) | chunk[1]) % 31)) {
+            throw new Error('The modem channel of this .trp is in a form the site does not read.');
+          }
+        }
+        if (chunk.length) ctl.enqueue(chunk);
+      },
+    });
+    const reader = (await zipStream(file, entry, counted)).pipeThrough(headless).pipeThrough(new DecompressionStream('deflate')).getReader();
+    const times = [];
+    const packets = [];
+    let outside = 0;
+    let cut = false;
+    let left = new Uint8Array(0);
+    for (;;) {
+      let chunk;
+      try {
+        const { value, done } = await reader.read();
+        if (done) break;
+        chunk = value;
+      } catch (err) {
+        if (err && /form the site/.test(err.message)) throw err;
+        cut = true;
+        break;
+      }
+      const buf = left.length ? new Uint8Array(left.length + chunk.length) : chunk;
+      if (left.length) { buf.set(left); buf.set(chunk, left.length); }
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      let p = 0;
+      while (p + 20 <= buf.length) {
+        const length = dv.getUint16(p + 18, true);
+        if (p + 20 + length > buf.length) break;
+        const first = buf[p + 30];
+        if (length > 10 && (first === 0x10 || first === 0x60 || first === 0x98)) {
+          const ms = ((dv.getUint32(p + 4, true) & 0x3FFFFFFF) * 4294967296 + dv.getUint32(p, true)) / 10000 - 62135596800000;
+          if (ms < from || ms > to) outside++;
+          else {
+            const packet = buf.slice(p + 30, p + 20 + length);
+            const at = diagLogAt(packet);
+            // The log's time: 1.25 ms units since 6 Jan 1980 in the upper 48 bits of a u64.
+            if (at >= 0 && packet.length >= at + 16 && ms > 1262304000000 && ms < 2366841600000) {
+              const units = Math.round((ms - 315964800000) / 1.25);
+              const head = new DataView(packet.buffer);
+              head.setUint32(at + 8, (units % 65536) * 65536, true);
+              head.setUint32(at + 12, Math.floor(units / 65536), true);
+            }
+            times.push(ms);
+            packets.push(packet);
+          }
+        }
+        p += 20 + length;
+      }
+      left = buf.slice(p);
+    }
+    if (!packets.length) {
+      throw new Error(cut && !times.length ? 'The modem channel of this .trp could not be unpacked.'
+        : 'The modem channel of this .trp has no packets of the recording’s time.');
+    }
+    const order = packets.map((_, i) => i).sort((a, b) => times[a] - times[b] || a - b);
+    const parts = [];
+    let runs = 1;
+    let last = null;
+    for (const i of order) {
+      if (last != null && times[i] - last > 300_000) {
+        parts.push(new Uint8Array([1, 0, 0, 0, 0xED]));
+        runs++;
+      }
+      last = times[i];
+      const length = new Uint8Array(4);
+      new DataView(length.buffer).setUint32(0, packets[i].length, true);
+      parts.push(length, packets[i]);
+    }
+    // Where the phone was: the drive's track over the recording, one fix a second at the most.
+    const places = [];
+    const track = await zipText(file, entries, 'trp/positions/wptrack.xml');
+    const point = /<(?:[\w.-]+:)?trkpt\b([^>]*)>([\s\S]*?)<\/(?:[\w.-]+:)?trkpt>/g;
+    const fixes = [];
+    for (let m; (m = point.exec(track));) {
+      const lat = Number((/\blat\s*=\s*["']([^"']+)/.exec(m[1]) || [])[1]);
+      const lon = Number((/\blon\s*=\s*["']([^"']+)/.exec(m[1]) || [])[1]);
+      const at = Date.parse(xmlValue(m[2], 'time') || '');
+      if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || (lat === 0 && lon === 0)) continue;
+      if (Number.isFinite(at) && at >= Math.max(from, times[order[0]] - 600_000) && at <= Math.min(to, last + 600_000)) fixes.push([at, lat, lon]);
+    }
+    fixes.sort((a, b) => a[0] - b[0]);
+    let lastFix = -Infinity;
+    for (const [at, lat, lon] of fixes) {
+      if (at - lastFix < 1000) continue;
+      lastFix = at;
+      places.push([at, Math.round(lat * 1e6) / 1e6, Math.round(lon * 1e6) / 1e6]);
+    }
+    const meta = { kind: 'trp', name: file.name, packets: packets.length, runs, outside, phones: qualcomm.length };
+    if (device) meta.device = device;
+    if (firmware) meta.baseband = firmware;
+    if (zone) meta.zone = zone;
+    if (cut) meta.cut = true;
+    if (places.length) meta.places = places;
+    const head = new TextEncoder().encode(JSON.stringify(meta));
+    const size = new Uint8Array(4);
+    new DataView(size.buffer).setUint32(0, head.length, true);
+    const plain = new Blob([new TextEncoder().encode('EFIRADG1'), size, head, ...parts]);
+    return { body: await new Response(plain.stream().pipeThrough(new CompressionStream('gzip'))).blob(), device, phones: qualcomm.length };
+  }
+
   /**
    * A GPX track's fixes, [ms since 1970, lat, lon] in the order of the file: its track points with their times, as any
    * tracker app writes them. Route and way points are plans, not where the phone was: left out. An Error to show where
@@ -2283,6 +2592,8 @@
     if (sending) return;
     const iphones = files.filter(isSysdiagnose);
     const tracks = files.filter(isTrack);
+    const trp = files.some(isTrp);
+    if (trp && files.length > 1) return say('Drop a .trp by itself: its track is in it.', true);
     if (tracks.length && !iphones.length) return say('A .gpx track goes with an iPhone’s sysdiagnose: drop them together. A log from the app has its places already.', true);
     if (iphones.length && iphones.length + tracks.length < files.length) return say('Drop sysdiagnoses by themselves, with a .gpx track if you have one: a .mlog opens on its own.', true);
     if (!iphones.length && files.length > 1) return say('One .mlog at a time; several iPhone sysdiagnoses go together.', true);
@@ -2296,7 +2607,25 @@
     const sentName = iphones.length > 1 ? 'sysdiagnose ×' + iphones.length + ' (' + stamp(sorted[0]) + ' - ' + stamp(sorted[sorted.length - 1]) + ')'
       : iphone ? iphones[0].name : file.name;
     const total = iphones.reduce((sum, f) => sum + f.size, 0);
-    if (iphone) {
+    let phones = '';
+    if (trp) {
+      try {
+        say('Reading the .trp…');
+        bar(0);
+        const made = await trpTrace(file, (part) => bar(part));
+        body = made.body;
+        if (made.phones > 1) phones = 'This .trp has ' + made.phones + ' phones: the one with the most packets' + (made.device ? ' (' + made.device + ')' : '') + ' opens. ';
+      } catch (err) {
+        sending = false;
+        bar();
+        return say(err && err.message ? err.message : 'This .trp could not be read.', true);
+      }
+      if (body.size > MOST) {
+        sending = false;
+        bar();
+        return say('The modem’s packets of this .trp come to ' + Math.ceil(body.size / 1048576) + ' MB packed, more than the 64 MB the site takes.', true);
+      }
+    } else if (iphone) {
       try {
         say(tracks.length ? 'Reading the track…' : iphones.length > 1 ? 'Reading sysdiagnose 1 of ' + iphones.length + '…' : 'Reading the sysdiagnose…');
         bar(0);
@@ -2324,12 +2653,12 @@
       return say(reason(body.size > MOST ? 413 : 415), true);
     }
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', iphone ? '/api/mlog/iphone' : '/api/mlog/view');
+    xhr.open('POST', iphone || trp ? '/api/mlog/iphone' : '/api/mlog/view');
     xhr.setRequestHeader('X-Efira-Mlog', '1');
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.setRequestHeader('X-Efira-Name', encodeURIComponent(sentName));
     xhr.upload.onprogress = (e) => { if (e.lengthComputable) bar(e.loaded / e.total); };
-    xhr.upload.onload = () => { bar(null); say(iphone ? 'Making a log of it…' : 'Reading ' + file.name + '…'); };
+    xhr.upload.onload = () => { bar(null); say(iphone || trp ? phones + 'Making a log of it…' : 'Reading ' + file.name + '…'); };
     xhr.onload = () => {
       sending = false;
       const body = parse(xhr.responseText);
@@ -2345,6 +2674,7 @@
     xhr.onerror = () => { sending = false; bar(); say(reason(0), true); };
     bar(0);
     say(iphone ? 'Uploading the modem’s part (' + (body.size / 1048576).toFixed(1) + ' MB of ' + (total / 1048576).toFixed(0) + ' MB)…'
+      : trp ? phones + 'Uploading the modem’s packets (' + (body.size / 1048576).toFixed(1) + ' MB)…'
       : 'Uploading ' + file.name + (body !== file ? ' without its raw packets' : '') + '…');
     xhr.send(body);
   }
@@ -5142,6 +5472,11 @@
     return !!log && !log.android && /^iOS /.test(log.firmware || '');
   }
 
+  /** A log made of a .trp's modem packets (Iphone.java): no Android, no app and no iPhone wrote it. */
+  function isTrpLog() {
+    return !!log && !log.android && !log.app && !isIphoneLog() && !/^Apple /.test(log.device || '');
+  }
+
   function renderMoment(d) {
     lastMoment = d;
     markCarrying(d.dataSlot);
@@ -5154,6 +5489,7 @@
     // An iPhone's sysdiagnose made into a log (Iphone.java): no root — the modem's own trace where the reading has its
     // figures, else the QMI of the system log.
     if (d.source && isIphoneLog()) parts.push((d.sims || []).some((s) => s.diag) ? 'iPhone, the modem’s trace' : 'iPhone, the system log');
+    else if (d.source && isTrpLog()) parts.push('Qualcomm, the modem’s packets of a .trp');
     else if (d.source) parts.push({ QUALCOMM: 'Qualcomm (root)', SHANNON: 'Shannon (root)', MEDIATEK: 'MediaTek (root)', ANDROID: 'Android, no root', SHIZUKU: 'Android with Shizuku', SCRIPT: 'a script' }[d.source] || d.source);
     $('n-note').textContent = parts.join(' · ');
     $('n-note').classList.remove('err');
@@ -6209,6 +6545,11 @@
     return v == null ? null : minus(Number.isInteger(v) ? String(v) : v.toFixed(1));
   }
 
+  /** A window's mean of a whole quantity (resource blocks, MCS, CQI) as the app writes it: the nearest whole number. */
+  function whole(v) {
+    return v == null ? null : minus(String(Math.round(v)));
+  }
+
   function dbm(v) {
     return v == null ? null : minus(v + ' dBm');
   }
@@ -6364,16 +6705,13 @@
     const guti = sessions && sessions.guti;
     if (guti) out.push(card(facts('GUTI', guti.plmn.replace('-', ' ') + ' ' + guti.mmeGroup + ' ' + guti.mmeCode + ' H:' + guti.tmsi.toUpperCase())));
     const bearers = (sessions && sessions.bearers) || [];
-    if (!bearers.length) return out.concat(hint(NO_SESSIONS));
-    bearers.forEach((bearer, index) => {
-      out.push(card(
-        titleChip('Session #' + (index + 1), 'second'),
-        // A bearer the app knows of is one the network set up and has not taken down: active.
-        facts('Context', bearer.default ? 'Default' : 'Dedicated', 'QCI', bearer.qci, 'BearerID', String(bearer.identity), 'State', 'Active'),
-        bearer.default ? [facts('APN', bearer.apn), ambrBesideAddresses(bearer.ambrDown, bearer.ambrUp, bearer.ipv4, bearer.ipv6)] : facts('Linked bearer', bearer.linked != null ? String(bearer.linked) : null),
-      ));
-    });
-    return out;
+    return out.concat(sessionCards('eutra', bearers, (bearer) => bearer.identity, (bearer, index) => card(
+      titleChip('Session #' + (index + 1), 'second'),
+      // A bearer the app knows of is one the network set up and has not taken down: active. One known only from a
+      // modification (default null) leaves its kind, APN and addresses as dashes.
+      facts('Context', bearer.default == null ? null : bearer.default ? 'Default' : 'Dedicated', 'QCI', bearer.qci, 'BearerID', String(bearer.identity), 'State', 'Active'),
+      bearer.default !== false ? [facts('APN', bearer.apn), ambrBesideAddresses(bearer.ambrDown, bearer.ambrUp, bearer.ipv4, bearer.ipv6)] : facts('Linked bearer', bearer.linked != null ? String(bearer.linked) : null),
+    )));
   }
 
   function nrSessionsPage(sessions, ims) {
@@ -6382,18 +6720,76 @@
     const guti = sessions && sessions.nrGuti;
     if (guti) out.push(card(facts('5G-GUTI', guti.mcc + ' ' + guti.mnc + ' ' + guti.amf + ' ' + guti.tmsiHex)));
     const list = (sessions && sessions.pduSessions) || [];
-    if (!list.length) return out.concat(hint(NO_SESSIONS));
-    list.forEach((session, index) => {
-      out.push(card(
-        titleChip('Session #' + (index + 1), 'second'),
-        // Every session has its default QoS flow, the one these numbers are of; one the app knows of is up.
-        facts('Context', 'Default', '5QI', session.fiveQi != null ? String(session.fiveQi) : null, 'Sess. ID', String(session.identity), 'Sess. State', 'Active'),
-        // Less height than one under the other: the DNN and the slice a pair in the middle, the rates beside the addresses.
-        middlePair('DNN', session.dnn, 'Slice (SD/SST)', session.sst != null ? (session.sd || DASH) + ' / ' + session.sst : null),
-        ambrBesideAddresses(session.ambrDown, session.ambrUp, session.ipv4, session.ipv6),
-      ));
+    return out.concat(sessionCards('sa', list, (session) => session.identity, (session, index) => card(
+      titleChip('Session #' + (index + 1), 'second'),
+      // Every session has its default QoS flow, the one these numbers are of; one the app knows of is up.
+      facts('Context', 'Default', '5QI', session.fiveQi != null ? String(session.fiveQi) : null, 'Sess. ID', String(session.identity), 'Sess. State', 'Active'),
+      // Less height than one under the other: the DNN and the slice a pair in the middle, the rates beside the addresses.
+      middlePair('DNN', session.dnn, 'Slice (SD/SST)', session.sst != null ? (session.sd || DASH) + ' / ' + session.sst : null),
+      ambrBesideAddresses(session.ambrDown, session.ambrUp, session.ipv4, session.ipv6),
+    )));
+  }
+
+  // Session cards coming and going (the app's SessionsShape: in 200 ms after 70, out in 120, the height following);
+  // values of the same sessions change in place, and the hint of none comes and goes as a card would. The page is drawn
+  // anew on every reading, so a card still moving is drawn on from where it was (a negative delay). Kept by page and
+  // SIM; the first drawing of a page moves nothing.
+  const SESSION_IN_MS = 200;
+  const SESSION_IN_DELAY_MS = 70;
+  const SESSION_OUT_MS = 120;
+  const sessionsDrawn = new Map();
+
+  /**
+   * [items]' cards by [draw] (item, index), keyed by [idOf], or the hint of none — new ones growing in, gone ones still
+   * going in their place — in a list of their own: the page's grid gap could not shrink with a card, a margin can.
+   */
+  function sessionCards(page, items, idOf, draw) {
+    const now = performance.now();
+    const key = page + dataSim;
+    const last = sessionsDrawn.get(key);
+    // The hint stands for an item of its own: null, under the id ''.
+    const shown = items.length ? items : [null];
+    const ids = shown.map((item) => (item == null ? '' : idOf(item)));
+    const drawOne = (item, index) => (item == null ? hint(NO_SESSIONS) : draw(item, index));
+    const state = { ids, items: new Map(shown.map((item, index) => [ids[index], item])), came: new Map(), went: [] };
+    const out = shown.map((item, index) => {
+      const id = ids[index];
+      const since = !last ? null : last.came.has(id) ? last.came.get(id) : last.items.has(id) ? null : now;
+      const box = drawOne(item, index);
+      if (since == null || now - since >= SESSION_IN_DELAY_MS + SESSION_IN_MS) return box;
+      state.came.set(id, since);
+      return movingCard('pc-come', box, now - since);
     });
-    return out;
+    if (last) {
+      const going = last.went.filter((gone) => now - gone.since < SESSION_OUT_MS && !state.items.has(gone.id));
+      last.ids.forEach((id, index) => {
+        if (!state.items.has(id)) going.push({ id, index, item: last.items.get(id), since: now });
+      });
+      for (const gone of going) {
+        state.went.push(gone);
+        out.splice(Math.min(gone.index, out.length), 0, movingCard('pc-go', drawOne(gone.item, gone.index), now - gone.since));
+      }
+    }
+    sessionsDrawn.set(key, state);
+    const list = el('div', 'pc-list');
+    list.append(...out);
+    return list;
+  }
+
+  function movingCard(kind, card, elapsed) {
+    const box = el('div', kind);
+    box.style.animationDelay = -elapsed + 'ms';
+    // The card's fade waits; its padding goes with the height.
+    card.style.animationDelay = kind === 'pc-come' ? SESSION_IN_DELAY_MS - elapsed + 'ms, ' + -elapsed + 'ms' : -elapsed + 'ms';
+    if (kind === 'pc-go') {
+      box.setAttribute('aria-hidden', 'true');
+      // Gone once it has gone: a paused page keeps no hidden copy.
+      box.addEventListener('animationend', (event) => {
+        if (event.target === box) box.remove();
+      });
+    }
+    box.append(card);
+    return box;
   }
 
   const MAIN_USES = ['default', 'ims', 'emergency', 'mms', 'supl', 'dun', 'xcap', 'fota', 'cbs', 'ia'];
@@ -6833,7 +7229,8 @@
       upperRow ? 'UpperLayer Ind.' : null, upperLayer != null ? (upperLayer ? 'True' : 'False') : null,
     )];
     const bearers = (sessions && sessions.bearers) || [];
-    const main = bearers.find((b) => b.default);
+    // A default bearer, else one known only from a modification that gave its connection's APN-AMBR.
+    const main = bearers.find((b) => b.default === true) || bearers.find((b) => b.default == null && (b.ambrDown != null || b.ambrUp != null));
     if (main) parts.push(facts('APN', main.apn), ambrLines(main.ambrDown, main.ambrUp));
     parts.push(proxyFacts([...new Set(bearers.flatMap((b) => b.pcscf || []))]));
     return parts;
@@ -7126,10 +7523,10 @@
     return meter(text, legendColor(key, v, dataSim), legendRatio(key, v, dataSim));
   }
 
-  /** An amount's bar from 0 to [top]: blue, or [color]. */
+  /** An amount's bar from 0 to [top]: blue, or [color]; without a [text], the value as a whole number. */
   function amountBar(v, top, text, color) {
     if (v == null) return meter(null);
-    return meter(text !== undefined ? text : trim(v), color || AMOUNT_BLUE, Math.max(0.06, Math.min(1, v / top)));
+    return meter(text !== undefined ? text : whole(v), color || AMOUNT_BLUE, Math.max(0.06, Math.min(1, v / top)));
   }
 
   /** The power headroom as the app's HeadroomBar: by the NR_HEADROOM legend. */
@@ -7369,14 +7766,14 @@
     }
     if (looks.ca === 'cards') {
       return list.map((c) => {
-        const mcs = c.cwMcs && c.cwMcs.some((v) => v != null) ? c.cwMcs.filter((v) => v != null).map(trim).join(' / ') : c.mcs != null ? trim(c.mcs) : null;
-        const cqi = [c.cqi0, c.cqi1].filter((v) => v != null).map(trim).join(' / ') || DASH;
+        const mcs = c.cwMcs && c.cwMcs.some((v) => v != null) ? c.cwMcs.filter((v) => v != null).map(whole).join(' / ') : c.mcs != null ? whole(c.mcs) : null;
+        const cqi = [c.cqi0, c.cqi1].filter((v) => v != null).map(whole).join(' / ') || DASH;
         return carrierCard(c.slot === 0 ? 'PCC' : 'SCC ' + c.slot, ink(c),
           [c.band != null ? 'B' + c.band : null, c.earfcn != null ? c.earfcn + ' / ' + (c.pci ?? DASH) : null, c.bandwidthMhz != null ? trim(c.bandwidthMhz) + ' MHz' : null].filter(Boolean).join('  ·  '),
           thput(c) != null ? thput(c) + ' Mbps' : null,
           [
             [levelBar('RSRP', c.rsrp, 'RSRP ' + (level(c.rsrp) ?? DASH)), levelBar('SINR', c.sinr, 'SINR ' + (level(c.sinr) ?? DASH)), levelBar('BLER', c.bler, 'BLER ' + (c.bler != null ? trim(c.bler) + ' %' : DASH))],
-            [amountBar(c.rbs, 100, 'RB ' + (c.rbs != null ? trim(c.rbs) : DASH)), amountBar(c.mcs, 31, 'MCS ' + (mcs ?? DASH)), amountBar(c.cqi0, 31, 'CQI ' + cqi, CQI_AMBER)],
+            [amountBar(c.rbs, 100, 'RB ' + (c.rbs != null ? whole(c.rbs) : DASH)), amountBar(c.mcs, 31, 'MCS ' + (mcs ?? DASH)), amountBar(c.cqi0, 31, 'CQI ' + cqi, CQI_AMBER)],
           ],
           [antennaPair(c) || '– x –', c.transmissionMode != null ? 'TM' + c.transmissionMode : null, c.rank != null ? 'Rank ' + c.rank : null, codewordModulation(c, ' / ')]);
       });
@@ -7945,7 +8342,7 @@
           mac(x) != null ? mac(x) + ' Mbps' : null,
           [
             [levelBar('RSRP', x.c.rsrp, 'RSRP ' + (level(x.c.rsrp) ?? DASH), 'NR'), levelBar('SINR', x.c.sinr, 'SINR ' + (level(x.c.sinr) ?? DASH), 'NR'), levelBar('BLER', x.c.bler, 'BLER ' + (x.c.bler != null ? trim(x.c.bler) + ' %' : DASH), 'NR')],
-            [amountBar(x.c.rbs, 273, 'RB ' + (x.c.rbs != null ? trim(x.c.rbs) : DASH)), amountBar(x.c.mcs, 31, 'MCS ' + (x.c.mcs != null ? trim(x.c.mcs) : DASH)), amountBar(x.c.cqi, 31, 'CQI ' + (x.c.cqi ?? DASH), CQI_AMBER)],
+            [amountBar(x.c.rbs, 273, 'RB ' + (x.c.rbs != null ? whole(x.c.rbs) : DASH)), amountBar(x.c.mcs, 31, 'MCS ' + (x.c.mcs != null ? whole(x.c.mcs) : DASH)), amountBar(x.c.cqi, 31, 'CQI ' + (x.c.cqi ?? DASH), CQI_AMBER)],
             [levelBar('RSRP', x.csiRsrp, 'CSI-RSRP ' + (level(x.csiRsrp) ?? DASH), 'NR'), levelBar('SINR', x.c.csiSinr, 'CSI-SINR ' + (level(x.c.csiSinr) ?? DASH), 'NR')],
           ],
           [x.c.scsKhz != null ? x.c.scsKhz + ' kHz' : null, ports(x.c) ? 'MIMO ' + ports(x.c) : null, x.c.ri != null ? 'Rank ' + x.c.ri : null, x.c.layers != null ? trim(x.c.layers) + ' L' : null, x.c.modulation,

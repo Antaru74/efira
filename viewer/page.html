@@ -682,6 +682,24 @@ table.cells:has(tr.sv) :is(td, th):first-child { padding-left: 6px; }
 .pg-hint.bad { color: var(--bad); }
 .pc { border: 1px solid var(--line); border-radius: 14px; padding: 6px 0; min-width: 0; background: color-mix(in srgb, var(--paper-2) 45%, transparent); }
 .pc-t { display: flex; justify-content: center; padding: 6px 12px 2px; }
+/* Session cards and the hint of none (view.js sessionCards): spaced by their own margin, as the page's gap, so that one
+   coming or going takes its height and its space from or to nothing; a card's padding and rim go too, or 14 px stay. */
+.pc-list { margin-top: -10px; }
+.pc-list > * { margin-top: 10px; }
+.pc-list .pg-hint { margin-top: 0; padding-top: 2px; }
+.pc-list > .pg-hint { margin-top: 10px; }
+.pc-come, .pc-go { display: grid; grid-template-rows: 1fr; overflow: hidden; }
+.pc-come > *, .pc-go > * { min-height: 0; }
+.pc-come { animation: pc-come 200ms cubic-bezier(.2, 0, 0, 1) both; }
+.pc-come > * { animation: pc-fade-in 200ms ease-out both, pc-unflat 200ms cubic-bezier(.2, 0, 0, 1) both; }
+.pc-go { animation: pc-go 120ms ease-in both; pointer-events: none; }
+.pc-go > * { animation: pc-flat 120ms ease-in both; }
+@keyframes pc-come { from { grid-template-rows: 0fr; margin-top: 0; } }
+@keyframes pc-fade-in { from { opacity: 0; } }
+@keyframes pc-go { to { grid-template-rows: 0fr; margin-top: 0; opacity: 0; } }
+@keyframes pc-flat { to { padding-top: 0; padding-bottom: 0; border-top-width: 0; border-bottom-width: 0; } }
+@keyframes pc-unflat { from { padding-top: 0; padding-bottom: 0; border-top-width: 0; border-bottom-width: 0; } }
+@media (prefers-reduced-motion: reduce) { .pc-come, .pc-come > * { animation: none; } .pc-go { display: none; } }
 .chip2 { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; white-space: nowrap;
   color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .chip2.second { color: var(--second); background: color-mix(in srgb, var(--second) 14%, transparent); }
@@ -1223,11 +1241,11 @@ body.swiping, body.swiping * { user-select: none; -webkit-user-select: none; cur
 <noscript><p class="lede">The log needs JavaScript.</p></noscript>
 <section class="gate" id="gate">
 <label class="drop" id="drop">
-<input type="file" id="pick" multiple accept=".mlog,.tgz,.gz,.gpx,application/octet-stream,application/gzip,application/gpx+xml">
+<input type="file" id="pick" multiple accept=".mlog,.tgz,.gz,.gpx,.trp,application/octet-stream,application/gzip,application/gpx+xml">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5"/><path d="M4 14.5V18a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3.5"/></svg>
 <b>Drop a .mlog file here</b>
 <span>or <u>choose a file</u></span>
-<small>An iPhone’s sysdiagnose (.tar.gz) opens too. Add a .gpx track to see it on the map.</small>
+<small>An iPhone’s sysdiagnose (.tar.gz) opens too, with a .gpx track for the map; so does a drive-test log (.trp) of a Qualcomm phone.</small>
 </label>
 <div class="sent" id="sent">
 <button type="button" class="sent-more" id="sent-more" aria-expanded="false" aria-controls="sent-body">What is uploaded<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6.5 9.5 5.5 5.5 5.5-5.5"/></svg></button>
@@ -1236,6 +1254,7 @@ body.swiping, body.swiping * { user-select: none; -webkit-user-select: none; cur
 <dt>A log from the app</dt><dd>All of it except the raw packets: those are removed on your device.</dd>
 <dt>An iPhone’s sysdiagnose</dt><dd>The modem’s trace, the modem’s network messages from the system log (cells, levels, registration) and the calls’ signalling with their codec (SIP, phone numbers included, as in a log from the app). SMS, the SIM and the rest of the archive stay on your device.</dd>
 <dt>A .gpx track</dt><dd>Its points within the log’s time.</dd>
+<dt>A .trp</dt><dd>The modem’s packets from its Qualcomm channel, the phone’s model, the drive’s track and the time zone. The values decoded on the phone, its serial number and phone numbers and the rest of the file stay on your device.</dd>
 </dl>
 <p>Up to 64 MB can be uploaded; the file itself may be bigger. Nothing is kept: the log is dropped after 5 minutes without use.</p>
 <p>A sysdiagnose needs Apple’s Baseband logging profile on the iPhone. Several dropped together open as one log.</p>
@@ -1394,5 +1413,5 @@ body.swiping, body.swiping * { user-select: none; -webkit-user-select: none; cur
 <div class="news-body" id="news-body"></div>
 </div>
 </div>
-<script src="/mlog/view-59.js"></script>
+<script src="/mlog/view-60.js"></script>
 </body></html>

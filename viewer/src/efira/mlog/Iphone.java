@@ -41,6 +41,11 @@ import org.json.JSONObject;
  * the modem's radio type and firmware (the trace's trace.info), the archive's UTC offset. And where the phone was, when
  * a GPX track came with the archives: {@code "places": [[ms, lat, lon], …]}, the track's fixes over the log's time only
  * (the page leaves the rest of the track in the browser), a line {@code P <ms> <lat> <lon>} each for {@link IphoneTrace}.
+ *
+ * <p>A drive-test log (.trp) of a Qualcomm phone comes the same way ({@code trpTrace} in view.js): its modem's DIAG
+ * packets with the file's own time in each log's header, {@code [0xED]} before a pause over 5 minutes, and a meta of
+ * {@code "kind": "trp"}, the phone's maker and model as the file names it, its modem firmware, the UTC offset and the
+ * drive's track.
  */
 public final class Iphone {
     static final byte[] MAGIC = "EFIRADG1".getBytes(StandardCharsets.US_ASCII);
@@ -185,7 +190,7 @@ public final class Iphone {
                 if (at > 0 && (first == 0 || at < first)) first = at;
             }
             if (first == 0) {
-                fail(said, "the sysdiagnose has no reading of the modem in it");
+                fail(said, (trp(meta) ? "the .trp" : "the sysdiagnose") + " has no reading of the modem in it");
                 return;
             }
             MessageDecoder decoder = new MessageDecoder(Worker::asset);
@@ -241,25 +246,41 @@ public final class Iphone {
         }
     }
 
-    /** What the log says of itself: the iPhone, its modem and iOS, the archive's time zone; written by no app. */
+    /** A drive-test log's modem packets (view.js trpTrace), not an iPhone's trace. */
+    static boolean trp(JSONObject meta) {
+        return "trp".equals(meta.optString("kind"));
+    }
+
+    /**
+     * What the log says of itself: the iPhone, its modem and iOS, the archive's time zone; written by no app. Of a .trp:
+     * the phone as the file names it, its modem firmware, its time zone (no iOS, no Android version).
+     */
     static LogMeta logMeta(JSONObject meta, long first) {
+        if (trp(meta)) {
+            String device = text(meta, "device", 48);
+            return new LogMeta(first, "", device == null ? "Qualcomm phone" : device, 0, zone(meta), null, "Qualcomm",
+                    text(meta, "baseband", 64), null, null, Map.of(), false);
+        }
         String product = text(meta, "product", 24);
         String device = product == null || !MODEL.matcher(product).matches() ? "Apple iPhone" : "Apple " + MODELS.getOrDefault(product, product);
         String radio = text(meta, "radio", 16);
         String ios = text(meta, "ios", 16);
         String build = text(meta, "build", 16);
         String firmware = ios == null ? null : "iOS " + ios + (build == null ? "" : " (" + build + ")");
-        String zone = "UTC";
-        Matcher offset = OFFSET.matcher(meta.optString("zone"));
-        if (offset.matches()) zone = "GMT" + offset.group(1) + offset.group(2) + ":" + offset.group(3);
-        return new LogMeta(first, "", device, 0, zone, null, radio == null ? "Qualcomm" : "Qualcomm (" + radio + ")",
+        return new LogMeta(first, "", device, 0, zone(meta), null, radio == null ? "Qualcomm" : "Qualcomm (" + radio + ")",
                 text(meta, "baseband", 32), firmware, null, Map.of(), false);
     }
 
-    /** A short value of the meta, letters, digits and dots only; null otherwise. */
+    /** The meta's UTC offset ("+0100") as the log's time zone ("GMT+01:00"); UTC without one. */
+    private static String zone(JSONObject meta) {
+        Matcher offset = OFFSET.matcher(meta.optString("zone"));
+        return offset.matches() ? "GMT" + offset.group(1) + offset.group(2) + ":" + offset.group(3) : "UTC";
+    }
+
+    /** A short value of the meta: letters, digits, spaces and . , _ - ( ) + / only, trimmed; null otherwise. */
     private static String text(JSONObject meta, String key, int most) {
-        String value = meta.optString(key, "");
-        if (value.isEmpty() || value.length() > most || !value.matches("[A-Za-z0-9.,_ -]+")) return null;
+        String value = meta.optString(key, "").trim();
+        if (value.isEmpty() || value.length() > most || !value.matches("[A-Za-z0-9.,_ ()+/-]+")) return null;
         return value;
     }
 }
