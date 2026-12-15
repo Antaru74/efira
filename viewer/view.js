@@ -33,6 +33,9 @@
   let hasReadings = false;
   // Walks on floor plans (the app's Indoor) in the log: its «Indoor» tab.
   let hasIndoor = false;
+  // A log was shown in this page: another one opens on the page loaded again (handOff), not in it.
+  let entered = false;
+  const gateTitle = document.title;
 
   const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -82,8 +85,14 @@
   // Each change worth knowing of gets a version and its lines here. The pill in the window (and the link under the
   // page before a log) opens the list; a browser that had seen an older version gets a dot on the pill until the list
   // is opened. Nothing opens by itself.
-  const VIEWER = '0.3-alpha';
+  const VIEWER = '0.4-alpha';
   const NEWS = [
+    ['0.4-alpha', '15 Dec 2026', [
+      'Close a log and open another: ✕ by its name (⋯ → Close log on a phone), or drop a file on the open log.',
+      '.trp with several phones: choose which to open. More of the modem’s messages are read, at the modem’s own time.',
+      'Calls on Pixel and Galaxy with Exynos: the codec with its rate («AMR-WB/12.65 kbps»); Payload and Throughput without the RTP header.',
+      'Track CSV as the app’s: a row for every reading of each SIM, with the speed, the cell’s full ID, PCI, channel and band.',
+    ]],
     ['0.3-alpha', '14 Dec 2026', [
       'Opens .trp drive-test logs from Qualcomm phones.',
       'Signalling: SMS shows its text, sender and time; SMS over IMS is no longer garbled.',
@@ -1373,7 +1382,7 @@
     if (again) {
       const button = el('button', 'again', again);
       button.type = 'button';
-      button.addEventListener('click', () => location.reload());
+      button.addEventListener('click', () => quietly(() => location.reload()));
       state.append(button);
     }
   }
@@ -1406,11 +1415,13 @@
   });
   for (const target of [drop, document.body]) {
     target.addEventListener('dragover', (e) => {
+      if (logShown()) return overLog(e);
       if (MODE !== 'open' || log) return;
       e.preventDefault();
       drop.classList.add('over');
     });
     target.addEventListener('drop', (e) => {
+      if (logShown()) return dropOnLog(e);
       if (MODE !== 'open' || log) return;
       e.preventDefault();
       drop.classList.remove('over');
@@ -1597,28 +1608,18 @@
   }
 
   /**
-   * What the page sends of a .trp, a drive-test log of a phone: the DIAG packets of its Qualcomm modem, as an iPhone's
-   * trace goes (Iphone.java on the service makes a log of them). The package (ZIP, ZIP64 for big ones):
-   * trp/content.xml (start and stop of the recording, UTC offset), trp/systeminformation.xml (the phone, or the PC where
-   * a PC recorded), trp/positions/wptrack.xml (GPX of the drive), and per device trp/providers/spN/ with
-   * serviceprovider.xml (its model and modem firmware; also its IMEI, IMSI and number, never read) and channels/chM/: the channel whose
-   * serviceproviderchannel.xml says category AirInterface, producer QualcommGenericFrame, has the modem's packets in
-   * channel.log — 8 bytes, then one zlib stream of records [u64 .NET DateTime.ToBinary: low 62 bits ticks of 100 ns
-   * since 0001-01-01 UTC][u16][u64 message type][u16 length L][L bytes: 10 of the recorder's own, then the DIAG packet
-   * as the modem sent it, no HDLC]. Packets that open otherwise are the recorder's own (the phone's name and such).
-   * Each log gets the record's time in its header (the modem's clock in these files is often minutes off, sometimes
-   * decades); in time order (records come a little out of it now and then); only the recording ± 60 s (a phone's
-   * recorder saves what the modem had buffered an hour before its start too); a record [0xED] before a pause over 5 min
-   * (efira-qdss does not follow its clock past a jump over 10). A file copied while it was written ends mid-stream: what
-   * came before is kept. Of several phones, the one with the most packets.
-   * Out: "EFIRADG1" [u32 meta length][meta JSON], then [u32 length][packet]…, gzipped; or an Error to show.
+   * The phones of a .trp whose modem's packets can be read: per device trp/providers/spN/, the channel (channels/chM/)
+   * whose serviceproviderchannel.xml says category AirInterface, producer QualcommGenericFrame, and has a channel.log.
+   * Each with its label in the recording (Label: «EQ1»), model (ManufacturerModelName) and modem firmware (AndroidCp,
+   * one per SIM, else Revision); the device's IMEI, IMSI, serial and numbers beside them are never read. An Error to show
+   * where there is none.
    */
-  async function trpTrace(file, told) {
+  async function trpPhones(file) {
     const entries = await zipEntries(file);
     const channels = [...entries.keys()]
       .filter((n) => /^trp\/providers\/[^/]+\/channels\/[^/]+\/serviceproviderchannel\.xml$/i.test(n))
       .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
-    const qualcomm = [];
+    const phones = [];
     let otherModem = false;
     for (const name of channels) {
       const xml = await zipText(file, entries, name);
@@ -1627,33 +1628,55 @@
       if (!entries.has(log)) continue;
       const producer = trpProperty(xml, 'ProducerIdentity');
       if (producer && producer !== 'QualcommGenericFrame') { otherModem = true; continue; }
-      qualcomm.push({ provider: name.split('/')[2], log, packed: entries.get(log).packed });
+      const provider = name.split('/')[2];
+      const about = await zipText(file, entries, 'trp/providers/' + provider + '/serviceprovider.xml');
+      phones.push({ provider, log, packed: entries.get(log).packed, label: trpProperty(about, 'Label'),
+        model: trpProperty(about, 'ManufacturerModelName'), modem: trpProperty(about, 'AndroidCp') || trpProperty(about, 'Revision') });
     }
-    if (!qualcomm.length) {
+    if (!phones.length) {
       throw new Error(otherModem ? 'The phone of this .trp does not have a Qualcomm modem: only Qualcomm phones’ modem packets are read.'
         : 'This .trp has no raw modem packets, only values decoded on the phone: the site reads the modem’s own packets of a Qualcomm phone.');
     }
-    const channel = qualcomm.reduce((best, c) => (c.packed > best.packed ? c : best));
+    return { entries, phones };
+  }
+
+  /**
+   * What the page sends of a .trp, a drive-test log, for one of its phones ([trpPhones]): the DIAG packets of its
+   * Qualcomm modem, as an iPhone's trace goes (Iphone.java on the service makes a log of them). The package (ZIP, ZIP64
+   * for big ones): trp/content.xml (start and stop of the recording, UTC offset), trp/positions/wptrack.xml (GPX of the
+   * drive), the phone's channel.log — 8 bytes, then one zlib stream (not closed: it ends without its last block) of
+   * records [u64 .NET DateTime.ToBinary: low 62 bits ticks of 100 ns since 0001-01-01 UTC, when it reached the
+   * recorder][u16][u64 message type][u16 length L][L bytes: 0, the way (1 sent to the modem, 2 from it, 3 the recorder's
+   * own), the DIAG packet as it went, no HDLC]. Taken: what came from the modem, logs (0x10, also behind the multi-SIM
+   * header 0x98, so each keeps its SIM) and events. Time: the modem's own clock, which keeps the logs' order to the
+   * millisecond; the records' times come up to a second later, and in bursts. Where the modem's clock is off the
+   * recorder's by more than a minute (an unset clock), its logs are moved by that offset; a log that strays more than
+   * 10 min from it gets the record's time. In time order; only the recording ± 60 s (a phone may save what the modem
+   * had buffered long before its start); a record [0xED] before a pause over 5 min (efira-qdss does not follow its clock
+   * past a jump over 10). A file copied while it was written ends mid-stream: what came before is kept.
+   * Out: "EFIRADG1" [u32 meta length][meta JSON], then [u32 length][packet]…, gzipped; or an Error to show.
+   */
+  async function trpTrace(file, told, listed, phone) {
+    const { entries, phones } = listed;
     const content = await zipText(file, entries, 'trp/content.xml');
     const started = Date.parse(xmlValue(xmlBlock(content, 'StartTime'), 'Time') || '');
     const stopped = Date.parse(xmlValue(xmlBlock(content, 'StopTime'), 'Time') || '');
     const from = Number.isFinite(started) ? started - 60_000 : -Infinity;
     const to = Number.isFinite(stopped) ? stopped + 60_000 : Infinity;
-    // The phone: the model of the device whose channel is read; without it, the system's maker and model where that
-    // system is the phone (the file describes the PC where a Windows PC recorded). Its modem firmware: Revision.
-    const provider = await zipText(file, entries, 'trp/providers/' + channel.provider + '/serviceprovider.xml');
-    let device = trpProperty(provider, 'ManufacturerModelName');
+    // The phone: its model, with its label where the file has several; without a model, the system's maker and model
+    // where that system is the phone (the file describes the PC where a Windows PC recorded).
+    let device = phone.model;
     if (!device) {
       const system = await zipText(file, entries, 'trp/systeminformation.xml');
       if (!/Windows/i.test(xmlValue(system, 'Caption') || '')) device = [xmlValue(system, 'Manufacturer'), xmlValue(system, 'Model')].filter(Boolean).join(' ') || null;
     }
-    const firmware = trpProperty(provider, 'Revision');
+    if (phones.length > 1 && phone.label) device = (device || 'Phone') + ' (' + phone.label + ')';
     const offset = parseInt(xmlValue(xmlBlock(content, 'StartTime'), 'UtcOffset'), 10);
     const zone = Number.isFinite(offset) && Math.abs(offset) < 24 * 60
       ? (offset < 0 ? '-' : '+') + String(Math.floor(Math.abs(offset) / 60)).padStart(2, '0') + String(Math.abs(offset) % 60).padStart(2, '0') : null;
 
     // channel.log: its 8 bytes, then the zlib stream, read as it unpacks.
-    const entry = entries.get(channel.log);
+    const entry = entries.get(phone.log);
     let read = 0;
     const counted = new TransformStream({ transform(chunk, ctl) { read += chunk.length; told(entry.packed ? read / entry.packed : 0); ctl.enqueue(chunk); } });
     let skip = 8;
@@ -1671,7 +1694,8 @@
       },
     });
     const reader = (await zipStream(file, entry, counted)).pipeThrough(headless).pipeThrough(new DecompressionStream('deflate')).getReader();
-    const times = [];
+    const arrived = [];   // when each packet reached the recorder, ms since 1970
+    const clocks = [];    // the modem's time in a log's header, ms since 1970; NaN for an event
     const packets = [];
     let outside = 0;
     let cut = false;
@@ -1694,21 +1718,21 @@
       while (p + 20 <= buf.length) {
         const length = dv.getUint16(p + 18, true);
         if (p + 20 + length > buf.length) break;
-        const first = buf[p + 30];
-        if (length > 10 && (first === 0x10 || first === 0x60 || first === 0x98)) {
+        const first = buf[p + 22];
+        if (length > 2 && buf[p + 20] === 0 && buf[p + 21] === 2 && (first === 0x10 || first === 0x60 || first === 0x98)) {
           const ms = ((dv.getUint32(p + 4, true) & 0x3FFFFFFF) * 4294967296 + dv.getUint32(p, true)) / 10000 - 62135596800000;
           if (ms < from || ms > to) outside++;
           else {
-            const packet = buf.slice(p + 30, p + 20 + length);
+            const packet = buf.slice(p + 22, p + 20 + length);
             const at = diagLogAt(packet);
-            // The log's time: 1.25 ms units since 6 Jan 1980 in the upper 48 bits of a u64.
-            if (at >= 0 && packet.length >= at + 16 && ms > 1262304000000 && ms < 2366841600000) {
-              const units = Math.round((ms - 315964800000) / 1.25);
+            let clock = NaN;
+            if (at >= 0 && packet.length >= at + 16) {
               const head = new DataView(packet.buffer);
-              head.setUint32(at + 8, (units % 65536) * 65536, true);
-              head.setUint32(at + 12, Math.floor(units / 65536), true);
+              // 1.25 ms units since 6 Jan 1980 in the upper 48 bits of a u64.
+              clock = (head.getUint32(at + 12, true) * 65536 + (head.getUint32(at + 8, true) >>> 16)) * 1.25 + 315964800000;
             }
-            times.push(ms);
+            arrived.push(ms);
+            clocks.push(clock);
             packets.push(packet);
           }
         }
@@ -1717,8 +1741,31 @@
       left = buf.slice(p);
     }
     if (!packets.length) {
-      throw new Error(cut && !times.length ? 'The modem channel of this .trp could not be unpacked.'
-        : 'The modem channel of this .trp has no packets of the recording’s time.');
+      throw new Error(cut && !outside ? 'The modem channel of this .trp could not be unpacked.'
+        : 'The modem channel of this .trp has no packets from the modem of the recording’s time.');
+    }
+    // How far the modem's clock is from the recorder's: the median over the logs (a second or so behind, the time the
+    // packets took to arrive, where the clock is set).
+    const offsets = new Float64Array(clocks.length);
+    let n = 0;
+    for (let i = 0; i < clocks.length; i++) if (Number.isFinite(clocks[i])) offsets[n++] = clocks[i] - arrived[i];
+    const median = n ? offsets.subarray(0, n).sort()[n >> 1] : 0;
+    const unset = Math.abs(median) > 60_000;
+    const times = new Float64Array(packets.length);
+    let moved = 0;
+    for (let i = 0; i < packets.length; i++) {
+      const clock = clocks[i];
+      if (Number.isFinite(clock) && Math.abs(clock - arrived[i] - median) < 600_000) times[i] = unset ? clock - median : clock;
+      else times[i] = arrived[i] + (unset ? 0 : median);
+      if (!Number.isFinite(clock) || times[i] === clock) continue;
+      // The log's header gets the time it is given here, its 16 lowest bits kept.
+      const at = diagLogAt(packets[i]);
+      const head = new DataView(packets[i].buffer);
+      const units = Math.round((times[i] - 315964800000) / 1.25);
+      if (units < 0) continue;
+      head.setUint32(at + 8, (units % 65536) * 65536 + (head.getUint32(at + 8, true) & 0xFFFF), true);
+      head.setUint32(at + 12, Math.floor(units / 65536), true);
+      moved++;
     }
     const order = packets.map((_, i) => i).sort((a, b) => times[a] - times[b] || a - b);
     const parts = [];
@@ -1753,9 +1800,9 @@
       lastFix = at;
       places.push([at, Math.round(lat * 1e6) / 1e6, Math.round(lon * 1e6) / 1e6]);
     }
-    const meta = { kind: 'trp', name: file.name, packets: packets.length, runs, outside, phones: qualcomm.length };
+    const meta = { kind: 'trp', name: file.name, packets: packets.length, runs, outside, phones: phones.length, clock: Math.round(median), moved };
     if (device) meta.device = device;
-    if (firmware) meta.baseband = firmware;
+    if (phone.modem) meta.baseband = phone.modem;
     if (zone) meta.zone = zone;
     if (cut) meta.cut = true;
     if (places.length) meta.places = places;
@@ -1763,7 +1810,7 @@
     const size = new Uint8Array(4);
     new DataView(size.buffer).setUint32(0, head.length, true);
     const plain = new Blob([new TextEncoder().encode('EFIRADG1'), size, head, ...parts]);
-    return { body: await new Response(plain.stream().pipeThrough(new CompressionStream('gzip'))).blob(), device, phones: qualcomm.length };
+    return { body: await new Response(plain.stream().pipeThrough(new CompressionStream('gzip'))).blob(), device };
   }
 
   /**
@@ -2588,6 +2635,20 @@
     return Number(ns / 1000000n);
   }
 
+  /** Which phone of a .trp to open, when it has several: a button each after the status line; the one pressed. */
+  function pickPhone(phones) {
+    return new Promise((resolve) => {
+      say('This .trp has ' + phones.length + ' phones. Which to open:');
+      phones.forEach((phone, i) => {
+        const button = el('button', 'pick', [phone.label, phone.model].filter(Boolean).join(' · ') || 'Phone ' + (i + 1));
+        button.type = 'button';
+        button.style.animationDelay = i * 50 + 'ms';
+        button.addEventListener('click', () => resolve(phone));
+        state.append(button);
+      });
+    });
+  }
+
   async function send(files) {
     if (sending) return;
     const iphones = files.filter(isSysdiagnose);
@@ -2607,14 +2668,20 @@
     const sentName = iphones.length > 1 ? 'sysdiagnose ×' + iphones.length + ' (' + stamp(sorted[0]) + ' - ' + stamp(sorted[sorted.length - 1]) + ')'
       : iphone ? iphones[0].name : file.name;
     const total = iphones.reduce((sum, f) => sum + f.size, 0);
-    let phones = '';
     if (trp) {
       try {
         say('Reading the .trp…');
+        const listed = await trpPhones(file);
+        let phone = listed.phones[0];
+        if (listed.phones.length > 1) {
+          // Another file dropped meanwhile takes the buttons away: this one then never goes on.
+          sending = false;
+          phone = await pickPhone(listed.phones);
+          sending = true;
+          say('Reading the .trp…');
+        }
         bar(0);
-        const made = await trpTrace(file, (part) => bar(part));
-        body = made.body;
-        if (made.phones > 1) phones = 'This .trp has ' + made.phones + ' phones: the one with the most packets' + (made.device ? ' (' + made.device + ')' : '') + ' opens. ';
+        body = (await trpTrace(file, (part) => bar(part), listed, phone)).body;
       } catch (err) {
         sending = false;
         bar();
@@ -2658,14 +2725,15 @@
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.setRequestHeader('X-Efira-Name', encodeURIComponent(sentName));
     xhr.upload.onprogress = (e) => { if (e.lengthComputable) bar(e.loaded / e.total); };
-    xhr.upload.onload = () => { bar(null); say(iphone || trp ? phones + 'Making a log of it…' : 'Reading ' + file.name + '…'); };
+    xhr.upload.onload = () => { bar(null); say(iphone || trp ? 'Making a log of it…' : 'Reading ' + file.name + '…'); };
     xhr.onload = () => {
       sending = false;
       const body = parse(xhr.responseText);
       if (xhr.status === 200 && body && body.token) {
         token = body.token;
         name = body.name || name;
-        fetchLog();
+        if (entered) handOff();
+        else fetchLog();
       } else {
         bar();
         say(reason(xhr.status, body), true);
@@ -2674,7 +2742,7 @@
     xhr.onerror = () => { sending = false; bar(); say(reason(0), true); };
     bar(0);
     say(iphone ? 'Uploading the modem’s part (' + (body.size / 1048576).toFixed(1) + ' MB of ' + (total / 1048576).toFixed(0) + ' MB)…'
-      : trp ? phones + 'Uploading the modem’s packets (' + (body.size / 1048576).toFixed(1) + ' MB)…'
+      : trp ? 'Uploading the modem’s packets (' + (body.size / 1048576).toFixed(1) + ' MB)…'
       : 'Uploading ' + file.name + (body !== file ? ' without its raw packets' : '') + '…');
     xhr.send(body);
   }
@@ -2820,9 +2888,106 @@
     const again = el('button', null, 'Open it again');
     again.type = 'button';
     again.style.cssText = 'all:unset;cursor:pointer;font-weight:700;text-decoration:underline;margin-left:6px';
-    again.addEventListener('click', () => location.reload());
+    again.addEventListener('click', () => quietly(() => location.reload()));
     line.append(again);
     document.body.append(line);
+  }
+
+  // ── Closing the log, opening another ────────────────────────────────
+  // The page is built for one log: closing it loads the page to open one again, with nothing of the old log (the
+  // server lets that one go after its 5 minutes). The window fades to the paper first; /splash.js, finding efira-quiet
+  // set under 10 s before, plays no splash and fades the page in. A log read in by a page that showed one waits in
+  // efira-next for the page loaded after it.
+  const NEXT = 'efira-next';
+
+  /** The page loaded again quietly: [go] once the window has faded. */
+  function quietly(go) {
+    if (document.body.classList.contains('leaving')) return;
+    try { sessionStorage.setItem('efira-quiet', String(Date.now())); } catch (e) { /* no storage: the splash plays */ }
+    document.body.classList.add('leaving');
+    setTimeout(go, matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 180);
+  }
+
+  /** ✕ and ⋯ → Close log: the page to open a log; a link's log goes to /viewer, where one's own opens. */
+  function closeLog() {
+    pause();
+    closePhoneMenus();
+    quietly(() => (MODE === 'open' ? location.replace(location.pathname) : location.assign('/viewer')));
+  }
+
+  /** The log read in ([token]) opens on the page loaded again. */
+  function handOff() {
+    try {
+      sessionStorage.setItem(NEXT, JSON.stringify({ token, name, at: Date.now() }));
+    } catch (e) {
+      bar();
+      return say('This browser keeps nothing for the page loaded again: reload it and drop the log there.', true);
+    }
+    quietly(() => location.replace(location.pathname));
+  }
+
+  /** On a page loaded by handOff: the log it read in. */
+  function takeHandOff() {
+    let next = null;
+    try {
+      next = parse(sessionStorage.getItem(NEXT) || '');
+      sessionStorage.removeItem(NEXT);
+    } catch (e) { return false; }
+    if (!next || typeof next.token !== 'string' || !(Date.now() - next.at < 60000)) return false;
+    token = next.token;
+    name = next.name || name;
+    fetchLog();
+    return true;
+  }
+
+  /** The log on screen (not the page to open one). */
+  function logShown() {
+    return !!log && !$('app').hidden;
+  }
+
+  // A file held over the log shown: on /viewer it would open instead (a card over the window says so); a link's page,
+  // or the log under a sheet, takes none. Either way the browser does not open the file itself. The card goes when no
+  // dragover has come for 150 ms (dragleave fires on every child).
+  let overTimer = 0;
+  function overLog(e) {
+    if (!e.dataTransfer || ![...e.dataTransfer.types].includes('Files')) return;
+    e.preventDefault();
+    const takes = MODE === 'open' && !sending && !['sheet', 'custom', 'news', 'sigfilter'].some((id) => !$(id).hidden);
+    e.dataTransfer.dropEffect = takes ? 'copy' : 'none';
+    $('app').classList.toggle('drop-over', takes);
+    clearTimeout(overTimer);
+    overTimer = setTimeout(() => $('app').classList.remove('drop-over'), 150);
+  }
+
+  function dropOnLog(e) {
+    if (!e.dataTransfer || ![...e.dataTransfer.types].includes('Files')) return;
+    e.preventDefault();
+    clearTimeout(overTimer);
+    const app = $('app');
+    const takes = app.classList.contains('drop-over');
+    app.classList.remove('drop-over');
+    const files = [...e.dataTransfer.files];
+    if (takes && files.length) swapTo(files);
+  }
+
+  /** A log dropped on the one shown: that one closes in place, this one goes up from the page to open one. */
+  function swapTo(files) {
+    pause();
+    closePhoneMenus();
+    const app = $('app');
+    app.classList.add('going');
+    setTimeout(() => {
+      app.hidden = true;
+      app.classList.remove('going');
+      document.body.classList.remove('in-app');
+      document.title = gateTitle;
+      const page = $('page');
+      page.hidden = false;
+      page.classList.add('coming');
+      page.addEventListener('animationend', () => page.classList.remove('coming'), { once: true });
+      window.scrollTo(0, 0);
+      send(files);
+    }, matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 180);
   }
 
   // ── Times ───────────────────────────────────────────────────────────
@@ -2873,12 +3038,15 @@
   ];
 
   function enter() {
+    entered = true;
     formats(log.zone);
     document.body.classList.remove('locked');
     if ($('preview')) $('preview').remove();
     document.body.classList.add('in-app');
     $('page').hidden = true;
     $('app').hidden = false;
+    $('app').classList.add('coming');
+    $('app').addEventListener('animationend', (e) => { if (e.target === e.currentTarget) $('app').classList.remove('coming'); });
     $('app-open').hidden = !ANDROID;
     $('title').textContent = log.device || 'Modem log';
     document.title = (log.device || 'Modem log') + ' — modem log';
@@ -3943,7 +4111,7 @@
       const items = [head, menuItem('Download', '.mlog', downloadLog)];
       if (hasMap) items.push(menuItem('Track with readings', '.csv', trackCsv), menuItem('Track', '.gpx', trackGpx), menuItem('Track in the map’s colours', '.kml', trackKml));
       if (ANDROID) items.push(menuItem('Open in Efira', null, () => $('app-open').click()));
-      items.push(menuItem('What’s new', 'v' + VIEWER, openNews));
+      items.push(menuItem('What’s new', 'v' + VIEWER, openNews), menuItem('Close log', null, closeLog));
       menu.replaceChildren(...items);
       const r = button.getBoundingClientRect();
       menu.style.top = Math.round(r.bottom + 6) + 'px';
@@ -7099,13 +7267,17 @@
     const codec = (stream) => {
       if (!stream || stream.payloadType < 0) return null;
       const named = call && call.codecs ? call.codecs[String(stream.payloadType)] : null;
-      return named ? named.split('/')[0] : 'PT ' + stream.payloadType;
+      if (!named) return 'PT ' + stream.payloadType;
+      const full = (call.headerFull || []).includes(stream.payloadType);
+      const sized = stream.speechBytes != null ? speechBySize(named, stream.speechBytes, full) : null;
+      return sized ? kbpsNamed(sized) : named.split('/')[0];
     };
     const id = call && call.callId ? el('span', 'callid', call.callId) : null;
     const packets = (stream) => (stream && stream.total != null ? stream.total + (stream.totalLost > 0 ? ' (−' + stream.totalLost + ')' : '') : null);
     const rohc = (rate) => (rate != null ? rate.toFixed(1) + ' %' : null);
-    // The modem's name with its rate («EVS-SWB 13.2 kbps»), else the SDP's for the packets' payload type («EVS»); set
-    // smaller where it is too wide, as the app's FitPlain.
+    // The modem's name with its rate («EVS-SWB/13.2 kbps»), else the SDP's for the packets' payload type («EVS»), with
+    // the rate the speech packets' size gives («AMR-WB/12.65 kbps»); set smaller where it is too wide, as the app's
+    // FitPlain.
     const spoken = (name, stream) => (name ? kbpsNamed(name) : codec(stream));
     const codecLine = matrixLine('Codec', [spoken(speech && speech.down, down), spoken(speech && speech.up, up)]);
     codecLine.classList.add('fit');
@@ -7129,6 +7301,38 @@
     if (down && down.modemDropped != null) parts.push(matrixLine('Dropped / Late', [down.modemDropped + ' / ' + (down.modemLate ?? 0), null]));
     return [heading(technology === 'NR' ? 'VoNR Analysis' : 'VxLTE Analysis'), card(parts)];
   }
+
+  /**
+   * The codec and rate of an RTP payload of [bytes] that holds one speech frame of [encoding] (the SDP's,
+   * «AMR-WB/16000»), as the modems name them («AMR-WB 12.65», «EVS 13.2», «EVS IO 12.65»); null for a silence
+   * descriptor, several frames, a size no single frame has, or any EVS payload under [headerFull] (hf-only=1). The
+   * app's speechBySize (Volte.kt).
+   *
+   * AMR and AMR-WB (RFC 4867): bandwidth-efficient, 4 bits CMR + 6 bits ToC + the frame, in whole bytes;
+   * octet-aligned, a byte each for CMR and ToC + the frame in whole bytes. Frame bits: TS 26.101 and TS 26.201. EVS:
+   * only the compact format's sizes (TS 26.445 Table A.1); 7 bytes is either 2.8 kbit/s or an AMR-WB IO silence
+   * descriptor, and the header-full format's sizes depend on its optional bytes.
+   */
+  function speechBySize(encoding, bytes, headerFull) {
+    const name = encoding.split('/')[0].trim().toUpperCase();
+    const amr = (bits, rates) => {
+      const mode = bits.findIndex((b) => Math.floor((10 + b + 7) / 8) === bytes || 2 + Math.floor((b + 7) / 8) === bytes);
+      return mode < 0 ? null : name + ' ' + rates[mode];
+    };
+    if (name === 'AMR') return amr(AMR_NB_BITS, AMR_NB_KBPS);
+    if (name === 'AMR-WB') return amr(AMR_WB_BITS, AMR_WB_KBPS);
+    if (name !== 'EVS' || headerFull) return null;
+    if (EVS_PRIMARY_BYTES[bytes]) return 'EVS ' + EVS_PRIMARY_BYTES[bytes];
+    return EVS_IO_BYTES[bytes] ? 'EVS IO ' + EVS_IO_BYTES[bytes] : null;
+  }
+
+  // Speech frame bits of each AMR and AMR-WB mode (TS 26.101, TS 26.201).
+  const AMR_NB_BITS = [95, 103, 118, 134, 148, 159, 204, 244];
+  const AMR_WB_BITS = [132, 177, 253, 285, 317, 365, 397, 461, 477];
+  // EVS compact format: payload bytes of one primary frame, by rate (6 bytes, the SID, left out).
+  const EVS_PRIMARY_BYTES = { 18: '7.2', 20: '8.0', 24: '9.6', 33: '13.2', 41: '16.4', 61: '24.4', 80: '32.0', 120: '48.0', 160: '64.0', 240: '96.0', 320: '128.0' };
+  // EVS compact format: payload bytes of one AMR-WB IO frame with its 3-bit CMR, by rate.
+  const EVS_IO_BYTES = { 17: '6.60', 23: '8.85', 32: '12.65', 36: '14.25', 40: '15.85', 46: '18.25', 50: '19.85', 58: '23.05', 60: '23.85' };
 
   // ── Cell Configurations: what the serving cell is, in the identities and numbers the app lists (ConfigPage) ──
   function configPage(s, d) {
@@ -9000,7 +9204,7 @@
     return { 1: half ? 'HR' : 'FR', 0x21: 'EFR', 0x41: half ? 'HR AMR' : 'FR AMR', 0x81: half ? 'OHR AMR' : 'OFR AMR-WB', 0x82: 'FR AMR-WB', 0x83: 'OHR AMR-WB' }[mode] || null;
   }
 
-  /** «AMR-WB 12.65 kbps»: down the frames' codec mode; up the mode the uplink frames indicate in the active codec set. */
+  /** «AMR-WB/12.65 kbps»: down the frames' codec mode; up the mode the uplink frames indicate in the active codec set. */
   function speechRate(speech, down) {
     const amr = (name, rates, wide) => {
       let mode = null;
@@ -9011,15 +9215,15 @@
         mode = set[speech.ulIndex] ?? null;
       }
       const r = mode != null ? rates[mode] : null;
-      return r ? name + ' ' + r + ' kbps' : name;
+      return r ? name + '/' + r + ' kbps' : name;
     };
     if (speech.channel === 27) return amr('AMR-WB', AMR_WB_KBPS, true);
     if (speech.channel === 11 || speech.channel === 12) return amr('AMR', AMR_NB_KBPS, false);
-    return speech.channel === 10 ? 'HR 5.6 kbps' : null;
+    return speech.channel === 10 ? 'HR/5.6 kbps' : null;
   }
 
   function kbpsNamed(codec) {
-    return /\d$/.test(codec) ? codec + ' kbps' : codec;
+    return codec.replace(/ (\d+(?:\.\d+)?)$/, '/$1 kbps');
   }
 
   /** «GSM Dedicated Mode»: the channel the phone holds in a call (or on an SDCCH) as the modem has it. */
@@ -9355,31 +9559,108 @@
     return String(name || 'modem log').replace(/\.mlog$/i, '');
   }
 
-  const CSV_COLUMNS = [['rat', 'rat'], ['cell', 'cell'], ['rsrp', 'rsrp_dbm'], ['rsrq', 'rsrq_db'], ['sinr', 'sinr_db'], ['rssi', 'rssi_dbm'], ['nrrsrp', 'nr_rsrp_dbm'], ['nrsinr', 'nr_sinr_db'], ['down', 'dl_mbps'], ['up', 'ul_mbps'], ['pusch', 'tx_dbm']];
+  /**
+   * The app's columns (its «Stations and cells» export), a row a reading of a SIM: time, place, the serving cell, its
+   * levels and rates.
+   */
+  const CSV_HEAD = ['time_utc', 'time_local', 'sim', 'lat', 'lon', 'speed_kmh', 'rat', 'mcc', 'mnc', 'tac', 'station', 'site_lat', 'site_lon', 'cell_id', 'enb_gnb_cell', 'pci', 'arfcn', 'band', 'rsrp_dbm', 'rsrq_db', 'sinr_db', 'rssi_dbm', 'nr_rsrp_dbm', 'nr_rsrq_db', 'nr_sinr_db', 'dl_mbps', 'ul_mbps', 'tx_dbm'];
+  const CSV_LEVELS = ['rsrp', 'rsrq', 'sinr', 'rssi', 'nrrsrp', 'nrrsrq', 'nrsinr', 'down', 'up', 'pusch'];
 
-  /** A row a fix: when, where, and each SIM's reading then (the nearest within a gap). */
+  /** How many of [places] ([at, lat, lon], in time order) came by [at]. */
+  function csvFixesBy(places, at) {
+    let low = 0;
+    let high = places.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (places[middle][0] <= at) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  }
+
+  /** Where the app puts a reading at [at]: the last fix up to 60 s before it, else the next within 5 s; else nowhere. */
+  function csvPlace(places, at) {
+    const by = csvFixesBy(places, at);
+    if (by > 0 && at - places[by - 1][0] <= 60_000) return places[by - 1];
+    const next = places[by];
+    return next && next[0] - at <= 5_000 ? next : null;
+  }
+
+  function csvMetres(a, b) {
+    const rad = Math.PI / 180;
+    const dLat = (b[1] - a[1]) * rad;
+    const dLon = (b[2] - a[2]) * rad;
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(a[1] * rad) * Math.cos(b[1] * rad) * Math.sin(dLon / 2) ** 2;
+    return 2 * 6371008.8 * Math.asin(Math.sqrt(h));
+  }
+
+  /**
+   * The phone's speed at [at], km/h, as the app counts it: the straight line over the last 5 s of fixes; 0 when it
+   * stood (no new fix for 5–25 s), null without a fix in the last 25 s, or for a jump.
+   */
+  function csvSpeed(places, at) {
+    const k = csvFixesBy(places, at) - 1;
+    if (k < 0 || at - places[k][0] > 25_000) return null;
+    const last = places[k];
+    if (at - last[0] > 5_000) return 0;
+    let first = k;
+    while (first > 0 && last[0] - places[first - 1][0] <= 5_000) first--;
+    const seconds = (last[0] - places[first][0]) / 1000;
+    if (first === k || seconds <= 0) return null;
+    const mps = csvMetres(places[first], last) / seconds;
+    return mps <= 85 ? mps * 3.6 : null;
+  }
+
+  /** The station as the app names one without a cell file: «eNB 201134», «gNB 1234567», a 2G or 3G cell by its ID. */
+  function csvStation(rat, id, sim) {
+    if (rat === 'LTE') return 'eNB ' + inBase(Math.floor(id / 2 ** LTE_CELL_BITS), CELL_FORMATS[ids.lte].hex);
+    if (rat === 'NR') return 'gNB ' + inBase(Math.floor(id / 2 ** (NCI_BITS - gnbBits(sim))), CELL_FORMATS[ids.nr].hex);
+    return rat + ' ' + cellText(rat, id, sim);
+  }
+
+  /** The cell's ID split into its station and itself in the customization's base (NR at its gNB ID length); GSM has none. */
+  function csvSplit(rat, id, sim) {
+    if (rat === 'LTE' || rat === 'NR') return cellSplit(rat, id, sim);
+    return rat === 'UMTS' ? writeId(id, WCDMA_CELL_BITS, { split: true, hex: CELL_FORMATS[ids.wcdma].hex }) : '';
+  }
+
+  /** A row a reading, both SIMs' in one order of time (the app writes the SIM on its map). */
   function trackCsv() {
-    const sims = Object.keys((series && series.sims) || {}).map(Number).sort();
-    const head = ['time_utc', 'time_local', 'lat', 'lon'];
-    for (const s of sims) for (const [, label] of CSV_COLUMNS) head.push('sim' + s + '_' + label);
-    const lines = [head.join(',')];
+    const places = series.places || [];
+    const text = (v) => {
+      const t = v == null ? '' : String(v);
+      return /[",\n\r]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+    };
     // The log's own time, as the page shows it: «2026-11-20 07:40:46.715».
     const options = { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' };
     let local;
     try { local = new Intl.DateTimeFormat('sv-SE', Object.assign({ timeZone: log.zone }, options)); } catch (e) { local = new Intl.DateTimeFormat('sv-SE', options); }
-    for (const [at, lat, lon] of series.places) {
-      const row = [isoTime(at), local.format(at) + '.' + String(at % 1000).padStart(3, '0'), lat, lon];
-      for (const s of sims) {
-        const c = columns(s);
-        const i = readingAt(c, at);
-        for (const [key] of CSV_COLUMNS) {
-          const v = i >= 0 && c[key] ? c[key][i] : null;
-          row.push(v == null ? '' : key === 'rat' ? { L: 'LTE', N: 'NR', W: 'WCDMA', G: 'GSM' }[v] || v : v);
-        }
-      }
-      lines.push(row.join(','));
+    const rows = [];
+    for (const s of Object.keys((series && series.sims) || {}).map(Number).sort()) {
+      const c = columns(s);
+      const cells = (series.cells && series.cells[String(s)]) || {};
+      (c.t || []).forEach((at, i) => {
+        const id = c.cell && c.cell[i] != null ? c.cell[i] : null;
+        const cell = id != null ? cells[String(id)] : null;
+        const rat = { L: 'LTE', N: 'NR', W: 'UMTS', G: 'GSM' }[c.rat && c.rat[i]] || (cell && cell[0]) || '';
+        const whole = cell && cell[4] != null ? Number(cell[4]) : id != null ? Number(id) : null;
+        const place = csvPlace(places, at);
+        const speed = place ? csvSpeed(places, at) : null;
+        const row = [
+          isoTime(at), local.format(at) + '.' + String(at % 1000).padStart(3, '0'), s,
+          place ? place[1] : null, place ? place[2] : null, speed == null ? null : Math.round(speed * 10) / 10,
+          rat, cell && cell[1], cell && cell[2], cell && cell[3],
+          whole != null && rat ? csvStation(rat, whole, s) : null, null, null,
+          whole, whole != null && rat ? csvSplit(rat, whole, s) : null,
+          cell && cell[5], cell && cell[6], cell && cell[7],
+        ];
+        for (const key of CSV_LEVELS) row.push(c[key] ? c[key][i] : null);
+        rows.push([at, row.map(text).join(',')]);
+      });
     }
-    saveText(lines.join('\n') + '\n', baseName() + '-track.csv', 'text/csv');
+    rows.sort((a, b) => a[0] - b[0]);
+    // The byte order mark: spreadsheets read a UTF-8 file without it in the system's code page.
+    saveText('\uFEFF' + [CSV_HEAD.join(','), ...rows.map((r) => r[1])].join('\n') + '\n', baseName() + '-track.csv', 'text/csv');
   }
 
   function xmlText(v) {
@@ -12352,6 +12633,7 @@
   // The button downloads the log itself («.mlog», not the app); with a track the chevron beside it offers the track as CSV,
   // GPX, KML.
   $('get').addEventListener('click', downloadLog);
+  $('close-log').addEventListener('click', closeLog);
   $('get-more').addEventListener('click', () => downloadMenu());
   for (const item of $('getmenu').querySelectorAll('button')) {
     item.addEventListener('click', () => {
@@ -12396,6 +12678,8 @@
       button.removeAttribute('aria-busy');
     }
   }
+
+  if (MODE === 'open') takeHandOff();
 
   // Android: efira://mlog/… — the app (release or debug, links/MlogLink.kt) takes the log by the page's token and opens
   // it on "Modem"; without the app, the download page.

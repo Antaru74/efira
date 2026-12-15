@@ -1,7 +1,21 @@
 // The Efira app's launch animation as a splash over the page.
 (() => {
+  // The page loaded again by its own script (the viewer's log closed or changed: efira-quiet, set under 10 s before): no
+  // splash, the page fades in out of the paper it had faded to.
+  let quiet = -1;
+  try {
+    const at = sessionStorage.getItem('efira-quiet');
+    if (at) quiet = Date.now() - Number(at);
+    sessionStorage.removeItem('efira-quiet');
+  } catch (e) { /* no storage: the splash as always */ }
   if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
   const root = document.documentElement;
+  if (quiet >= 0 && quiet < 10000) {
+    const fade = document.createElement('style');
+    fade.textContent = '@keyframes efira-quiet-in { from { opacity: 0; } } body { animation: efira-quiet-in .26s ease-out backwards; }';
+    document.head.appendChild(fade);
+    return;
+  }
   const M = {"draw":530.0,"moveAt":510.0,"move":440.0,"lettersAt":730.0,"step":51.0,"letter":440.0,"maxStep":34.0,"s0":46.70272,"s1":29.1892,"mid0":[3533.95,784.5],"mid1":[953.76,944.96],"tf":"translate(-505.7 -514.5) scale(29.1892)","rise":188.5,"blur":168.8,"ease":{"draw":[0.45,0.0,0.25,1.0],"move":[0.4,0.0,0.2,1.0],"letter":[0.2,0.0,0.0,1.0],"fade":[0.3,0.0,0.4,1.0],"exit":[0.2,0.0,0.0,1.0],"out":[0.4,0.0,0.2,1.0]},"intro":1530.0,"exit":390.0,"grow":0.08,"page":1.06,"word":{"at":1040,"ms":1200,"shift":0.6,"hold":110}};
   // The page's word after the logo, if its tag names one (data-word), else none.
   const named = {"viewer": "<svg class=\"efira-splash-word\" viewBox=\"0 -720 3171 735\" preserveAspectRatio=\"xMinYMid meet\" style=\"--advance: 3.1710\" aria-hidden=\"true\"><path d=\"M307.2 0 -0.9 -705H87.3L362.4 -66.3H330L604.2 -705H689.5L381.4 0ZM755 -607.3V-698H854.7V-607.3ZM764.6 0V-486.3H845.6V0ZM1216.4 8.9Q1139.2 8.9 1083.5 -21.5Q1027.7 -52 997.3 -108.2Q967 -164.4 967 -241.9Q967 -317.9 996.9 -374.6Q1026.8 -431.3 1079.6 -463.3Q1132.5 -495.3 1200.8 -495.3Q1267.1 -495.3 1313.9 -466.3Q1360.7 -437.4 1386.1 -384.3Q1411.5 -331.1 1411.5 -256.7V-225.5H1028.7V-279H1358.5L1342 -265.6Q1342 -345.8 1306.7 -390.5Q1271.4 -435.2 1202.6 -435.2Q1152.2 -435.2 1116.8 -411.5Q1081.5 -387.7 1063.3 -346.1Q1045.2 -304.5 1045.2 -249.7V-243.8Q1045.2 -182.9 1064.8 -141.1Q1084.5 -99.3 1123 -77.8Q1161.5 -56.4 1216.3 -56.4Q1259.4 -56.4 1299.6 -69.9Q1339.8 -83.5 1376.5 -114.2L1403.5 -56.7Q1370.6 -26.7 1319.7 -8.9Q1268.9 8.9 1216.4 8.9ZM1652.3 0 1471.5 -486.3H1556L1705.3 -60.5H1680.7L1835.1 -486.3H1904L2055.4 -60.5H2031.8L2183.1 -486.3H2263.8L2082.4 0H2005.3L1846.1 -436.6H1889.3L1730 0ZM2576.4 8.9Q2499.2 8.9 2443.5 -21.5Q2387.7 -52 2357.3 -108.2Q2327 -164.4 2327 -241.9Q2327 -317.9 2356.9 -374.6Q2386.8 -431.3 2439.6 -463.3Q2492.5 -495.3 2560.8 -495.3Q2627.1 -495.3 2673.9 -466.3Q2720.7 -437.4 2746.1 -384.3Q2771.5 -331.1 2771.5 -256.7V-225.5H2388.7V-279H2718.5L2702 -265.6Q2702 -345.8 2666.7 -390.5Q2631.4 -435.2 2562.6 -435.2Q2512.2 -435.2 2476.8 -411.5Q2441.5 -387.7 2423.3 -346.1Q2405.2 -304.5 2405.2 -249.7V-243.8Q2405.2 -182.9 2424.8 -141.1Q2444.5 -99.3 2483 -77.8Q2521.5 -56.4 2576.3 -56.4Q2619.4 -56.4 2659.6 -69.9Q2699.8 -83.5 2736.5 -114.2L2763.5 -56.7Q2730.6 -26.7 2679.7 -8.9Q2628.9 8.9 2576.4 8.9ZM2888.6 0V-486.3H2967.7V-371H2957.7Q2974.8 -430.5 3016.9 -460.9Q3059 -491.3 3128 -496.3L3157 -498.8L3163.4 -428.9L3111.6 -423.5Q3043.7 -416.9 3007.1 -379.3Q2970.5 -341.7 2970.5 -277.3V0Z\"/></svg>"}[document.currentScript && document.currentScript.dataset.word] || '';

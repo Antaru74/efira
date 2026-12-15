@@ -3,6 +3,7 @@ package efira.mlog;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -15,8 +16,8 @@ import org.json.JSONObject;
  * The app's own objects as JSON by their getters, whatever fields they have now: what the modem's diagnostics carry
  * (DiagStats — every carrier's rates, MCS, BLER, modulation, layers…) reaches the page without this service knowing
  * each field, and a field the app adds later comes along by itself. Only the app's classes are opened
- * ({@code com.efira.app.*}); numbers, text, enums (their names), lists and maps of those; no byte arrays; a few levels
- * deep at most, never round a loop.
+ * ({@code com.efira.app.*}); numbers, text, enums (their names), lists, sets and maps of those; no byte arrays; a few
+ * levels deep at most, never round a loop.
  */
 final class Dump {
     private static final int DEEPEST = 5;
@@ -38,10 +39,12 @@ final class Dump {
         if (value instanceof Character c) return String.valueOf(c);
         if (value instanceof Enum<?> e) return e.name();
         if (depth >= DEEPEST) return null;
-        if (value instanceof List<?> list) {
+        // A set as a list, in its own order.
+        if (value instanceof Collection<?> items) {
             JSONArray out = new JSONArray();
-            for (int i = 0; i < Math.min(list.size(), LONGEST); i++) {
-                Object item = of(list.get(i), depth + 1, seen);
+            for (Object each : items) {
+                if (out.length() >= LONGEST) break;
+                Object item = of(each, depth + 1, seen);
                 out.put(item == null ? JSONObject.NULL : item);
             }
             return out;

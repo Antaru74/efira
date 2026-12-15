@@ -42,8 +42,9 @@ import org.json.JSONObject;
  * a GPX track came with the archives: {@code "places": [[ms, lat, lon], …]}, the track's fixes over the log's time only
  * (the page leaves the rest of the track in the browser), a line {@code P <ms> <lat> <lon>} each for {@link IphoneTrace}.
  *
- * <p>A drive-test log (.trp) of a Qualcomm phone comes the same way ({@code trpTrace} in view.js): its modem's DIAG
- * packets with the file's own time in each log's header, {@code [0xED]} before a pause over 5 minutes, and a meta of
+ * <p>A drive-test log (.trp) of a Qualcomm phone comes the same way ({@code trpTrace} in view.js): the DIAG packets
+ * that came from its modem, on the modem's own clock (moved where it is unset), {@code [0xED]} before a pause over
+ * 5 minutes, and a meta of
  * {@code "kind": "trp"}, the phone's maker and model as the file names it, its modem firmware, the UTC offset and the
  * drive's track.
  */

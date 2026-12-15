@@ -174,6 +174,7 @@ final class Export {
      */
     static JSONObject series(ModemSession session) {
         JSONObject sims = new JSONObject();
+        JSONObject cells = new JSONObject();
         for (int slot = 0; slot < 2; slot++) {
             List<Sample> samples = session.samplesUpTo(slot, Long.MAX_VALUE);
             if (samples.isEmpty()) continue;
@@ -213,6 +214,7 @@ final class Export {
                 for (int k = 0; k < 4; k++) c.put("rxd" + (k + 1), rx != null && k < rx.size() ? tenths(rx.get(k)) : null);
             }
             sims.put(String.valueOf(slot + 1), c.json());
+            cells.put(String.valueOf(slot + 1), servedCells(session, slot, samples));
         }
         JSONArray places = new JSONArray();
         for (Timed<LatLon> place : session.placesUpTo(Long.MAX_VALUE)) {
@@ -220,9 +222,41 @@ final class Export {
                     .put(Math.round(place.getValue().getLat() * 1e6) / 1e6)
                     .put(Math.round(place.getValue().getLon() * 1e6) / 1e6));
         }
-        JSONObject out = new JSONObject().put("sims", sims).put("places", places);
+        JSONObject out = new JSONObject().put("sims", sims).put("places", places).put("cells", cells);
         JSONObject indoor = indoor(session);
         if (indoor != null) out.put("indoor", indoor);
+        return out;
+    }
+
+    /**
+     * Each cell a SIM's readings were served by, by the readings' cell, as it was where it first served (the app's
+     * CellNaming): [technology, MCC, MNC, TAC, cell ID, PCI, channel, band], null where the reading had none. For the
+     * track's CSV.
+     */
+    private static JSONObject servedCells(ModemSession session, int slot, List<Sample> samples) {
+        Map<Long, Long> first = new LinkedHashMap<>();
+        for (Sample s : samples) if (s.getCellId() != null) first.putIfAbsent(s.getCellId(), s.getAt());
+        JSONObject out = new JSONObject();
+        for (Map.Entry<Long, Long> cell : first.entrySet()) {
+            if (!(session.readingAt(cell.getValue()).getFirst() instanceof Reading.Cells cells)) continue;
+            for (SimRadio sim : cells.getSnapshot().getSims()) {
+                RadioCell primary = sim.getSlot() == slot ? sim.getPrimary() : null;
+                if (primary == null) continue;
+                Integer band = primary.getBand();
+                if (band == null && primary.getBandName() != null) {
+                    try {
+                        band = Integer.valueOf(primary.getBandName().substring(1));
+                    } catch (NumberFormatException e) {
+                        band = null;
+                    }
+                }
+                JSONArray row = new JSONArray().put(primary.getRat().getLabel());
+                for (Object value : new Object[]{primary.getMcc(), primary.getMnc(), primary.getTac(), primary.getCellId(), primary.getPci(), primary.getArfcn(), band}) {
+                    row.put(value == null ? JSONObject.NULL : value);
+                }
+                out.put(String.valueOf(cell.getKey()), row);
+            }
+        }
         return out;
     }
 
