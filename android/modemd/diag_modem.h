@@ -15,6 +15,8 @@ static unsigned char efs_buf[8192];      /* libdiag fills it before the callback
 static unsigned char efs_rsp[8192];
 static int efs_got;
 static uintptr_t efs_sent, efs_awaited;    /* last command's number; the awaited one's (0: none) */
+static int efs_said = DCI_NO_ERROR;      /* libdiag's answer to sending the last command over DCI (1007: the driver
+                                          * had no peripheral registered for it, efira-diagd.c modem_probe) */
 
 static void on_efs_rsp(unsigned char *p, int len, void *data) {
     pthread_mutex_lock(&efs_mx);
@@ -46,6 +48,7 @@ static int efs_cmd(const unsigned char *req, int n) {
     efs_got = -1;
     pthread_mutex_unlock(&efs_mx);
     int sent = dci_send(c, (unsigned char *)req, n, efs_buf, (int)sizeof efs_buf, on_efs_rsp, (void *)mine);
+    efs_said = sent;
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
     until.tv_sec += 2;

@@ -668,15 +668,15 @@ internal fun CaDownPage(sim: ResolvedSim, problem: String?) {
     CompositionLocalProvider(LocalMatrixNames provides names) {
         CaHead(sim, list) { CountChip(carriersText, appColors.emerald) }
         Spacer(Modifier.height(10.dp))
-        // Crossfade, with the height following, only when the shape changes (an SCell added or dropped, another
-        // layout). New readings of the same carriers update in place.
+        // Crossfade only for another layout. Readings, with carriers added or dropped, update in place at once: no size
+        // transform, as the state is new with every reading.
         androidx.compose.animation.AnimatedContent(
             layout to list,
             transitionSpec = {
                 androidx.compose.animation.fadeIn(tween(SHAPE_IN_MS, delayMillis = SHAPE_IN_DELAY_MS)) togetherWith
-                    androidx.compose.animation.fadeOut(tween(SHAPE_OUT_MS)) using androidx.compose.animation.SizeTransform(clip = false)
+                    androidx.compose.animation.fadeOut(tween(SHAPE_OUT_MS)) using null
             },
-            contentKey = { (layout, carriers) -> layout to carriers.size },
+            contentKey = { (layout, _) -> layout },
             label = "ca-shape",
         ) { (layout, carriers) ->
             Column {
@@ -726,7 +726,7 @@ private const val MANY_CARRIERS = 5
 /** Up to this many carriers one block gives each a column, as on the SA matrix; in pairs it would match CaBlocks. */
 private const val COLUMN_EACH = 3
 
-/** Crossfade timing (ms) when the matrix changes shape. */
+/** Crossfade timing (ms) when the matrix changes layout or a list its items. */
 private const val SHAPE_OUT_MS = 120
 private const val SHAPE_IN_MS = 200
 private const val SHAPE_IN_DELAY_MS = 70
@@ -1569,7 +1569,7 @@ internal fun SessionsPage(sessions: SimSessions?, standalone: Boolean = false, i
     ims?.let { ImsCard(it) }
     val guti = sessions?.guti
     if (guti != null) {
-        Card { Facts("GUTI", "${guti.plmn.replace('-', ' ')} ${guti.mmeGroup} ${guti.mmeCode} H:${guti.tmsi.uppercase()}", null, null) }
+        Card { Facts("GUTI", "${guti.plmn.replace('-', ' ')} ${guti.mmeGroup} ${guti.mmeCode} ${hideId("H:" + guti.tmsi.uppercase())}", null, null) }
         Spacer(Modifier.height(10.dp))
     }
     // A bearer set up or released: crossfade, the height following. New values of the same bearers update in place.
@@ -1769,15 +1769,14 @@ private fun NrCaDown(sim: ResolvedSim, list: List<DiagNrCarrier>, byCarrier: Boo
     Spacer(Modifier.height(10.dp))
     val titles = nrTitles(list)
     val carriers = list.mapIndexed { index, carrier -> NrShown(carrier, index, titles[index], nrCsiRsrp(sim, carrier), single = list.size == 1) }
-    // Crossfade only on a shape change (carrier added or dropped, another layout), as on the LTE matrix. New readings
-    // update in place.
+    // Crossfade only for another layout, as on the LTE matrix; carriers added or dropped show at once.
     androidx.compose.animation.AnimatedContent(
         LocalCaLayout.current to carriers,
         transitionSpec = {
             androidx.compose.animation.fadeIn(tween(SHAPE_IN_MS, delayMillis = SHAPE_IN_DELAY_MS)) togetherWith
-                androidx.compose.animation.fadeOut(tween(SHAPE_OUT_MS)) using androidx.compose.animation.SizeTransform(clip = false)
+                androidx.compose.animation.fadeOut(tween(SHAPE_OUT_MS)) using null
         },
-        contentKey = { (layout, shown) -> layout to shown.size },
+        contentKey = { (layout, _) -> layout },
         label = "nr-ca-shape",
     ) { (layout, shown) ->
         Column {
@@ -2264,7 +2263,7 @@ private fun NrSessionsPage(sessions: SimSessions?, ims: com.efira.app.modem.qc.D
     ims?.let { ImsCard(it) }
     val guti = sessions?.nrGuti
     if (guti != null) {
-        Card { Facts("5G-GUTI", "${guti.mcc} ${guti.mnc} ${guti.amf} ${guti.tmsiHex}", null, null) }
+        Card { Facts("5G-GUTI", "${guti.mcc} ${guti.mnc} ${guti.amf} ${hideId(guti.tmsiHex)}", null, null) }
         Spacer(Modifier.height(10.dp))
     }
     SessionsShape(sessions?.pduSessions.orEmpty(), { it.identity }, "sa-sessions") { list ->

@@ -481,6 +481,7 @@ internal fun ForcingPage(modem: ModemMonitor, sim: ResolvedSim?, sims: List<Reso
                                                 state, sim, busy, Rat.LTE, { earfcn, pcis -> run(ForcingCommand.LockCells(earfcn, pcis)) }, known = known,
                                                 // Shannon's PCI lock is shared: with two SIMs it hits both.
                                                 sharedPci = state.lockOnRestart && sims.size > 1, phoneRestart = phoneRestart,
+                                                onChannels = { earfcns -> run(ForcingCommand.LockCells(earfcns.first(), emptyList(), earfcns.drop(1))) },
                                             ) { run(ForcingCommand.ReleaseCells) }
                                         }
                                         shown is Editing.NrCells -> CellsEditor(state, sim, busy, Rat.NR, { arfcn, pcis -> run(ForcingCommand.LockNrCell(arfcn, pcis.firstOrNull())) }) { run(ForcingCommand.ReleaseNrCell) }
@@ -613,7 +614,8 @@ private fun regionTitle(region: BandRegion): String = stringResource(
 /** [Forcing.legacyBandsNote] in a 2G or 3G band editor, before a lock is made. The last text stays while it folds. */
 @Composable
 private fun LegacyBandsNote(state: Forcing, family: BandFamily, modifier: Modifier) {
-    val note = state.legacyBandsNote?.takeIf { family == BandFamily.GSM || family == BandFamily.WCDMA }
+    // What is off already concerns GSM alone; the rest warns of a 2G or 3G lock.
+    val note = state.legacyBandsNote?.takeIf { family == BandFamily.GSM || family == BandFamily.WCDMA && state.off.isEmpty() }
     val last = remember { arrayOfNulls<String>(1) }
     if (note != null) last[0] = note
     AnimatedVisibility(
@@ -639,7 +641,8 @@ private fun BandQuickRow(state: Forcing, family: BandFamily, choice: BandChoice,
             Column(Modifier.weight(1f)) {
                 Text("Preferred ${family.title} band", style = AppType.smMedium, color = colors.foreground)
                 // An empty list means the technology is off (that is how Shannon turns one off).
-                RowValue(if (forced) bandSummary(family, allowed, state.open(family)).ifEmpty { "Off" } else "All", forced)
+                val off = state.off[family].orEmpty()
+                RowValue(if (forced) bandSummary(family, allowed, state.open(family)).ifEmpty { "Off" } else if (off.isNotEmpty()) "All except " + bandNames(family, off) else "All", forced)
             }
             FoldArrow(open, colors.mutedForeground, 16.dp)
         }
@@ -824,14 +827,21 @@ private fun Overview(
         Spacer(Modifier.height(4.dp))
         presets()
         Spacer(Modifier.height(12.dp))
-        CardRows {
-            val technologies = Unfolded(null)
-            TechnologiesRow(state, open == technologies, busy, onToggle = { open = if (open == technologies) null else technologies }, onApply = onTechnologies)
+        // No technologies without band lists (a menu the app can't set them through): only the NR mode is left.
+        AnimatedVisibility(
+            state.bandsNote == null,
+            enter = fadeIn(tween(VALUE_MS)) + expandVertically(tween(VALUE_MS)),
+            exit = fadeOut(tween(VALUE_MS)) + shrinkVertically(tween(VALUE_MS)),
+        ) {
+            CardRows {
+                val technologies = Unfolded(null)
+                TechnologiesRow(state, open == technologies, busy, onToggle = { open = if (open == technologies) null else technologies }, onApply = onTechnologies)
+            }
         }
         Group("Band")
         CardRows {
             // NR mode: a switch where settable (without root only via Samsung's control), else text when forced.
-            if (Rat.NR in state.available && (state.nrModeSettable || state.modeForced)) {
+            if ((Rat.NR in state.available || state.bandsNote != null) && (state.nrModeSettable || state.modeForced)) {
                 if (state.nrModeSettable) NrModeRow(state, busy, onMode) else ForcingRow("NR mode", state.modeLabel, state.modeForced, null)
             }
             state.enDc?.let { on -> ForcingRow("EN-DC", if (on) "On" else "Off", !on) { onEdit(Editing.EnDc) } }
@@ -846,6 +856,17 @@ private fun Overview(
                     onApply = { onBands(family, it) },
                 )
             }
+        }
+        // Why there are no band lists. The last text stays while the line folds away.
+        val bandsNote = state.bandsNote
+        val lastBandsNote = remember { arrayOfNulls<String>(1) }
+        if (bandsNote != null) lastBandsNote[0] = bandsNote
+        AnimatedVisibility(
+            bandsNote != null,
+            enter = fadeIn(tween(VALUE_MS)) + expandVertically(tween(VALUE_MS)),
+            exit = fadeOut(tween(VALUE_MS)) + shrinkVertically(tween(VALUE_MS)),
+        ) {
+            Text(bandsNote ?: lastBandsNote[0].orEmpty(), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 8.dp))
         }
         Group("Cell")
         CardRows {
@@ -1611,6 +1632,8 @@ private fun CellsEditor(
     known: List<com.efira.app.modem.qc.KnownCell> = emptyList(),
     sharedPci: Boolean = false,
     phoneRestart: Boolean = false,
+    /** Locks several whole channels at once, where [Forcing.maxChannels] allows it. */
+    onChannels: ((List<Int>) -> Unit)? = null,
     onRelease: () -> Unit,
 ) {
     val colors = appColors
@@ -1619,6 +1642,7 @@ private fun CellsEditor(
     val older = rat == Rat.GSM || rat == Rat.WCDMA
     val locked = state.cells(rat).orEmpty()
     val maxCells = if (rat == Rat.LTE) state.maxCells else 1
+    val maxChannels = if (rat == Rat.LTE && onChannels != null) state.maxChannels else 1
     val maxPci = when (rat) {
         Rat.NR -> 1007
         Rat.LTE -> 503
@@ -1645,10 +1669,12 @@ private fun CellsEditor(
     // NR, GSM and 3G locks may omit the PCI / code; LTE ones only on some modems.
     val pciOptional = rat != Rat.LTE || state.pciOptional
     var chosen by remember(state) { mutableStateOf(locked.toSet()) }
-    // A lock covers one channel: a cell on another starts the choice over.
+    // A lock covers one channel (a cell on another starts the choice over), or several whole ones where the modem takes
+    // them.
     fun toggle(cell: CellLock) {
         chosen = when {
             cell in chosen -> chosen - cell
+            maxChannels > 1 && cell.pci < 0 && chosen.isNotEmpty() && chosen.all { it.pci < 0 } -> if (chosen.size >= maxChannels) chosen else chosen + cell
             chosen.any { it.earfcn != cell.earfcn } -> setOf(cell)
             // A whole-channel lock (no PCI) and cell locks exclude each other.
             cell.pci < 0 || chosen.any { it.pci < 0 } -> setOf(cell)
@@ -1688,10 +1714,16 @@ private fun CellsEditor(
         older -> R.string.modem_forcing_cells_hint_older
         !state.pciLock -> if (state.channelAsBand) R.string.shizuku_cells_hint_qualcomm else R.string.shizuku_cells_hint
         pciOptional && maxCells > 1 -> R.string.modem_forcing_cells_hint_channel
+        pciOptional && maxChannels > 1 -> R.string.modem_forcing_cells_hint_channels
         pciOptional -> R.string.modem_forcing_cells_hint_one
         else -> R.string.modem_forcing_cells_hint
     }
-    Text(if (hint == R.string.modem_forcing_cells_hint) stringResource(hint, maxCells) else stringResource(hint), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp))
+    val hintText = when (hint) {
+        R.string.modem_forcing_cells_hint -> stringResource(hint, maxCells)
+        R.string.modem_forcing_cells_hint_channels -> stringResource(hint, maxChannels)
+        else -> stringResource(hint)
+    }
+    Text(hintText, style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp))
     // Locks taken up only at modem start (any on Shannon, a whole channel on Qualcomm SIM 2): noted, and amber
     // while one is pending.
     if ((state.lockOnRestart || state.channelRestart) && !older) {
@@ -1787,7 +1819,14 @@ private fun CellsEditor(
         if (locked.isNotEmpty() || nr && state.nrCell != null) AppButton(stringResource(R.string.modem_forcing_release), onRelease, kind = ButtonKind.OUTLINE, height = 36.dp, enabled = !busy)
         AppButton(
             stringResource(R.string.modem_forcing_lock),
-            { chosen.firstOrNull()?.let { first -> onLock(first.earfcn, chosen.map { it.pci }.filter { it >= 0 }) } },
+            {
+                val earfcns = chosen.map { it.earfcn }.distinct().sorted()
+                if (earfcns.size > 1) {
+                    onChannels?.invoke(earfcns)
+                } else {
+                    chosen.firstOrNull()?.let { first -> onLock(first.earfcn, chosen.map { it.pci }.filter { it >= 0 }) }
+                }
+            },
             height = 36.dp, enabled = !busy && chosen.isNotEmpty() && chosen != locked.toSet(),
         )
     }

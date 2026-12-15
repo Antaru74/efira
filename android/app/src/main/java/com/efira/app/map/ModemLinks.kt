@@ -4,6 +4,7 @@ import com.efira.app.EfiraApp
 import com.efira.app.modem.ModemState
 import com.efira.app.modem.ResolvedCell
 import com.efira.app.modem.ResolvedSim
+import com.efira.app.modem.log.Cursor
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
@@ -60,6 +61,17 @@ object ModemLinks {
     }
 
     /**
+     * How long the phone's dot (with the camera tied to it, MapEngine.tie) takes to a new place, ms. A picked moment
+     * ([Cursor.sought]) is shown almost at once: scrubbing brings a place every few frames, and a longer move would
+     * trail behind it. Playback moves for the time to the next fix (one a second) at its speed.
+     */
+    private fun moveMs(cursor: Cursor?): Int = when {
+        cursor == null -> MapEngine.MOVE_MS
+        cursor.sought -> MapEngine.QUICK_MOVE_MS
+        else -> (1000 / cursor.speed).coerceIn(MapEngine.QUICK_MOVE_MS, MapEngine.MOVE_MS)
+    }
+
+    /**
      * Draws the phone's dot and its lines on [engine] until cancelled, for the moment the modem page shows: live, or
      * held (a log, the lock). [lines]: draw the lines, else only the dot. [slots]: SIMs whose tracks the map draws
      * (ModemMapHost.slots); only their lines are drawn; null: all. Readings (four a second with root) go straight to
@@ -70,9 +82,9 @@ object ModemLinks {
         var shownLat = Double.NaN
         var shownLon = Double.NaN
         val player = services.modemPlayer
-        // Each state, flagged if it is a held moment (log, lock) rather than live.
+        // Each state, with its cursor if it is a held moment (log, lock) rather than live.
         val shown = combine(services.modem.state, player.cursor, player.frame) { live, cursor, frame ->
-            if (cursor == null || frame == null) live to false else frame.state to true
+            if (cursor == null || frame == null) live to null else frame.state to frame.cursor
         }
         combine(shown, slots) { moment, picked -> moment to picked }.collect { (moment, picked) ->
             val (state, held) = moment
@@ -87,8 +99,8 @@ object ModemLinks {
             if (place != null && (place.lat != shownLat || place.lon != shownLon)) {
                 shownLat = place.lat
                 shownLon = place.lon
-                engine.setMyLocation(place.lat, place.lon)
-            } else if (place == null && held && !shownLat.isNaN()) {
+                engine.setMyLocation(place.lat, place.lon, moveMs(held))
+            } else if (place == null && held != null && !shownLat.isNaN()) {
                 // A log moment before its first fix: no position yet, rather than the current one.
                 shownLat = Double.NaN
                 shownLon = Double.NaN

@@ -177,6 +177,8 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
     var noFiles by remember { mutableStateOf(false) }
     var seriesFiles by remember { mutableStateOf(false) }
     var sent by remember { mutableStateOf<SentCapability?>(null) }
+    // Without files of its own: LTE CA the modem keeps in NV, from its carrier configuration (Exynos 5123, 5300).
+    var modemLte by remember(slot) { mutableStateOf<com.efira.app.modem.sec.ModemLteCa?>(null) }
     // Series files: EN-DC and NR CA of this phone's hardware variant, once its last answer confirms the variant.
     var variant by remember { mutableStateOf<VariantCombos?>(null) }
     var sentShare by remember { mutableStateOf<Pair<SentCapability, Pair<com.efira.app.modem.qc.CaComboSet, ComboSource>>?>(null) }
@@ -338,6 +340,12 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
     }
     // Series files: a new answer may come with a new log of the modem's, so the files are read again.
     LaunchedEffect(sent?.message) { if (shannon && files?.series != null && sent != null) readFiles() }
+    // The modem's own LTE CA, once it is known to have no files of this phone's; again after the SIM registers anew,
+    // when the modem may have loaded another carrier's configuration.
+    LaunchedEffect(shannon && noFiles, slot, sent?.message) {
+        if (!shannon || !noFiles) return@LaunchedEffect
+        modemLte = runCatching { modem.shannonModemLte(slot ?: 0) }.getOrNull()
+    }
     // Combinations from a UE Capability Information are shared as Signaling shares them: with where they went; those of
     // the phone's variant ([variant]) as the files' are.
     val sentMode = shannon && noFiles
@@ -352,11 +360,22 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
         }
     }
     val sentShared = sentShare?.takeIf { it.first === sent }?.second
-    val fromSent = sentMode && viaVariant == null
+    // With the modem's own LTE CA, the lists go as files' do: its confseqs, and EN-DC and NR CA from the answer.
+    val own = modemLte.takeIf { sentMode && viaVariant == null }
+    val ownSet = own?.let { lte ->
+        com.efira.app.modem.qc.CaComboSet(lte.combos, sent?.overview?.endc, sent?.overview?.nrca, null, null, emptySet(), sent?.message?.at ?: lte.at, emptyList(), files = lte.files.map { it.first })
+    }
+    val fromSent = sentMode && viaVariant == null && own == null
     ComboShareSheet(
         if (fromSent) sharing && sentShared != null else sharing, { sharing = false },
-        when { viaVariant != null -> viaVariant.set; fromSent -> sentShared?.first; else -> set }, shown,
-        if (fromSent) emptyList() else files?.takeIf { shannon }?.sources.orEmpty(), if (fromSent) sentShared?.second else null,
+        when { viaVariant != null -> viaVariant.set; ownSet != null -> ownSet; fromSent -> sentShared?.first; else -> set }, shown,
+        when {
+            own != null -> own.files
+            viaVariant?.modemLte != null -> files?.sources.orEmpty() + viaVariant.modemLte.files
+            fromSent -> emptyList()
+            else -> files?.takeIf { shannon }?.sources.orEmpty()
+        },
+        if (fromSent) sentShared?.second else null,
     )
     androidx.activity.compose.BackHandler(shannon && editing && shannonShown == CapsPart.CA) { editing = false }
     CompositionLocalProvider(LocalCapsBottom provides bottom) {
@@ -370,7 +389,7 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
             if (mediatek && part == CapsPart.SIM && !waitsForShizuku) HeaderIcon(R.drawable.ic_refresh, stringResource(R.string.modem_caps_reread)) { read() }
             if (visible && !mediatek) {
                 if (shannon) {
-                    if (shannonShown == CapsPart.CA && (if (sentMode) sent != null else set != null && !set.empty)) HeaderIcon(R.drawable.ic_share, stringResource(R.string.modem_caps_share)) { sharing = true }
+                    if (shannonShown == CapsPart.CA && (if (sentMode) sent != null || modemLte != null else set != null && !set.empty)) HeaderIcon(R.drawable.ic_share, stringResource(R.string.modem_caps_share)) { sharing = true }
                     if (shannonShown == CapsPart.CA && files != null && files?.series == null && !editing) HeaderIcon(R.drawable.ic_edit, stringResource(R.string.uecap_edit)) { editing = true }
                     // Without files there is nothing to reread: the lists follow the session by themselves.
                     if (shannonShown == CapsPart.CA && !sentMode) HeaderIcon(R.drawable.ic_refresh, stringResource(R.string.modem_caps_reread)) { readFiles() }
@@ -385,18 +404,7 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
                         }
                     }
                     part == CapsPart.MODEM || part == CapsPart.SIM -> HeaderIcon(R.drawable.ic_refresh, stringResource(R.string.modem_caps_reread)) { read() }
-                    // The EFS lock: closed is read-only, open allows writes.
-                    part == CapsPart.EFS -> {
-                        val tint = if (efsLock.open) colors.amber else colors.foreground
-                        Row(
-                            Modifier.height(40.dp).pressable({ efsLock.toggle() }, shape = RoundedCornerShape(20.dp), pressedScale = 0.96f).padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            AppIcon(if (efsLock.open) R.drawable.ic_unlock else R.drawable.ic_lock, tint = tint, size = 18.dp)
-                            Spacer(Modifier.width(6.dp))
-                            Text(stringResource(if (efsLock.open) R.string.efs_lock else R.string.efs_unlock), style = AppType.xsMedium, color = tint, maxLines = 1)
-                        }
-                    }
+                    part == CapsPart.EFS -> EfsLockButton(efsLock)
                     else -> Unit
                 }
             }
@@ -505,7 +513,7 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
                                     label = "shannonNoFiles",
                                 ) { without ->
                                     if (without) {
-                                        Column(Modifier.fillMaxSize()) { SentCombos(modem, slot, seriesFiles, files?.series, { sent = it }, { variant = it }) { shown = it } }
+                                        Column(Modifier.fillMaxSize()) { SentCombos(modem, slot, seriesFiles, files?.series, modemLte, { sent = it }, { variant = it }) { shown = it } }
                                     } else {
                                         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = LocalCapsBottom.current)) {
                                             Spacer(Modifier.height(8.dp))

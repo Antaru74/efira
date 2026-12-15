@@ -151,9 +151,11 @@ class Shutter internal constructor(private val context: Context, private val sco
     /** Kinds of the pop-ups on the pages ([shotPopup]), one per bar. */
     internal val popups = ArrayList<ShotPopup>()
 
-    /** Top of the pop-up column in the window and its height, px, as last laid out ([popupColumn]). */
-    internal var popupsTop = 0f
-    internal var popupsHeight = 0
+    /** Bottom system bar inset left out of the shot being taken, px; set before [asShot]. */
+    internal var cutBottom = 0
+
+    /** The pop-up column ([popupColumn]); asked for its place when needed, as it moves in a shot ([shotDrop]). */
+    internal var popupsAt: LayoutCoordinates? = null
 
     /** Number of shots taken; drives the shutter's squeeze. */
     internal var taken by mutableIntStateOf(0)
@@ -165,6 +167,7 @@ class Shutter internal constructor(private val context: Context, private val sco
         val dark = pagesDark?.invoke() ?: theme
         val node = source?.takeIf { it.isAttached } ?: return
         busy = true
+        cutBottom = bottom
         scope.launch {
             // If a full page follows, it removes the still when done.
             var long = false
@@ -253,6 +256,8 @@ class Shutter internal constructor(private val context: Context, private val sco
      * identities in that frame's layout; null if no frame comes.
      */
     private suspend fun takeFrame(node: ShotSourceNode, frames: ShotFrames, top: Int, bottom: Int, density: Float): Bitmap? {
+        // What stands over the pop-ups follows their height in the shot a frame later.
+        if (popups.isNotEmpty()) repeat(2) { withFrameNanos {} }
         val layer = withTimeoutOrNull(RECORD_WAIT_MS) { node.record() } ?: return null
         // Read at once: nested layers may draw again in the next frames.
         val drawn = withTimeoutOrNull(RECORD_WAIT_MS) { frames.read(layer) } ?: return null
@@ -352,6 +357,7 @@ class Shutter internal constructor(private val context: Context, private val sco
     private suspend fun takeLong(shot: Shot): LongPage {
         val node = source?.takeIf { it.isAttached } ?: error(context.getString(R.string.shot_long_gone))
         longTaking = true
+        cutBottom = shot.bottom
         // Frames read without RenderThread readback (ShotFrames).
         val frames = shotFrames(Density(context))
         try {
@@ -386,8 +392,9 @@ class Shutter internal constructor(private val context: Context, private val sco
         popupsAsShown = all
         try {
             val frame = grab()
-            val top = if (popupsHeight > 0) (popupsTop - node.origin.y).roundToInt() else frame.height
-            return PopupFrame(frame, top, if (popupsHeight > 0) top + popupsHeight + footMargin() else top)
+            val place = popupsAt?.takeIf { it.isAttached && it.size.height > 0 } ?: return PopupFrame(frame, frame.height, frame.height)
+            val top = (place.positionInWindow().y - node.origin.y).roundToInt()
+            return PopupFrame(frame, top, top + place.size.height + footMargin())
         } finally {
             asShot = false
             popupsAsShown = false
@@ -525,8 +532,6 @@ class Shutter internal constructor(private val context: Context, private val sco
         const val RECORD_WAIT_MS = 1_000L
         /** Longest full page, px (about five screens); of a longer page, this much around the visible part. */
         const val MOST_PX = 12_000
-        /** Background kept under a full page's last content: the pages' side margin. */
-        val FOOT_MARGIN = 12.dp
         /**
          * Top of a scroll's viewport never taken as new rows: content may be drawn over it (the serving panel's
          * rounded foot reaches 14 dp over the modem pages, underPanel).
@@ -538,6 +543,9 @@ class Shutter internal constructor(private val context: Context, private val sco
         const val LAND_WAIT_MS = 1_200L
     }
 }
+
+/** Background kept under a shot's pop-ups and a full page's last content: the pages' side margin. */
+internal val FOOT_MARGIN = 12.dp
 
 @Composable
 fun rememberShutter(settings: Settings): Shutter {

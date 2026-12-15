@@ -174,7 +174,7 @@ static int write_raw(int fd, const char *in) {
  * look like, without a capture tool. */
 #define RAWS_KEEP 3
 static int write_raws(int fd) {
-    size_t cap = (size_t)NCODES * ((size_t)RAWS_KEEP * (2 * RAW_MAX + 96) + 64) + 128 + (3 * HEADS + MD_HEADS) * (2 * HEAD_BYTES + 40) + MD_KINDS * 48 + 512;
+    size_t cap = (size_t)NCODES * ((size_t)RAWS_KEEP * (2 * RAW_MAX + 96) + 64) + 128 + (3 * HEADS + MD_HEADS) * (2 * HEAD_BYTES + 40) + MD_KINDS * 48 + LISTED_MOST * 40 + 768;
     char *out = malloc(cap);
     if (!out) return -1;
     size_t n = 0;
@@ -194,7 +194,19 @@ static int write_raws(int fd) {
     /* The route to the modem (the helper's own memory-device session alone, or DCI) and the session's state; the first
      * bytes of the newest DCI packets per client (before the subscription header is stripped) and of the MD stream's
      * first packets: what a modem sends when the SIMs cannot be told apart */
-    n += (size_t)snprintf(out + n, cap - n, "\"route\":\"%s\",\"md_dev\":\"%s\",\"md\":\"%s\",\"heads\":{", md_only ? "md" : "dci", md_dev, md_state);
+    n += (size_t)snprintf(out + n, cap - n, "\"route\":\"%s\",\"md_dev\":\"%s\",\"md\":\"%s\",", md_only ? "md" : "dci", md_dev, md_state);
+    /* Whether the modem has joined the kernel's DIAG driver (efira-diagd.c modem_probe): the verdict, the probe's
+     * answers, the driver's DCI list, how many probes and how long ago the last; then the DIAG servers on QRTR
+     * ([instance, node, port] each; null when the name service could not be asked). */
+    n += (size_t)snprintf(out + n, cap - n, "\"modem_diag\":\"%s\",\"probe\":[%d,%d],\"dci_modem\":[%d,%d],\"probes\":%ld,\"probe_ago\":%ld,\"qrtr_diag\":",
+                          modem_diag_word(), probe_said[0], probe_said[1], probe_dci[0], probe_dci[1], n_probes,
+                          probe_ms ? now_ms() - probe_ms : -1);
+    if (raws_listed_n < 0) n += (size_t)snprintf(out + n, cap - n, "null");
+    for (int i = 0; i < raws_listed_n; i++)
+        n += (size_t)snprintf(out + n, cap - n, "%s[%u,%u,%u]%s", i ? "," : "[", raws_listed[i][0], raws_listed[i][1], raws_listed[i][2],
+                              i == raws_listed_n - 1 ? "]" : "");
+    if (raws_listed_n == 0) n += (size_t)snprintf(out + n, cap - n, "[]");
+    n += (size_t)snprintf(out + n, cap - n, ",\"heads\":{");
     for (int src = 0; src < 4; src++) {
         const struct head *ring = src < 2 ? dci_heads[src] : src == 2 ? md_heads : ev_heads;
         const uint32_t size = src == 2 ? MD_HEADS : HEADS;
@@ -213,7 +225,8 @@ static int write_raws(int fd) {
         out[n++] = ']';
     }
     /* Packet kinds the memory-device session has seen (diag_md.h): "98.1 10" a log behind a version 1 header,
-     * "98.2+4 10" one behind a header four bytes longer, "- 73" a packet with no header, "- 9e.1 B8DD" an async B8DD
+     * "98.2+4 10" one behind a header four bytes longer, "- 73" a packet with no header, "kernel 000002" a packet of
+     * the kernel's that is not the stream (type 0x2, a log mask update), "- 9e.1 B8DD" an async B8DD
      * log passed on, "… cut" one not whole in its packet, "… enc" an encrypted one. */
     n += (size_t)snprintf(out + n, cap - n, "},\"md_kinds\":{");
     for (int i = 0; i < md_kinds_heard_n; i++) {
@@ -222,7 +235,8 @@ static int write_raws(int fd) {
         if (k->wrapped && k->more) snprintf(header, sizeof header, "98.%u+%u", k->ext, k->more);
         else if (k->wrapped) snprintf(header, sizeof header, "98.%u", k->ext);
         if (k->command == 0x9E) snprintf(inner, sizeof inner, ".%u %04X%s", k->version, k->code, k->cut == 1 ? " cut" : k->cut == 2 ? " enc" : "");
-        n += (size_t)snprintf(out + n, cap - n, "%s\"%s %02x%s\":%u", i ? "," : "", header, k->command, inner, k->count);
+        if (k->wrapped == 2) n += (size_t)snprintf(out + n, cap - n, "%s\"kernel %02X%04X\":%u", i ? "," : "", k->version, k->code, k->count);
+        else n += (size_t)snprintf(out + n, cap - n, "%s\"%s %02x%s\":%u", i ? "," : "", header, k->command, inner, k->count);
     }
     n += (size_t)snprintf(out + n, cap - n, "},\"logs\":[");
     for (int k = 0; k < NCODES; k++) {

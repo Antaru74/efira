@@ -285,6 +285,17 @@ object RemoteStatus {
         if (state.startedAt > 0) put("startedAt", state.startedAt)
         if (state.endedAt > 0) put("endedAt", state.endedAt)
         state.result?.let { put("result", it.toJson()) }
+        // Repeated tests: `running` stays true between two of them, with `phase` the last one's end.
+        state.series?.let { series ->
+            put("series", buildJsonObject {
+                put("tests", series.tests)
+                put("failed", series.failed)
+                put("bytes", series.bytes)
+                put("startedAt", series.startedAt)
+                if (series.waiting) put("nextAt", series.nextAt)
+                series.end?.let { put("end", it.name.lowercase()) }
+            })
+        }
     }
 
     /**

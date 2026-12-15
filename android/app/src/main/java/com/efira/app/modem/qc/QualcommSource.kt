@@ -70,6 +70,8 @@ class QualcommSource(
     /** From the DIAG helper's last report: idle time (null if unknown) and logs since start; plus what they mean. */
     private var diagQuiet: Long? = null
     private var diagLogs = 0L
+    /** The helper found the modem missing from the kernel's DIAG driver (modemd/efira-diagd.c modem_probe). */
+    private var diagAbsent = false
     private val diagWatch = DiagWatch()
     private val logsRetry = LogsRetry()
 
@@ -908,8 +910,18 @@ class QualcommSource(
                 diag.stop()
                 diagMd = "off"
             }
-            diagProblem?.let { com.efira.app.modem.ModemJournal.add("DIAG back (it was: $it)") }
-            diagProblem = null
+            // A modem that never joined the kernel's DIAG driver sends no log to any reader; the helper keeps checking
+            // and says when it joins.
+            diagAbsent = reply.optString("modem_diag") == "absent"
+            if (diagAbsent) {
+                if (diagProblem != MODEM_OFF_DIAG) {
+                    com.efira.app.modem.ModemJournal.add("DIAG: $MODEM_OFF_DIAG (the driver's DCI list on the SoC and an external modem: ${reply.optJSONArray("dci_modem")}; a modem command over DCI on subsystem 0x13 and 0x3E: ${reply.optJSONArray("probe")}, 1007 = no peripheral registered it)")
+                }
+                diagProblem = MODEM_OFF_DIAG
+            } else {
+                diagProblem?.let { com.efira.app.modem.ModemJournal.add("DIAG back (it was: $it)") }
+                diagProblem = null
+            }
             line
         } catch (failure: Exception) {
             // No vendor libdiag, a layout the helper doesn't know, or the helper gone: retried later.
@@ -918,6 +930,7 @@ class QualcommSource(
             diagProblem = problem
             diagRetryAt = now + DIAG_RETRY_MS
             diagQuiet = null
+            diagAbsent = false
             null
         }
     }
@@ -937,14 +950,19 @@ class QualcommSource(
         diagProblem = problem
         diagRetryAt = now + COMMANDS_ONLY_ASK_MS
         diagQuiet = null
+        diagAbsent = false
         if (logsRetry.due(android.os.SystemClock.elapsedRealtime(), reply.optBoolean("retry", true))) {
             com.efira.app.modem.ModemJournal.add("DIAG reads no logs: the helper is started again to try for them")
             diag.stop()
         }
     }
 
-    /** A DIAG helper silent while a SIM is on a cell is stopped ([DiagWatch]); the next round starts a new one. */
+    /**
+     * A DIAG helper silent while a SIM is on a cell is stopped ([DiagWatch]); the next round starts a new one. Not while
+     * the modem is missing from the kernel's DIAG driver: a new helper would find the same, and this one keeps checking.
+     */
     private fun watchDiag(onCell: Boolean) {
+        if (diagAbsent) return
         val quiet = diagQuiet
         if (!diagWatch.due(android.os.SystemClock.elapsedRealtime(), quiet, diagLogs, onCell)) return
         com.efira.app.modem.ModemJournal.add("DIAG silent for ${(quiet ?: 0) / 1000} s on a cell ($diagLogs logs before): the helper is started again")
@@ -996,7 +1014,10 @@ class QualcommSource(
 
     private companion object {
         /** modemd/efira-diagd.c HELPER_VERSION, bumped on every change; a running helper with another is replaced. */
-        const val DIAG_HELPER_VERSION = "efira-85"
+        const val DIAG_HELPER_VERSION = "efira-88"
+
+        /** [diagProblem] while the modem is missing from the kernel's DIAG driver. */
+        const val MODEM_OFF_DIAG = "the modem is not connected to the phone's DIAG driver, so no app can read its logs on this system; levels come from QMI"
 
         /** Max bytes the helper reads from a file in one reply, and takes in one request (modemd/diag_efs.h). */
         const val READ_PIECE = 65_536

@@ -102,11 +102,14 @@ object LogFormat {
         if (version > VERSION) throw NewerFormat(version)
     }
 
-    /** Reads [file]'s header and the location of each whole chunk; throws if it is not a modem log. */
-    fun open(file: File): OpenedLog = RandomAccessFile(file, "r").use { open(it.channel) }
+    /**
+     * Reads [file]'s header and the location of each whole chunk; throws if it is not a modem log. Without [openEnd]
+     * the open end is left out unread: a log being written rewrites it at any moment.
+     */
+    fun open(file: File, openEnd: Boolean = true): OpenedLog = RandomAccessFile(file, "r").use { open(it.channel, openEnd) }
 
     /** [open] through [channel], for a log in a folder the app reaches only through the provider. */
-    fun open(channel: FileChannel): OpenedLog {
+    fun open(channel: FileChannel, openEnd: Boolean = true): OpenedLog {
         val input = ChannelInput(channel)
         val start = ByteArray(MAGIC.size + 6)
         input.readFully(start)
@@ -129,6 +132,7 @@ object LogFormat {
             val source = ByteSource(header)
             val magic = source.u32()
             if (magic == OPEN_MAGIC) {
+                if (!openEnd) break
                 // The open end: decoded to learn its times.
                 val data = at + OPEN_HEADER
                 val raw = ByteArray((length - data).toInt()).also { input.seek(data); input.readFully(it) }

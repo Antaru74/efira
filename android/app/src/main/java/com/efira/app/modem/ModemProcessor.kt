@@ -81,7 +81,7 @@ class ModemProcessor(
     private var portsMoved = false
     private val accesses = RachTracker()
     private val sessions = SessionTracker()
-    private val calls = VolteTracker()
+    private val calls = VolteTracker(::decodeOnce)
     private val before = HashMap<Int, SimRadio>()
     private val shell = HashMap<Int, ShellStats>()
     private val androidSides = HashMap<Int, AndroidSide>()

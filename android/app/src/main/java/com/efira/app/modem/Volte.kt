@@ -1,5 +1,6 @@
 package com.efira.app.modem
 
+import com.efira.app.modem.asn1.AsnNode
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
 
@@ -31,6 +32,16 @@ data class RtpStream(
      */
     val modemDropped: Long? = null,
     val modemLate: Long? = null,
+    /**
+     * Payload size of the last speech packet, bytes, for [speechBySize] (Shannon: the modem names no codec rate); held
+     * through silence from helper v40, before it the last packet's. Null elsewhere.
+     */
+    val speechBytes: Int? = null,
+    /**
+     * What the LTE voice bearer added to each packet, bytes on average over about a second: the PDCP header and the IP,
+     * UDP and RTP headers as compressed (Shannon, helper v41; held through silence). Null elsewhere. For [rohcRate].
+     */
+    val headerBytes: Double? = null,
 ) {
     /** Payload bit rate over the window, kbit/s (speech only, without headers). */
     val kbps: Double? get() = bytes?.let { if (spanMs > 0) it * 8.0 / spanMs else 0.0 }
@@ -94,6 +105,12 @@ data class VolteCall(
     val updatedAt: Long,
     /** The access the phone last named in the dialog (P-Access-Network-Info); null before it did. */
     val access: ImsVoice? = null,
+    /** Payload types of that SDP with hf-only=1 (EVS: every payload in the header-full format). */
+    val headerFull: Set<Int> = emptySet(),
+    /** The media runs over IPv6, by the SDP's connection line; null before an SDP. */
+    val ipv6: Boolean? = null,
+    /** PDCP header size of the call's bearer, bytes, where RRC set it up with RoHC; null without RoHC or before that. */
+    val rohcPdcpBytes: Int? = null,
 ) {
     /** True while the call is up or just ended, so its RTP belongs to this SIM. */
     fun live(now: Long): Boolean = state == CallState.CALLING || state == CallState.RINGING || state == CallState.CONNECTED || now - updatedAt < LINGER_MS
@@ -110,6 +127,57 @@ data class VolteCall(
  */
 fun callTechnology(rtp: ImsVoice?, sip: ImsVoice?, registered: ImsVoice?, nr: Boolean): ImsVoice =
     rtp ?: sip ?: registered?.takeIf { it == ImsVoice.WIFI || it == ImsVoice.CROSS_SIM } ?: if (nr) ImsVoice.NR else ImsVoice.LTE
+
+/**
+ * The codec and rate of an RTP payload of [bytes] that holds one speech frame of [encoding] (the SDP's, "AMR-WB/16000"),
+ * named as the modems name them ("AMR-WB 12.65", "EVS 13.2", "EVS IO 12.65"); null for a silence descriptor, several
+ * frames, a size no single frame has, or any EVS payload under [headerFull] (hf-only=1).
+ *
+ * AMR and AMR-WB (RFC 4867): bandwidth-efficient, 4 bits CMR + 6 bits ToC + the frame, in whole bytes; octet-aligned,
+ * a byte each for CMR and ToC + the frame in whole bytes. Frame bits: TS 26.101 and TS 26.201. Within one codec no two
+ * modes share a size in either layout. EVS: only the compact format's sizes (TS 26.445 Table A.1); 7 bytes is either
+ * 2.8 kbit/s or an AMR-WB IO silence descriptor, and the header-full format's sizes depend on its optional bytes.
+ */
+fun speechBySize(encoding: String, bytes: Int, headerFull: Boolean = false): String? {
+    val name = encoding.substringBefore('/').trim().uppercase()
+    fun amr(bits: IntArray, rates: List<String>): String? {
+        val mode = bits.indexOfFirst { (10 + it + 7) / 8 == bytes || 2 + (it + 7) / 8 == bytes }
+        return if (mode < 0) null else "$name ${rates[mode]}"
+    }
+    return when (name) {
+        "AMR" -> amr(AMR_BITS, AMR_KBPS)
+        "AMR-WB" -> amr(AMR_WB_BITS, AMR_WB_KBPS)
+        "EVS" -> if (headerFull) null else EVS_PRIMARY_BYTES[bytes]?.let { "EVS $it" } ?: EVS_IO_BYTES[bytes]?.let { "EVS IO $it" }
+        else -> null
+    }
+}
+
+/**
+ * The RoHC rate where the modem reports none, from [headerBytes] ([RtpStream.headerBytes]): compressed IP, UDP and RTP
+ * headers against the original ones (40 bytes over IPv4, 60 over IPv6), %. Null unless RRC set the call's bearer up with
+ * RoHC and the SDP named the IP version, or where the headers have not shrunk (a call's first packets go uncompressed).
+ */
+fun rohcRate(headerBytes: Double?, call: VolteCall?): Double? {
+    val pdcp = call?.rohcPdcpBytes ?: return null
+    val original = if (call.ipv6 ?: return null) 60 else 40
+    return headerBytes?.let { 100 * (it - pdcp) / original }?.takeIf { it > 0 && it < 100 }
+}
+
+private val AMR_BITS = intArrayOf(95, 103, 118, 134, 148, 159, 204, 244)
+private val AMR_KBPS = listOf("4.75", "5.15", "5.90", "6.70", "7.40", "7.95", "10.20", "12.20")
+private val AMR_WB_BITS = intArrayOf(132, 177, 253, 285, 317, 365, 397, 461, 477)
+private val AMR_WB_KBPS = listOf("6.60", "8.85", "12.65", "14.25", "15.85", "18.25", "19.85", "23.05", "23.85")
+
+/** EVS compact format: payload bytes of one primary frame, by rate (6 bytes, the SID, left out). */
+private val EVS_PRIMARY_BYTES = mapOf(
+    18 to "7.2", 20 to "8.0", 24 to "9.6", 33 to "13.2", 41 to "16.4", 61 to "24.4",
+    80 to "32.0", 120 to "48.0", 160 to "64.0", 240 to "96.0", 320 to "128.0",
+)
+
+/** EVS compact format: payload bytes of one AMR-WB IO frame with its 3-bit CMR, by rate. */
+private val EVS_IO_BYTES = mapOf(
+    17 to "6.60", 23 to "8.85", 32 to "12.65", 36 to "14.25", 40 to "15.85", 46 to "18.25", 50 to "19.85", 58 to "23.05", 60 to "23.85",
+)
 
 /** Minimal SIP text parsing for call tracking. */
 class SipText(text: String) {
@@ -157,6 +225,17 @@ class SipText(text: String) {
         type to rest.substringAfter(' ').trim()
     }.toMap()
 
+    /** Payload types whose a=fmtp has hf-only=1 (TS 26.445 A.3.2.1). */
+    val headerFull: Set<Int> = lines.filter { it.startsWith("a=fmtp:") }.mapNotNull { line ->
+        val rest = line.removePrefix("a=fmtp:")
+        rest.substringBefore(' ').toIntOrNull()?.takeIf {
+            rest.substringAfter(' ').split(';').any { part -> part.trim().replace(" ", "").equals("hf-only=1", ignoreCase = true) }
+        }
+    }.toSet()
+
+    /** The SDP's connection address is IPv6 (false: IPv4); null without an SDP. */
+    val ipv6: Boolean? = lines.firstOrNull { it.startsWith("c=IN IP") }?.startsWith("c=IN IP6")
+
     /** Display name: the method, or the status code and text. */
     val name: String get() = method ?: statusText ?: "SIP"
 
@@ -196,9 +275,10 @@ class SipText(text: String) {
 
 /**
  * Tracks each SIM's calls from SIP (Shannon: IMS messages, common 0x03; Qualcomm: 0x156E). Only call dialogs are
- * followed (CSeq of INVITE and what follows it); registration and subscriptions are ignored.
+ * followed (CSeq of INVITE and what follows it); registration and subscriptions are ignored. While a call is on, the RRC
+ * ([decode]) that sets up its bearer gives [VolteCall.rohcPdcpBytes].
  */
-class VolteTracker {
+class VolteTracker(private val decode: (L3Message) -> AsnNode? = { null }) {
     private val calls = HashMap<Int, VolteCall>()
 
     @Synchronized
@@ -207,6 +287,7 @@ class VolteTracker {
     /** Whether the message changed a call. */
     @Synchronized
     fun on(message: L3Message): Boolean {
+        if (message.layer == L3Layer.LTE_RRC || message.layer == L3Layer.NR_RRC) return onBearer(message)
         if (message.layer != L3Layer.SIP) return false
         val sip = SipText(String(message.pdu, Charsets.UTF_8))
         val callId = sip.callId ?: return false
@@ -232,6 +313,8 @@ class VolteTracker {
             state = state,
             video = start.video || sip.video,
             codecs = if (sip.codecs.isNotEmpty()) sip.codecs else start.codecs,
+            headerFull = if (sip.codecs.isNotEmpty()) sip.headerFull else start.headerFull,
+            ipv6 = sip.ipv6 ?: start.ipv6,
             updatedAt = message.at,
             // The phone's own messages only: a value in a message to it need not be its own access.
             access = sip.access?.takeIf { message.uplink != false } ?: start.access,
@@ -239,7 +322,27 @@ class VolteTracker {
         return true
     }
 
+    /** The call's bearer: on LTE the unacknowledged one, on NR the one with RoHC. */
+    private fun onBearer(message: L3Message): Boolean {
+        if (message.uplink == true || message.name !in RECONFIGURATIONS) return false
+        val slot = message.sim - 1
+        val call = calls[slot]?.takeIf { it.state != CallState.ENDED && it.state != CallState.FAILED } ?: return false
+        val lte = message.layer == L3Layer.LTE_RRC
+        val bearer = decode(message)?.find("drb-ToAddModList")?.children?.firstOrNull { it.find(if (lte) "rlc-UM" else "rohc") != null } ?: return false
+        val number = bearer.find(if (lte) "pdcp-SN-Size" else "pdcp-SN-SizeUL")?.value
+        val bytes = if (bearer.find("rohc") == null) null else when (number) {
+            "len7bits" -> 1
+            "len12bits" -> 2
+            "len18bits" -> 3
+            else -> null
+        }
+        if (bytes == call.rohcPdcpBytes) return false
+        calls[slot] = call.copy(rohcPdcpBytes = bytes)
+        return true
+    }
+
     private companion object {
+        val RECONFIGURATIONS = setOf("RRC Connection Reconfiguration", "RRC Reconfiguration")
         val CALL_METHODS = setOf("INVITE", "PRACK", "UPDATE", "ACK", "BYE", "CANCEL", "INFO")
     }
 }

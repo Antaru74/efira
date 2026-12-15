@@ -1,5 +1,24 @@
 # What's new in Efira for Android
 
+## v1.6-beta (1199) · 2026-12-15
+
+- Modem logs: marks on the timeline and the map — tap one to jump to it; trim a log to the part you need.
+- Map: scrubbing a log moves the dot and the camera together at once.
+- Stations and cells: export the track as CSV.
+- Signalling and Events: an arrow back to the newest.
+- Speed test: «Repeat» runs tests one after another, with a pause and a data limit.
+- Options: Timing Advance step of 78 or 144m, without root.
+- EFS: a warning before editing, with a backup of the modem partitions.
+- Hidden identifiers: also TMSI inside GUTI and 5G-GUTI, phone numbers of calls and SMS, and SIP Call ID.
+- Pixel: LTE lock on several channels and NR SA lock; on Pixel 8/8a also LTE/NR bands and 2G/3G.
+- Pixel 6–8: Info → CA shows the modem's full LTE CA list.
+- Pixel: VoLTE codec rate and RoHC rate.
+- MediaTek without root: a band lock the phone doesn't follow is taken back, and the app says so.
+- A modem not connected to the phone's DIAG driver is named, instead of endless «Reading the modem's diagnostics…».
+- Fixed: a crash at start on Android 12 with «Hide in screenshots and recordings».
+- Wide screens (tablets, unfolded phones, desktop mode): Cell Table, the other pages and the map side by side; the map can go full screen.
+- Other fixes.
+
 ## v1.5-beta (1122) · 2026-12-14
 
 - Speed test: M-Lab servers — the nearest or a city from the list.

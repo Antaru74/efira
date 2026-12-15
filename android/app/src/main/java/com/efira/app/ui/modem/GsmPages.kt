@@ -318,8 +318,10 @@ internal fun GsmDedicatedPage(sim: ResolvedSim, info: GsmCellInfo?) {
     if (channel == null) Hint(stringResource(R.string.modem_gsm_dedicated_none))
 }
 
-/** A codec as the modem names it ("AMR-WB 12.65") plus its unit ("… kbps"); one without a rate stays as is. */
-internal fun kbpsNamed(codec: String): String = if (codec.lastOrNull()?.isDigit() == true) "$codec kbps" else codec
+/** A codec as the modem names it ("AMR-WB 12.65") for display ("AMR-WB/12.65 kbps"); one without a rate stays as is. */
+internal fun kbpsNamed(codec: String): String = codec.replace(CODEC_RATE, "/$1 kbps")
+
+private val CODEC_RATE = Regex(""" (\d+(?:\.\d+)?)$""")
 
 /** Speech frame quality names, by index. */
 private val SPEECH_QUALITY = listOf("Speech Good", "Speech Degraded", "Onset", "Speech Bad", "SID First", "SID Update", "SID Bad", "No Data")
@@ -328,14 +330,14 @@ private val AMR_NB_KBPS = listOf("4.75", "5.15", "5.90", "6.70", "7.40", "7.95",
 private val AMR_WB_KBPS = listOf("6.60", "8.85", "12.65", "14.25", "15.85", "18.25", "19.85", "23.05", "23.85")
 
 /**
- * The call's speech codec and rate in one direction ("AMR-WB 12.65 kbps"): DL from the frames' codec mode; UL from the
+ * The call's speech codec and rate in one direction ("AMR-WB/12.65 kbps"): DL from the frames' codec mode; UL from the
  * mode the uplink frames indicate, the [GsmSpeech.ulIndex]-th of the active codec set.
  */
 private fun speechRate(speech: GsmSpeech, down: Boolean): String? {
     return when (speech.channel) {
         27 -> amrRate("AMR-WB", AMR_WB_KBPS, speech, down, wide = true)
         11, 12 -> amrRate("AMR", AMR_NB_KBPS, speech, down, wide = false)
-        10 -> "HR 5.6 kbps"
+        10 -> "HR/5.6 kbps"
         else -> null
     }
 }
@@ -343,7 +345,7 @@ private fun speechRate(speech: GsmSpeech, down: Boolean): String? {
 private fun amrRate(name: String, rates: List<String>, speech: GsmSpeech, down: Boolean, wide: Boolean): String {
     val mode = if (down) speech.dlMode?.let { if (wide) it - 8 else it }
     else speech.ulIndex?.let { index -> speech.acsUl?.let { set -> (0..8).filter { set shr it and 1 == 1 }.getOrNull(index) } }
-    return mode?.let { rates.getOrNull(it) }?.let { "$name $it kbps" } ?: name
+    return mode?.let { rates.getOrNull(it) }?.let { "$name/$it kbps" } ?: name
 }
 
 /**

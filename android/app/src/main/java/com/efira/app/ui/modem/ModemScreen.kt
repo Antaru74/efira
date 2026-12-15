@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import com.efira.app.modem.ForcingCommand
+import com.efira.app.modem.taStepM
 import com.efira.app.modem.withAccessTa
 import com.efira.app.modem.withHeld
 import com.efira.app.modem.withLteBands
@@ -107,6 +108,11 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.pager.PageSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Size
+import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -120,6 +126,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -221,6 +228,11 @@ fun ModemScreen(
     mapHost: ModemMapHost? = null,
     /** Opens a file-named cell's site on the map; null where there is no map. */
     onOpenFileSite: ((com.efira.app.modem.FileMatch) -> Unit)? = null,
+    /**
+     * The caller draws [mapHost]'s map under the page wherever it leaves room ([ModemNav.mapBeside]): a wide window
+     * then keeps the map in a column at the right (WideColumns).
+     */
+    mapBeside: Boolean = false,
 ) {
     val site = appColors
     CompositionLocalProvider(
@@ -228,7 +240,7 @@ fun ModemScreen(
         LocalOpenFileSite provides onOpenFileSite,
         com.efira.app.ui.settings.LocalCardOutline provides true,
     ) {
-        ModemPage(services, pageGlass, nav, onFullScreen, backLeavesApp, mapHost)
+        ModemPage(services, pageGlass, nav, onFullScreen, backLeavesApp, mapHost, mapBeside)
     }
 }
 
@@ -240,6 +252,7 @@ private fun ModemPage(
     onFullScreen: (Boolean) -> Unit,
     backLeavesApp: Boolean,
     mapHost: ModemMapHost?,
+    mapOffered: Boolean,
 ) {
     val colors = appColors
     val context = LocalContext.current
@@ -281,7 +294,31 @@ private fun ModemPage(
         val spring = FrameSpring(SCALE_STIFFNESS, 1f).apply { value = shownScale.floatValue * 100 }
         follow(spring, { scaleSet.value * 100 }) { shownScale.floatValue = it / 100 }
     }
+    // A wide window (a tablet, a desktop window, a phone on its side) puts the pages in columns (WideColumns).
+    val windowDp = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
+    val wanted = arrangement(windowDp.toFloat(), scale, mapOffered)
+    val columns = remember { WideColumns(wanted) { shownScale.floatValue } }
+    // A new column count with the same arrangement only moves the columns' widths.
+    SideEffect { if (columns.shown.like(wanted)) columns.columns = wanted.columns }
+    LaunchedEffect(wanted.wide, wanted.map, wanted.pinned) {
+        if (columns.shown.like(wanted)) return@LaunchedEffect
+        columns.fade.animateTo(0f, tween(COLUMNS_SWITCH_MS / 2))
+        // Out of sight, so the columns take their number at once.
+        columns.columnsShown.floatValue = wanted.columns.toFloat()
+        columns.columns = wanted.columns
+        columns.shown = wanted
+        columns.fade.animateTo(1f, tween(COLUMNS_SWITCH_MS / 2))
+    }
+    SideEffect { nav.mapBeside = columns.map }
+    LaunchedEffect(columns) {
+        snapshotFlow { columns.columns }.collectLatest { count ->
+            if (columns.columnsShown.floatValue == count.toFloat()) return@collectLatest
+            animate(columns.columnsShown.floatValue, count.toFloat(), animationSpec = tween(COLUMNS_SWITCH_MS, easing = HEAD_EASE)) { value, _ -> columns.columnsShown.floatValue = value }
+        }
+    }
     val rate by services.settings.modemRate.state.collectAsStateWithLifecycle()
+    val taStep by services.settings.modemTaStep.state.collectAsStateWithLifecycle()
+    val taStepM = state.source.taStepM(taStep)
     val chartSpan = remember { ChartSpan(services.settings.modemChartSpan) }
     val pageOrderText by services.settings.modemPageOrder.state.collectAsStateWithLifecycle()
     val pageOrders = remember(pageOrderText) { PageOrders.parse(pageOrderText) }
@@ -429,8 +466,15 @@ private fun ModemPage(
     LaunchedEffect(nav.section) { if (nav.section != ModemSection.MODEM) services.settings.modemBarHidden.set(false) }
     androidx.activity.compose.BackHandler(nav.section == ModemSection.MAP && nav.mapBare) { nav.mapBare = false }
     LaunchedEffect(nav.section) { if (nav.section != ModemSection.MAP) nav.mapBare = false }
+    val barHint = remember(services) { BarHint(services.settings) }
     val pageTap: () -> Unit = remember(nav, services) {
-        { if (nav.section == ModemSection.MODEM) services.settings.modemBarHidden.set(!services.settings.modemBarHidden.value) }
+        {
+            if (nav.section == ModemSection.MODEM) {
+                val hide = !services.settings.modemBarHidden.value
+                services.settings.modemBarHidden.set(hide)
+                if (hide) barHint.barHidden()
+            }
+        }
     }
     val moment: (Long) -> Unit = { at -> if (holding) player.seek(at) else player.hold(at) }
     val density = LocalDensity.current
@@ -438,6 +482,9 @@ private fun ModemPage(
     // The bars' room (with their 8 dp gaps), animated; read only at layout, as it changes every frame.
     val barsShown by rememberUpdatedState(holding || loading != null || speedShown || scriptShown || updateShown)
     val barRoom = remember { mutableStateOf(0.dp) }
+    // Own screenshots (ui/shot), where bars may be left out; barNow: the bars' height there too, px.
+    val inShot = com.efira.app.ui.shot.inShotFrame()
+    var barNow by remember { mutableIntStateOf(0) }
     LaunchedEffect(Unit) {
         follow(FrameSpring(stiffness = 1200f, damping = 1f), { if (barsShown) barHeight.value else 0f }) { barRoom.value = it.dp }
     }
@@ -564,6 +611,8 @@ private fun ModemPage(
     val barGone by androidx.compose.animation.core.animateFloatAsState(if (barAway) 1f else 0f, spring(dampingRatio = 1f, stiffness = 380f), label = "bar gone")
     val overBar = maxOf(12.dp, WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 4.dp) + 48.dp * (1f - barGone)
     var dots by remember { mutableStateOf<PageDots?>(null) }
+    // The list pages' scroll states by page index, for the arrow to the newest beside the dots (NewestArrow).
+    val listArrows = remember { mutableStateMapOf<Int, ListAt>() }
     var topBarBottom by remember { mutableFloatStateOf(0f) }
 
     var screenHeight by remember { mutableIntStateOf(0) }
@@ -648,7 +697,7 @@ private fun ModemPage(
             lock = when {
                 cursor?.log != null -> null
                 holding -> LockButton(held = true) { player.release() }
-                liveSession?.lastReadingAt != null -> LockButton(held = false) { player.hold() }
+                liveSession?.lastReadingAt != null -> LockButton(held = false) { player.hold(mark = services.settings.modemMarkOnHold.value) }
                 else -> null
             },
         )
@@ -661,12 +710,62 @@ private fun ModemPage(
     val headPanel = if (mapForm) sim?.takeIf { it.primary != null } else pagePanel
 
     val tabBottom = { origin.y + screenHeight - with(density) { overBar.toPx() } }
-    Box(Modifier.fillMaxSize().onGloballyPositioned { origin = it.positionInRoot() }.onSizeChanged { screenHeight = it.height }) {
+    // The map's page: the whole window, or in a wide window ([embedded]) the column beside the pages, under no head card
+    // and above the modem's own bars; its corner button opens it over the whole window and back.
+    @Composable
+    fun MapPage(host: ModemMapHost, embedded: Boolean) = ModemMapPage(
+        host, services, state, sims, sim, simPicked, ::pickSim,
+        voice = voiceOf(sim),
+        session = cursor?.session ?: liveSession,
+        cursor = cursor,
+        overBar = overBar,
+        onLive = { player.release() },
+        onHold = if (cursor == null && liveSession?.lastReadingAt != null) ({ player.hold(mark = services.settings.modemMarkOnHold.value) }) else null,
+        bare = !embedded && (nav.mapBare || car.on),
+        onBare = { bare ->
+            if (!embedded) {
+                if (car.on) carMark() else {
+                    nav.mapBare = bare
+                    if (bare) barHint.barHidden()
+                }
+            }
+        },
+        car = car.takeIf { it.on && !embedded },
+        indoor = indoor.takeIf { !embedded },
+        onMoment = moment,
+        // The map's title has no room for the log's name, so its replay bar shows it. Beside the pages, the page's own.
+        bars = { top, height ->
+            if (!embedded) ReplayBars(loading, cursor, revision, player, services, replayStash, StashPlace(scope, listOf(replayStash), top, tabBottom, height), logName = true)
+        },
+        replayStash = replayStash,
+        head = head,
+        embedded = embedded,
+        lift = { if (!embedded) 0 else if (inShot()) barNow else with(density) { barRoom.value.roundToPx() } },
+        onFullscreen = if (!columns.map) null else if (embedded) ({ nav.section = ModemSection.MAP }) else ({ nav.section = ModemSection.MODEM }),
+        fullscreen = !embedded,
+    )
+    // The map beside the pages: shown in the modem section, opened over the whole window in the map section.
+    val mapBeside = columns.map && mapHost != null
+    val mapUp = mapBeside && (nav.section == ModemSection.MODEM || nav.section == ModemSection.MAP)
+    val mapAlpha = androidx.compose.animation.core.animateFloatAsState(if (mapUp) 1f else 0f, androidx.compose.animation.core.tween(160), label = "map beside")
+    val mapThere by remember { derivedStateOf { mapAlpha.value > 0f } }
+    val mapExpand = androidx.compose.animation.core.animateFloatAsState(
+        if (nav.section == ModemSection.MAP) 1f else 0f, androidx.compose.animation.core.tween(HEAD_MORPH_MS, easing = HEAD_EASE), label = "map expand",
+    )
+    Box(Modifier.fillMaxSize().onGloballyPositioned { origin = it.positionInRoot() }.onSizeChanged { screenHeight = it.height; columns.width = it.width }) {
         // The page is the glass source, so no glass may sit inside it (it would blur itself); transparent over the map.
         val opaque by androidx.compose.animation.core.animateFloatAsState(
             if (nav.section == ModemSection.MAP && mapHost != null) 0f else 1f, androidx.compose.animation.core.tween(160), label = "modem-page",
         )
-        Box(Modifier.fillMaxSize().glassSource(pageGlass).background(colors.background.copy(alpha = colors.background.alpha * opaque)).windowInsetsPadding(WindowInsets.statusBars)) {
+        val page = colors.background
+        Box(
+            Modifier.fillMaxSize().glassSource(pageGlass).drawBehind {
+                // Over the map's column the page thins out as the map comes, in the modem section.
+                val map = columns.mapPx(this).toFloat()
+                drawRect(page, size = Size(size.width - map, size.height), alpha = page.alpha * opaque)
+                if (map > 0f) drawRect(page, Offset(size.width - map, 0f), Size(map, size.height), alpha = page.alpha * opaque * (1f - mapAlpha.value))
+            }.windowInsetsPadding(WindowInsets.statusBars),
+        ) {
             // Held: mark the SIM that carried mobile data at that moment, not now.
             val loggedData = if (holding) LoggedDataSim(view?.android.orEmpty().entries.firstOrNull { it.value.carries }?.key ?: -1) else null
             CompositionLocalProvider(LocalSimFade provides simFade, LocalSimMenu provides simHost, LocalPageTap provides pageTap, LocalLoggedDataSim provides loggedData) {
@@ -683,48 +782,33 @@ private fun ModemPage(
                     mapTitle = head.mapTitle,
                     toMap = mapForm,
                     panel = headPanel?.let { shown ->
-                        shown.primary?.let { primary -> { ModemSized(shownScale.floatValue, custom) { ServingPanel(shown, primary, modifier = if (mapForm) Modifier else Modifier.emptyTap(pageTap), card = false, hidable = !mapForm) } } }
+                        shown.primary?.let { primary -> { ModemSized(shownScale.floatValue, custom, taStepM) { ServingPanel(shown, primary, modifier = if (mapForm) Modifier else Modifier.emptyTap(pageTap), card = false, hidable = !mapForm) } } }
                     },
-                    panelLook = if (mapForm) Modifier else simFade.content.staleLook { staleness.value },
+                    panelLook = if (mapForm) Modifier else simFade.content.staleLook { staleness.value }.graphicsLayer { alpha = columns.fade.value },
+                    pageWidth = { columns.contentPx(density) },
+                    panelWidth = { columns.modemPx(density) },
+                    cardWidth = { columns.cardPx(density) },
                 )
             }
             androidx.compose.animation.Crossfade(nav.section, animationSpec = androidx.compose.animation.core.tween(160), label = "modem-section") { section ->
                 when (section) {
+                    // Beside the pages, the map's page stands outside the sections (below), so it stays one page as it widens.
                     ModemSection.MAP -> if (mapHost != null) {
-                        ModemMapPage(
-                            mapHost, services, state, sims, sim, simPicked, ::pickSim,
-                            voice = voiceOf(sim),
-                            session = cursor?.session ?: liveSession,
-                            cursor = cursor,
-                            overBar = overBar,
-                            onLive = { player.release() },
-                            onHold = if (cursor == null && liveSession?.lastReadingAt != null) ({ player.hold() }) else null,
-                            bare = nav.mapBare || car.on,
-                            onBare = { if (car.on) carMark() else nav.mapBare = it },
-                            car = car.takeIf { it.on },
-                            indoor = indoor,
-                            onMoment = moment,
-                            // The map's title has no room for the log's name, so its replay bar shows it.
-                            bars = { top, height ->
-                                ReplayBars(loading, cursor, revision, player, replayStash, StashPlace(scope, listOf(replayStash), top, tabBottom, height), logName = true)
-                            },
-                            replayStash = replayStash,
-                            head = head,
-                        )
+                        if (!mapBeside) MapPage(mapHost, embedded = false)
                     } else {
                         LaunchedEffect(Unit) { nav.section = ModemSection.MODEM }
                     }
-                    ModemSection.FORCING -> ForcingPage(services.modem, forcingSim, forcingSims, simPicked, ::pickSim, rooted, overBar + 16.dp)
+                    ModemSection.FORCING -> ReadingColumn { ForcingPage(services.modem, forcingSim, forcingSims, simPicked, ::pickSim, rooted, overBar + 16.dp) }
                     // Info sits outside ModemSized; its combination lists show the highlighted bands too.
                     ModemSection.INFO -> CompositionLocalProvider(LocalHighlights provides rememberHighlightInks(custom.highlights, custom.highlightPlaces).at(HighlightPlace.CAPS)) {
-                        CapsPage(services, sim, sims, simPicked, ::pickSim, liveState.source, overBar + 8.dp)
+                        ReadingColumn { CapsPage(services, sim, sims, simPicked, ::pickSim, liveState.source, overBar + 8.dp) }
                     }
-                    ModemSection.MODEM -> Column(Modifier.fillMaxSize()) {
+                    ModemSection.MODEM -> Column(Modifier.fillMaxHeight().contentWidth(columns)) {
                         // Room for the head, which is drawn over the sections.
                         Spacer(Modifier.headRoom { head.titleHeight })
                         // The panel's room is outside the tap area: the panel lies below the sections and takes its own taps.
                         // Also above the notice cards, so they move as the panel comes and goes.
-                        Column(Modifier.fillMaxWidth().weight(1f).then(simFade.content).staleLook { staleness.value }.roomAbove { head.panelHeight }.emptyTap(pageTap)) {
+                        Column(Modifier.fillMaxWidth().weight(1f).graphicsLayer { alpha = columns.fade.value }.then(simFade.content).staleLook { staleness.value }.roomAbove { if (columns.pinned) 0 else head.panelHeight }.emptyTap(pageTap)) {
                             when {
                                 state.blocked == Blocked.PERMISSION -> Notice {
                                     CardMessage(stringResource(R.string.modem_permission_title), stringResource(R.string.modem_permission_text))
@@ -777,11 +861,22 @@ private fun ModemPage(
                                     val capabilityBands = view?.bands.orEmpty()
                                     val enbVendors = view?.vendors.orEmpty()
                                     val nrFrames = view?.frames.orEmpty()
+                                    // In columns (WideColumns) the cell table stands at the left, apart from the pager.
+                                    val pinned = columns.pinned && ModemPage.CELLS in pages
+                                    val paged = if (pinned) pages.filter { it != ModemPage.CELLS } else pages
+                                    // Beside the cell table, the pages around it: from the one before it on.
+                                    val besideCells = (pages.indexOf(ModemPage.CELLS) - 1).coerceIn(0, (paged.size - columns.columns).coerceAtLeast(0))
+                                    // Where the pager was put beside the cell table: settling there keeps the cell table
+                                    // as the page shown, so a narrow window (a phone turned back) opens on it again.
+                                    val placed = remember { intArrayOf(-1) }
                                     // Cell table at first, then the last page shown, kept across set changes.
                                     val pager = key(state.source) {
-                                        rememberPagerState(initialPage = pages.indexOf(onScreen).takeIf { it >= 0 } ?: pages.indexOf(ModemPage.CELLS).coerceAtLeast(0)) { pages.size }
+                                        rememberPagerState(
+                                            initialPage = paged.indexOf(onScreen).takeIf { it >= 0 }
+                                                ?: if (pinned) besideCells.also { placed[0] = it } else paged.indexOf(ModemPage.CELLS).coerceAtLeast(0),
+                                        ) { paged.size }
                                     }
-                                    val currentPages by rememberUpdatedState(pages)
+                                    val currentPages by rememberUpdatedState(paged)
                                     // On return from another section, adjacent pages compose only after the page
                                     // appears: composing them up front doubles its first frame (45–55 ms on a Tensor G4)
                                     // and stalls the crossfade.
@@ -792,54 +887,62 @@ private fun ModemPage(
                                         kotlinx.coroutines.delay(SIDE_PAGES_LATER_MS)
                                         sidePages = 1
                                     }
-                                    LaunchedEffect(pager) { snapshotFlow { pager.settledPage }.collect { index -> currentPages.getOrNull(index)?.let { onScreen = it; com.efira.app.modem.CrashLog.page = it.name } } }
+                                    LaunchedEffect(pager) {
+                                        snapshotFlow { pager.settledPage }.collect { index ->
+                                            if (columns.pinned && index == placed[0]) return@collect
+                                            placed[0] = -1
+                                            currentPages.getOrNull(index)?.let { onScreen = it; com.efira.app.modem.CrashLog.page = it.name }
+                                        }
+                                    }
                                     // Per-message updates only while Signaling or Events is near (listsNear).
                                     LaunchedEffect(pager) {
-                                        snapshotFlow { pager.currentPage.let { at -> (at - 1..at + 1).any { currentPages.getOrNull(it).let { page -> page == ModemPage.SIGNALLING || page == ModemPage.EVENTS } } } }
+                                        snapshotFlow { pager.currentPage.let { at -> (at - 1..at + columns.columns).any { currentPages.getOrNull(it).let { page -> page == ModemPage.SIGNALLING || page == ModemPage.EVENTS } } } }
                                             .collect { listsNear = it }
                                     }
                                     DisposableEffect(Unit) { onDispose { listsNear = false } }
-                                    LaunchedEffect(pages) {
-                                        val wanted = pages.indexOf(onScreen)
+                                    LaunchedEffect(paged) {
+                                        val wanted = paged.indexOf(onScreen).takeIf { it >= 0 } ?: if (pinned) besideCells.also { placed[0] = it } else -1
                                         if (wanted >= 0 && wanted != pager.currentPage) pager.scrollToPage(wanted)
                                     }
-                                    Box(Modifier.weight(1f).underPanel(head)) {
+                                    Row(Modifier.weight(1f)) {
                                         val screenDensity = LocalDensity.current
                                         // Fixed on screen at any page scale, hence divided by it.
                                         val bottomAt = remember { { at: Float -> (150.dp - 48.dp * barGone + barRoom.value) / at } }
-                                        ModemSized(scale, custom, chartSpan) {
-                                            HorizontalPager(pager, Modifier.fillMaxSize(), beyondViewportPageCount = sidePages, key = { pages.getOrElse(it) { ModemPage.CELLS } }) { index ->
-                                                // While the size moves, only the page in view follows it frame by frame;
-                                                // those beside it, out of sight, take the new size at once: laying out all
+                                        // One page: the pager's at [index], or with [index] -1 the cell table in the modem column.
+                                        @Composable
+                                        fun PageFrame(index: Int, page: ModemPage) {
+                                                // While the size moves, only the pages in view follow it frame by frame;
+                                                // those beside them, out of sight, take the new size at once: laying out
                                                 // three on every frame costs ~2.5× and drops frames.
-                                                val inView by remember(index) { derivedStateOf { index == pager.currentPage } }
+                                                val inView by remember(index) { derivedStateOf { index < 0 || index - pager.currentPage in 0 until columns.columns } }
                                                 val drawn = if (inView) shownScale.floatValue else scale
                                                 val pageDensity = remember(screenDensity, drawn) { Density(screenDensity.density * drawn, screenDensity.fontScale) }
                                                 val side = 12.dp / drawn
                                                 // The same gap above every heading, so it doesn't jump in a swipe; the cell
                                                 // table starts with rows, so it gets more. Both below the room the pages
-                                                // reach up under the panel (underPanel).
-                                                val under = UNDER_PANEL / drawn
+                                                // reach up under the panel (underPanel); in columns the pager has no panel over it.
+                                                val under = if (pinned && index >= 0) 0.dp else UNDER_PANEL / drawn
                                                 val pageTop = 8.dp + under
                                                 val cellsTop = 14.dp + under
                                                 val pageBottom = remember(inView) { if (inView) ({ bottomAt(shownScale.floatValue) }) else ({ bottomAt(scaleSet.value) }) }
                                                 val listPadding = remember(side, pageTop, pageBottom) { RoomPadding(side, pageTop, pageBottom) }
+                                                val arrow = remember(index) { { at: ListAt, on: Boolean -> if (on) listArrows[index] = at else if (listArrows[index] === at) listArrows.remove(index) } }
                                                 CompositionLocalProvider(LocalDensity provides pageDensity, LocalPageResizing provides (kotlin.math.abs(drawn - scale) > 0.0005f)) { MatrixNamesPage {
-                                                when (val page = pages.getOrElse(index) { ModemPage.CELLS }) {
+                                                when (page) {
                                                     // These two lists scroll themselves.
-                                                    ModemPage.SIGNALLING -> SignallingPage(view?.messages?.get(slot).orEmpty(), services.modem.decoder::decode, moment, services.settings.modemMessageZoom, services.settings.modemSignallingHidden, services.settings.modemSignallingTemplates, listPadding, newestLast, custom.signallingHints, custom.signallingHeaders, follow = custom.signallingFollow && holding, firstPane = custom.messagePane, logs = services.modem.logs, originOf = { message -> (cursor?.session ?: liveSession)?.let { capabilityOrigin(it, slot, message.at) } }, wholeList = { (cursor?.session ?: liveSession)?.messagesUpTo(slot) }, containersOf = services.modem.decoder::capabilityContainers)
-                                                    ModemPage.EVENTS -> EventsPage(view?.events?.get(slot).orEmpty(), moment, listPadding, newestLast)
+                                                    ModemPage.SIGNALLING -> SignallingPage(view?.messages?.get(slot).orEmpty(), services.modem.decoder::decode, moment, services.settings.modemMessageZoom, services.settings.modemSignallingHidden, services.settings.modemSignallingTemplates, listPadding, newestLast, custom.signallingHints, custom.signallingHeaders, follow = custom.signallingFollow && holding, firstPane = custom.messagePane, logs = services.modem.logs, originOf = { message -> (cursor?.session ?: liveSession)?.let { capabilityOrigin(it, slot, message.at) } }, wholeList = { (cursor?.session ?: liveSession)?.messagesUpTo(slot) }, containersOf = services.modem.decoder::capabilityContainers, arrow = arrow)
+                                                    ModemPage.EVENTS -> EventsPage(view?.events?.get(slot).orEmpty(), moment, listPadding, newestLast, arrow)
                                                     else -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState().also { scroll ->
                                                         // A page left for another starts at its top when swiped back to; the
                                                         // jump is made once the swipe has settled elsewhere, out of sight.
-                                                        LaunchedEffect(pager.settledPage) { if (pager.settledPage != index && scroll.value != 0) scroll.scrollTo(0) }
+                                                        LaunchedEffect(pager.settledPage) { if (index >= 0 && index - pager.settledPage !in 0 until columns.columns && scroll.value != 0) scroll.scrollTo(0) }
                                                     }).padding(horizontal = side).padding(top = if (page == ModemPage.CELLS) cellsTop else pageTop).bottomRoom(pageBottom)) {
                                                         // Why diagnostics are missing is only known for the live modem.
                                                         val problem = if (holding) null else services.modem.diagProblem
                                                         // Adjacent pages keep their reading until a swipe starts
                                                         // instead of redrawing four times a second (root), and drop
                                                         // it with its session (a closed log's tracks).
-                                                        val live = index == pager.currentPage || pager.isScrollInProgress
+                                                        val live = inView || pager.isScrollInProgress
                                                         val kept = remember(pagesFrom) { arrayOfNulls<Any>(3) }
                                                         if (live || kept[0] == null) {
                                                             kept[0] = sim
@@ -922,7 +1025,7 @@ private fun ModemPage(
                                                                 else -> DataMetricsPage(shown, past, problem, next)
                                                             }
                                                             // The GNSS receiver runs only while its page is on screen.
-                                                            ModemPage.GNSS -> GnssPage(shown, active = index == pager.currentPage && !holding)
+                                                            ModemPage.GNSS -> GnssPage(shown, active = inView && !holding)
                                                             ModemPage.CARRIERS -> {
                                                                 val serving = shown.primary?.cell?.takeIf { it.rat == Rat.LTE && it.arfcn != null && it.pci != null }
                                                                 SiteCarriersPage(serving?.let { siteCarriers[BroadcastTracker.key(shown.sim.slot, it.arfcn!!, it.pci!!)] }.orEmpty(), serving?.arfcn)
@@ -937,7 +1040,9 @@ private fun ModemPage(
                                                             // Keyed by having a cell, so the side fading out keeps its own reading.
                                                             else -> androidx.compose.animation.AnimatedContent(
                                                                 shown, contentKey = { it.primary == null }, label = "no-service-cells",
-                                                                transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(160)) },
+                                                                // No size transform: the state is new with every reading, and
+                                                                // each change of height would be animated and clipped.
+                                                                transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(160)) using null },
                                                             ) { shown -> Column {
                                                             if (shown.primary == null) Card { CardMessage(stringResource(R.string.modem_no_service_title), stringResource(R.string.modem_no_service_text)) }
                                                             if (shown.primary != null || shown.neighbours.isNotEmpty()) CellsPage(
@@ -969,9 +1074,28 @@ private fun ModemPage(
                                                     }
                                                 }
                                             } } }
+                                        if (pinned) {
+                                            val line = colors.border
+                                            Box(
+                                                Modifier.modemColumn(columns).fillMaxHeight().roomAbove { head.panelHeight }.underPanel(head).drawBehind {
+                                                    // The border to the pages, as Efira Viewer's; from under the panel's corners down.
+                                                    val stroke = 1.dp.toPx()
+                                                    drawRect(line, Offset(size.width - stroke, UNDER_PANEL.toPx()), Size(stroke, size.height))
+                                                },
+                                            ) {
+                                                ModemSized(scale, custom, taStepM, chartSpan) { PageFrame(-1, ModemPage.CELLS) }
+                                            }
+                                        }
+                                        Box(Modifier.weight(1f).fillMaxHeight().then(if (pinned) Modifier.clipToBounds() else Modifier.underPanel(head))) {
+                                            ModemSized(scale, custom, taStepM, chartSpan) {
+                                                HorizontalPager(
+                                                    pager, Modifier.fillMaxSize(), pageSize = if (pinned) columns.pageSize else PageSize.Fill,
+                                                    beyondViewportPageCount = sidePages, key = { paged.getOrElse(it) { ModemPage.CELLS } },
+                                                ) { index -> PageFrame(index, paged.getOrElse(index) { ModemPage.CELLS }) }
+                                            }
                                         }
                                     }
-                                    val pageDots = PageDots(pages.size, pager, pageSetOf(state.source, sim, l1), state.source, l1)
+                                    val pageDots = PageDots(paged.size, pager, pageSetOf(state.source, sim, l1), state.source, l1, span = columns.columns)
                                     SideEffect { dots = pageDots }
                                     DisposableEffect(Unit) { onDispose { dots = null } }
                                 }
@@ -980,23 +1104,38 @@ private fun ModemPage(
                     }
                 }
             }
+            // Beside the pages (WideColumns): one map page in the map's column, widening over the window as the map section
+            // opens and back; it fades with the page's map column when another section comes.
+            if (mapHost != null && mapBeside && (mapThere || nav.section == ModemSection.MAP)) {
+                Box(Modifier.fillMaxSize().mapRegion(columns) { mapExpand.value }.graphicsLayer { alpha = if (nav.section == ModemSection.MAP) 1f else mapAlpha.value }) {
+                    MapPage(mapHost, embedded = nav.section != ModemSection.MAP)
+                }
+            }
             }
         }
         CompositionLocalProvider(LocalGlass provides pageGlass, LocalSimMenu provides simHost) {
             if (nav.section == ModemSection.MODEM) {
             dots?.takeIf { speedFold >= 1f && scriptPopup.fold >= 1f }?.let {
-                PageDotsRow(it, Modifier.align(Alignment.BottomCenter).padding(bottom = overBar - DOTS_TOUCH).offset { IntOffset(0, -barRoom.value.roundToPx()) }) {
+                // Over the floating bar in columns too; they fade as the pages do when the layout switches.
+                PageDotsRow(it, Modifier.align(Alignment.BottomCenter).padding(bottom = overBar - DOTS_TOUCH).offset { IntOffset(0, -barRoom.value.roundToPx()) }.graphicsLayer { alpha = columns.fade.value }) {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     pageOrder = true
                 }
+                NewestArrow(
+                    listArrows, it.pager, Modifier.align(Alignment.BottomEnd).padding(end = ARROW_END, bottom = overBar + ARROW_RISE).offset { IntOffset(0, -barRoom.value.roundToPx()) },
+                    span = it.span,
+                ) { left -> columns.mapPx(this) + (columns.pagerPx(this) / columns.columnsShown.floatValue * left).roundToInt() }
             }
-            val inShot = com.efira.app.ui.shot.inShotFrame()
             val barModifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(horizontal = 12.dp)
                 .padding(bottom = overBar)
-                .onSizeChanged { if (!inShot()) barHeight = with(density) { it.height.toDp() } }
-                .then(com.efira.app.ui.shot.popupColumn())
+                // Not the shot's own layout (ui/shot)
+                .onSizeChanged {
+                    barNow = it.height
+                    if (!inShot()) barHeight = with(density) { it.height.toDp() }
+                }
+                .then(com.efira.app.ui.shot.popupColumn(overBar))
             Column(barModifier) {
                 // Each bar's room opens and closes with it, so bars above don't jump; a stashed bar leaves a tab.
                 val place = StashPlace(
@@ -1047,7 +1186,7 @@ private fun ModemPage(
                         com.efira.app.ui.speedtest.SpeedTestBar(services, onExpand = { expandSpeed() }, onClose = ::closeSpeed)
                     }
                 }
-                ReplayBars(loading, cursor, revision, player, replayStash, place)
+                ReplayBars(loading, cursor, revision, player, services, replayStash, place)
             }
             lockMenu?.takeIf { !speedFull && !scriptPopup.full }?.let { menu ->
                 val forcing = held[menu.slot]
@@ -1169,6 +1308,18 @@ private fun ModemPage(
                 )
             }
             }
+            // Over the page dots and the bars on the modem pages; a bare map has neither.
+            val onMap = nav.section == ModemSection.MAP
+            CompositionLocalProvider(LocalGlass provides (if (onMap) head.mapGlass ?: mapHost?.glass ?: pageGlass else pageGlass)) {
+                BarHintView(
+                    barHint, barAway && !car.on && speedFold >= 1f && scriptPopup.fold >= 1f,
+                    Modifier.align(Alignment.BottomCenter).padding(bottom = overBar)
+                        .offset { IntOffset(0, if (onMap) HINT_SINK.roundToPx() else -barRoom.value.roundToPx() - HINT_RISE.roundToPx()) },
+                ) {
+                    services.settings.modemBarHidden.set(false)
+                    nav.mapBare = false
+                }
+            }
             AnimatedVisibility(car.on, enter = fadeIn(tween(180)), exit = fadeOut(tween(140))) {
                 CarMode(
                     services, car, state, sims,
@@ -1258,6 +1409,18 @@ private fun ModemPage(
                     )
                 }
             }
+            // Only where the timing advance comes from Android: the modem's own is always in 16 Ts.
+            AnimatedVisibility(state.source?.rooted != true) {
+                Column {
+                    Hairline(colors.border.copy(alpha = colors.border.alpha * 0.6f))
+                    StackedRow(stringResource(R.string.modem_ta_step), com.efira.app.ui.settings.plain(stringResource(R.string.modem_ta_step_hint)), R.drawable.ic_tower) {
+                        com.efira.app.ui.settings.Segmented(
+                            com.efira.app.core.TaStep.entries.map { com.efira.app.ui.settings.Segment(it, stringResource(R.string.modem_ta_step_m, it.metres.roundToInt())) },
+                            taStep, services.settings.modemTaStep::set,
+                        )
+                    }
+                }
+            }
             Hairline(colors.border.copy(alpha = colors.border.alpha * 0.6f))
             SettingsRow(
                 stringResource(R.string.modem_customize),
@@ -1308,22 +1471,26 @@ internal val LocalPageResizing = compositionLocalOf { false }
 
 /**
  * Scales the serving panel and pages by [scale] through density (the title bar, dots and floating bar keep theirs) and
- * provides the shown SIM's customization ([custom]).
+ * provides the shown SIM's customization ([custom]) and the timing advance unit ([taStepM]).
  */
 @Composable
-internal fun ModemSized(scale: Float, custom: ModemCustom, span: ChartSpan? = null, content: @Composable () -> Unit) {
+internal fun ModemSized(scale: Float, custom: ModemCustom, taStepM: Double, span: ChartSpan? = null, content: @Composable () -> Unit) {
     val density = LocalDensity.current
     val sized = remember(density, scale) { Density(density.density * scale, density.fontScale) }
     val rowAir = animateDpAsState(if (custom.densePages) DENSE_ROW_AIR else ROW_AIR, tween(220, easing = FastOutSlowInEasing), label = "row air")
     CompositionLocalProvider(
         LocalDensity provides sized, LocalRowAir provides rowAir, LocalNciShow provides custom.nci, LocalPciFormat provides custom.pci, LocalIdFormats provides custom.ids,
-        LocalNamesSide provides custom.namesSide, LocalCellsHead provides custom.cellsHead, LocalCaLayout provides custom.caLayout, LocalSccInk provides custom.sccInk, LocalLegends provides custom.legends,
+        LocalTaStepM provides taStepM, LocalNamesSide provides custom.namesSide, LocalCellsHead provides custom.cellsHead, LocalCaLayout provides custom.caLayout, LocalSccInk provides custom.sccInk, LocalLegends provides custom.legends,
         LocalHighlights provides rememberHighlightInks(custom.highlights, custom.highlightPlaces),
         LocalChartLook provides custom.chart, LocalChartSpan provides (span ?: LocalChartSpan.current), LocalTableRows provides custom.rows,
         com.efira.app.ui.settings.LocalCardFoot provides remember(rowAir) { Modifier.cardFoot(rowAir) },
         content = content,
     )
 }
+
+/** [BarHintView], which has 16 dp of its own around it: above the page dots, or lower on the map, which has none. */
+private val HINT_RISE = 14.dp
+private val HINT_SINK = 8.dp
 
 private val BAR_EASING = CubicBezierEasing(0f, 0f, 0.2f, 1f)
 
@@ -1341,7 +1508,7 @@ private val BAR_EXIT = POPUP_EXIT + fadeOut(tween(180, easing = BAR_EASING))
  */
 @Composable
 internal fun ColumnScope.ReplayBars(
-    opening: Float?, cursor: Cursor?, revision: Long, player: ModemPlayer,
+    opening: Float?, cursor: Cursor?, revision: Long, player: ModemPlayer, services: EfiraApp.Services,
     /** Shared by the page and the map. */
     stash: PopupStash, place: StashPlace,
     logName: Boolean = false,
@@ -1362,7 +1529,7 @@ internal fun ColumnScope.ReplayBars(
             tint = { if (cursor?.playing == true) appColors.primary else Color.Transparent },
             inPlace = com.efira.app.ui.shot.keptInShot(com.efira.app.ui.shot.ShotPopup.REPLAY),
         ) {
-            (cursor ?: lastShown[0])?.let { ReplayBar(it, revision, player, logName = logName) }
+            (cursor ?: lastShown[0])?.let { ReplayBar(it, revision, player, services, logName = logName) }
         }
     }
 }
@@ -1675,7 +1842,12 @@ private class LockButton(val held: Boolean, val onClick: () -> Unit)
 private fun BarButton(icon: Int, description: String, onClick: () -> Unit) = TitleBarButton(icon, description, onClick)
 
 @Composable
-internal fun MoreMenu(visible: Boolean, top: Dp, onDismiss: () -> Unit, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+internal fun MoreMenu(
+    visible: Boolean, top: Dp, onDismiss: () -> Unit,
+    /** Px left of the window's end where the menu's button row ends: the map's card in a wide window. */
+    endRoom: () -> Int = { 0 },
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
     val colors = appColors
     val density = LocalDensity.current
     androidx.activity.compose.BackHandler(visible, onDismiss)
@@ -1686,7 +1858,7 @@ internal fun MoreMenu(visible: Boolean, top: Dp, onDismiss: () -> Unit, content:
         androidx.compose.animation.AnimatedVisibility(
             visible,
             // Long menus (the map's layers with files) scroll above the floating bar instead of under it.
-            Modifier.align(Alignment.TopEnd).padding(top = top, end = 12.dp).windowInsetsPadding(WindowInsets.navigationBars).padding(bottom = 56.dp),
+            Modifier.align(Alignment.TopEnd).offset { IntOffset(-endRoom(), 0) }.padding(top = top, end = 12.dp).windowInsetsPadding(WindowInsets.navigationBars).padding(bottom = 56.dp),
             enter = androidx.compose.animation.scaleIn(androidx.compose.animation.core.tween(100), initialScale = 0.95f, transformOrigin = androidx.compose.ui.graphics.TransformOrigin(1f, 0f)) +
                 androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(100)) +
                 androidx.compose.animation.slideInVertically(androidx.compose.animation.core.tween(100)) { with(density) { -8.dp.roundToPx() } },
@@ -1920,7 +2092,7 @@ private fun LteHead(sim: ResolvedSim, cell: RadioCell) {
     // A highlighted band in its colour; its note stays quiet.
     val marked = SpanStyle(color = LocalHighlights.current.at(HighlightPlace.PANEL).marked(null, bandKey(cell)) ?: Color.Unspecified)
     val quiet = SpanStyle(fontSize = 13.sp, fontWeight = FontWeight(500), color = appColors.mutedForeground)
-    val far = cell.timingAdvanceMetres?.let { "≈ " + distanceText(it) }
+    val far = cell.timingAdvanceMetres(LocalTaStepM.current)?.let { "≈ " + distanceText(it) }
     val unknown = SpanStyle(color = appColors.mutedForeground)
     val head = LteHeadValues(
         cell = cell,

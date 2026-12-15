@@ -47,6 +47,18 @@ class ServerProbeTest {
     }
 
     @Test
+    fun anAddressAndroidClosesStopsAtTheFirstTry() {
+        var calls = 0
+        val closed = OkHttpClient.Builder().addInterceptor {
+            calls++
+            throw LocalNetwork.Blocked()
+        }.build()
+        val failure = assertThrows(ProbeFailure::class.java) { runBlocking { ServerProbe.probe("$base/img/logo.svg", "", closed) { true } } }
+        assertEquals(ProbeFailure.Reason.LOCAL_NETWORK, failure.reason)
+        assertEquals(1, calls)
+    }
+
+    @Test
     fun aWebPageIsNot() {
         val failure = assertThrows(ProbeFailure::class.java) { runBlocking { ServerProbe.probe("$base/index", "", client) { true } } }
         assertEquals(ProbeFailure.Reason.UNKNOWN, failure.reason)

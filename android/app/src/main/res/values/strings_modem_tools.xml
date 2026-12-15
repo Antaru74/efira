@@ -66,6 +66,9 @@
     <string name="modem_rate_1">1 s</string>
     <string name="modem_rate_2">0.5 s</string>
     <string name="modem_rate_4">0.25 s</string>
+    <string name="modem_ta_step">Timing Advance step</string>
+    <string name="modem_ta_step_hint">LTE distance per TA unit. 78 m is the standard; choose 144 m if the distance to the site comes out about half of the real one.</string>
+    <string name="modem_ta_step_m">%1$d m</string>
     <string name="modem_pci_format">PCI</string>
     <string name="modem_pci_group_phyid">Group / PhyID</string>
     <string name="modem_pci_pci_phyid">PCI / PhyID</string>

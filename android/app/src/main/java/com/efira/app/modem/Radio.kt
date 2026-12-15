@@ -1,6 +1,7 @@
 package com.efira.app.modem
 
 import com.efira.app.core.Operator
+import com.efira.app.core.TaStep
 import com.efira.app.modem.qc.lteBandForEarfcn
 import com.efira.app.modem.qc.nrBandForArfcn
 
@@ -37,7 +38,7 @@ data class RadioCell(
     /** dB: SNR (LTE), SS-SINR (NR). */
     val sinr: Double? = null,
     val cqi: Int? = null,
-    /** In the modem's units: for LTE, steps of 16 Ts (78.12 m one way). */
+    /** In the modem's units: for LTE, steps of 16 Ts (78.12 m one way); Android's unit is longer on some phones. */
     val timingAdvance: Int? = null,
     /** NR: index of the SSB beam the modem measured the cell on. */
     val beam: Int? = null,
@@ -70,8 +71,8 @@ data class RadioCell(
     /** The cell's operator from its PLMN; null if the cell gives none (most neighbours). */
     val operator: Operator? get() = operatorOf(mcc, mnc)
 
-    /** Distance from the timing advance, metres (LTE only: 78.12 m per step, one way). */
-    val timingAdvanceMetres: Double? get() = if (rat == Rat.LTE) timingAdvance?.let { it * LTE_TA_STEP_M } else null
+    /** Distance from the timing advance, metres (LTE only), at [stepM] one way per unit ([taStepM]). */
+    fun timingAdvanceMetres(stepM: Double): Double? = if (rat == Rat.LTE) timingAdvance?.let { it * stepM } else null
 
     /**
      * Band label ("B3", "n78"): the modem's band, else the band holding the channel, as for neighbours that come
@@ -150,6 +151,9 @@ enum class SourceKind {
     /** Forcing (band, RAT and cell locks) works on every root source. */
     val forcible: Boolean get() = rooted
 }
+
+/** Metres per LTE timing advance unit in this source's readings: [chosen] without root, else the modem's 16 Ts. */
+fun SourceKind?.taStepM(chosen: TaStep): Double = if (this?.rooted == true) RadioCell.LTE_TA_STEP_M else chosen.metres
 
 /** One reading of all SIMs. */
 data class RadioSnapshot(

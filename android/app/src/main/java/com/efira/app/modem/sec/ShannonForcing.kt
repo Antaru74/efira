@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import android.provider.Settings
 import android.telephony.SubscriptionManager
+import com.efira.app.R
 import com.efira.app.modem.AndroidUsage
 import com.efira.app.modem.BandFamily
 import com.efira.app.modem.CellLock
@@ -31,27 +32,40 @@ import java.io.IOException
  * - Cell locks: "Frequency Lock" forms, accepted only while idle and applied only at the modem's next start, so the
  *   modem alone is restarted after a change ([EngMenu.restartModem]; where telephony refuses, the next reboot applies
  *   it). "Freq Lock Reset" alone leaves channel and PCI in force, so LTE is released by the vendor RIL's request
- *   ([EngMenu.unlock]) and NR SA by writing the form's "nothing" ([releaseCell]). Where the RIL has no lock request
- *   (an Exynos 5123), LTE locks a channel through NV instead ([NvChannelLock]), applied by the same restart.
+ *   ([EngMenu.unlock]) and NR SA by writing the form's "nothing" ([releaseCell]). On a Pixel the NR SA lock is read
+ *   and written in NV instead, where the form keeps it ([NvNrLock]: no typing, and taken in a connection too). Where
+ *   the RIL has no lock request (an Exynos 5123), LTE locks a channel through NV ([NvChannelLock]), as do locks of
+ *   several LTE channels on any Pixel; all applied by the same restart.
  * - PLMN lock and usage setting: not in the menu; Android's own, set through the root helper ([EngMenu.chooseNetwork],
  *   [EngMenu.chooseUsage]). A new usage setting makes the SIM re-register (about 3 s without service).
  *
  * With [overPort] the menu goes over the modem's diagnostic port ([EngMenu]), for phones without the vendor's HAL. No
  * number can be typed there, so the menu's cell locks are neither set nor released; the rest works the same.
+ *
+ * A menu without "Multi Band Selection" (an Exynos 5300 on g5300 firmware of 2026: "Band Selection" and "Band
+ * Disable" instead) has its LTE and NR bands set through NV ([NvBands]) on a Pixel, taken when the NR mode is set again
+ * ([adopt]); the LTE bands it has are those of "Band Disable" › "LTE Disable". Without NV it is read without bands and
+ * technologies ([Forcing.bandsNote]). Its other sections work as above.
  */
 class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
     private val menu = EngMenu(context, overPort)
     private val channels = NvChannelLock(ShannonNv.of(context))
+    private val nv = ShannonNv.of(context)
+    private val nvBands = NvBands(nv)
+    private val nvNr = NvNrLock(nv)
+    private val firmware = nv.firmware
     private val usages = AndroidUsage(context)
     private val prefs = context.getSharedPreferences("modem_shannon", Context.MODE_PRIVATE)
     private val resolver = context.contentResolver
     private val subscriptions = context.getSystemService(SubscriptionManager::class.java)
+    private val bandsUnknown = context.getString(R.string.modem_forcing_bands_menu)
 
     /** Carries out [command] (null only reads) and returns the SIM's state and a failure message. [slot] is 0-based. */
     @Synchronized
     fun control(slot: Int, command: ForcingCommand?): Pair<Forcing?, String?> {
         var failure: String? = null
         nrKnown = null
+        channelsKnown = null
         try {
             // A modem restarted after a lock answers nothing until it is up.
             awaitModem(slot)
@@ -59,7 +73,7 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
             if (command != null) {
                 try {
                     // The lock in force is the one the modem started with: note it before this command changes it.
-                    if (command.locks()) was = signature(lteRecord(slot), heldNr(slot)).also { startedWith(slot, it) }
+                    if (command.locks()) was = signature(slot, lteRecord(slot), heldNr(slot)).also { startedWith(slot, it) }
                     apply(slot, command)
                 } catch (error: IOException) {
                     failure = error.message ?: "the menu did not answer"
@@ -70,7 +84,7 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
             // request unanswered for seconds: retry. A failed read here would skip the restart that applies a release.
             val changed = command != null
             val (record, nr) = settled(changed) { lteRecord(slot) to heldNr(slot) }
-            val held = signature(record, nr)
+            val held = signature(slot, record, nr)
             // A lock set or released applies only from the modem's next start, so restart it after reading its state
             // (it goes down 0.5 s after the request and answers again about 8 s later; the next command waits for it).
             val restart = was != null && (held != was || startedWith(slot, held) != held)
@@ -152,11 +166,12 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
     @Synchronized
     fun restartModem(slot: Int): Boolean {
         nrKnown = null
+        channelsKnown = null
         try {
             awaitModem(slot)
             if (!restartNow(slot)) return false
             awaitModem(slot)
-            runCatching { noteStarted(slot, signature(lteRecord(slot), heldNr(slot))) }
+            runCatching { noteStarted(slot, signature(slot, lteRecord(slot), heldNr(slot))) }
             return true
         } finally {
             menu.close()
@@ -174,7 +189,11 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
      */
     private fun restartNow(slot: Int): Boolean {
         menu.close()
-        if (!menu.restartModem(slot)) return false
+        if (!menu.restartModem(slot)) {
+            // Where telephony refuses, the firmware's own restart (a Pixel's).
+            if (!ShannonNv.pixel || !nv.resetModem()) return false
+            ModemJournal.add("Modem restart: telephony refused, so through AT+GOOGCPRESET", slot)
+        }
         restartedAt = SystemClock.elapsedRealtime()
         prefs.edit().apply { for (key in prefs.all.keys) if (key.startsWith("started_")) remove(key) }.apply()
         return true
@@ -216,9 +235,39 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
 
     private fun section(slot: Int, label: String): EngScreen = menu.pick(menu.open(slot), label)
 
-    private fun readBands(slot: Int): Bands {
-        val screen = section(slot, "Multi Band Selection")
+    /** Null on a menu without "Multi Band Selection" ([noBandPage]); its band pages are journaled once a run. */
+    private fun readBands(slot: Int): Bands? {
+        val top = menu.open(slot)
+        if (noBandPage(top)) {
+            noteBandPages(slot, top)
+            return null
+        }
+        val screen = menu.pick(top, BANDS_PAGE)
         return Bands(screen.has("Manual Mode : ON"), parseLists(screen))
+    }
+
+    /** SIMs whose band pages ([bandPages]) were journaled in this run. */
+    private val bandPagesNoted = HashSet<Int>()
+
+    /**
+     * Journals the first screen of each of [top]'s band pages, for a menu whose bands the app can't set yet. Only
+     * pages are opened: a line inside them may apply a choice when picked.
+     */
+    private fun noteBandPages(slot: Int, top: EngScreen) {
+        if (!bandPagesNoted.add(slot)) return
+        val pages = bandPages(top)
+        val named = if (pages.isEmpty()) "no band page" else "band pages " + pages.joinToString { "«$it»" }
+        ModemJournal.add("Engineering menu: no «$BANDS_PAGE», $named on $top", slot)
+        for (label in pages) {
+            val page = try {
+                menu.pick(menu.open(slot), label).toString()
+            } catch (failure: com.efira.app.modem.qc.RootFailure) {
+                throw failure
+            } catch (failure: IOException) {
+                "nothing (${failure.message})"
+            }
+            ModemJournal.add("Engineering menu: «$label» shows $page", slot)
+        }
     }
 
     private fun readMode(slot: Int): Mode {
@@ -246,12 +295,15 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
      * step takes about 50 ms and starts from the top), always before anything changes.
      */
     private fun apply(slot: Int, command: ForcingCommand) {
-        val before by lazy(LazyThreadSafetyMode.NONE) { readBands(slot) }
+        val read by lazy(LazyThreadSafetyMode.NONE) { readBands(slot) }
+        // Commands that change bands need the band page; the others go on without it.
+        val before by lazy(LazyThreadSafetyMode.NONE) { read ?: throw IOException(NO_BAND_PAGE) }
         val mode by lazy(LazyThreadSafetyMode.NONE) { readMode(slot) }
-        val defaults by lazy(LazyThreadSafetyMode.NONE) { defaults(slot) ?: before.lists }
+        val defaults by lazy(LazyThreadSafetyMode.NONE) { read?.let { defaults(slot) ?: it.lists }.orEmpty() }
         val current by lazy(LazyThreadSafetyMode.NONE) { if (before.manual) before.lists else defaults }
         when (command) {
             is ForcingCommand.Technologies -> {
+                if (read == null) return nvTechnologies(slot, command.technologies, mode)
                 // GSM, UMTS and LTE by band lists (empty: off; re-enabled: the modem's own bands), NR by its mode.
                 val wanted = BY_LISTS.associateWith { family ->
                     if (RATS[family] in command.technologies) current[family].orEmpty().ifEmpty { defaults[family].orEmpty() } else emptySet()
@@ -269,17 +321,27 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
                 if (nrOn && mode.off) resetMode(slot)
                 if (!nrOn && !mode.off) pickMode(slot, "Disable")
             }
-            is ForcingCommand.Bands -> setBands(slot, mapOf(command.family to command.bands), defaults, mode)
+            is ForcingCommand.Bands -> {
+                if (read == null) return nvSetBands(slot, command.family, command.bands, mode)
+                setBands(slot, mapOf(command.family to command.bands), defaults, mode)
+            }
             is ForcingCommand.Mode -> pickMode(slot, MODE_NAMES.getValue(command.mode))
             is ForcingCommand.LockCells -> {
-                // Without a record a lock could be neither confirmed nor released.
-                if (lteRecord(slot) == null) throw IOException("this modem does not report its LTE cell lock, so the app sets none")
-                // NV holds channels only: a PCI asked for is left out.
-                if (lteByNv) channels.lock(slot, command.earfcn) else lockCell(slot, nr = false, command.earfcn, command.pcis.firstOrNull(), before, defaults)
+                val wanted = (listOf(command.earfcn) + command.more).distinct()
+                if (wanted.size > 1) {
+                    lockChannels(slot, wanted)
+                } else {
+                    // Without a record a lock could be neither confirmed nor released.
+                    if (lteRecord(slot) == null) throw IOException("this modem does not report its LTE cell lock, so the app sets none")
+                    // The modem keeps one lock: channels locked through NV go first.
+                    if (heldChannels(slot).channels != null) releaseChannels(slot)
+                    // NV holds channels only: a PCI asked for is left out.
+                    if (lteByNv) channels.lock(slot, wanted) else lockCell(slot, nr = false, command.earfcn, command.pcis.firstOrNull(), read, defaults)
+                }
             }
-            is ForcingCommand.LockNrCell -> lockCell(slot, nr = true, command.arfcn, command.pci, before, defaults)
+            is ForcingCommand.LockNrCell -> lockCell(slot, nr = true, command.arfcn, command.pci, read, defaults)
             // The modem holds one lock at a time (the last "Done" wins), so either release clears it.
-            ForcingCommand.ReleaseCells, ForcingCommand.ReleaseNrCell -> releaseCell(slot, defaults, mode, before)
+            ForcingCommand.ReleaseCells, ForcingCommand.ReleaseNrCell -> releaseCell(slot, defaults, mode, read)
             // Not in the menu: Android's network selection, through telephony.
             is ForcingCommand.LockPlmn -> {
                 val code = "%03d".format(command.mcc) + command.mnc.toString().padStart(command.mncDigits, '0')
@@ -297,15 +359,17 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
             is ForcingCommand.ClearAll -> {
                 // Over the diagnostic port a held NR cell lock cannot be released: the rest is cleared all the same.
                 val kept = try {
-                    releaseCell(slot, null, mode, before)
+                    releaseCell(slot, null, mode, read)
                     null
                 } catch (failure: IOException) {
                     if (menu.canType) throw failure
                     failure
                 }
                 // The release changed the state: read it again.
-                if (readBands(slot).manual) automaticBands(slot)
-                if (!readMode(slot).byDefault) resetMode(slot)
+                val nvCleared = read == null && nvClear(slot)
+                if (readBands(slot)?.manual == true) automaticBands(slot)
+                val modeNow = readMode(slot)
+                if (!modeNow.byDefault) resetMode(slot) else if (nvCleared) adopt(slot, modeNow)
                 if (network(slot)?.manual == true) menu.chooseNetwork(subscription(slot), null)
                 if (command.state.usageForced) command.state.usageBefore?.let { setUsage(slot, it) }
                 kept?.let { throw it }
@@ -367,6 +431,138 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
         restoreMode(slot, mode)
     }
 
+    // ── Bands through NV ──────────────────────────────────────────────────
+
+    /**
+     * A menu without the band page, on a Pixel: the NV choice ([NvBands]) and the LTE, NR and WCDMA bands the modem
+     * has ([nr] empty: NR's lists are left out; [wcdma] null: WCDMA is).
+     */
+    private class NvView(val choice: NvBands.Choice, lte: Set<Int>, nr: Set<Int>, wcdma: Set<Int>?) {
+        /** Every band of each list: the modem's own choice. */
+        val own: Map<BandFamily, Set<Int>> = buildMap {
+            put(BandFamily.LTE, lte)
+            if (nr.isNotEmpty()) {
+                put(BandFamily.NR_SA, nr)
+                put(BandFamily.NR_NSA, nr)
+            }
+            if (choice.gsm != null) put(BandFamily.GSM, GSM_ALL)
+            if (choice.hasWcdma && wcdma != null) put(BandFamily.WCDMA, wcdma)
+        }
+        val now: Map<BandFamily, Set<Int>> = buildMap {
+            put(BandFamily.LTE, choice.lte ?: lte)
+            if (nr.isNotEmpty()) {
+                put(BandFamily.NR_SA, choice.sa ?: nr)
+                put(BandFamily.NR_NSA, choice.nsa ?: nr)
+            }
+            choice.gsm?.let { put(BandFamily.GSM, it) }
+            own[BandFamily.WCDMA]?.let { all -> put(BandFamily.WCDMA, choice.wcdma ?: all) }
+        }
+    }
+
+    /** The NV choice of the SIM in [slot]; null off a Pixel, or where the firmware lacks the items or the LTE list. */
+    private fun nvView(slot: Int): NvView? {
+        if (!ShannonNv.pixel) return null
+        return try {
+            val choice = nvBands.read(slot) ?: return null
+            val lte = menuBands(slot, "Band Disable", "LTE Disable", BandFamily.LTE) ?: run {
+                ModemJournal.add("Bands through NV: no LTE list in «Band Disable» › «LTE Disable»", slot)
+                return null
+            }
+            // The modem's NR list where it has one, else the NR lines of a band page (opening it picks nothing).
+            val nr = choice.supported.ifEmpty { menuBands(slot, "Band Selection", "NR/LTE", BandFamily.NR_SA).orEmpty() }
+            if (nr.isEmpty()) ModemJournal.add("Bands through NV: no NR band list, NR's left out", slot)
+            val wcdma = if (choice.hasWcdma) menuBands(slot, "Band Disable", "WCDMA Disable", BandFamily.WCDMA) else null
+            ModemJournal.add(
+                "Bands through NV: LTE ${choice.lte?.sorted() ?: "own"} of ${lte.sorted()}, NR SA ${choice.sa?.sorted() ?: "own"}, " +
+                    "NSA ${choice.nsa?.sorted() ?: "own"} of ${nr.sorted()}, GSM ${choice.gsm?.sorted() ?: "-"}, WCDMA ${if (choice.hasWcdma) choice.wcdma?.sorted() ?: "own" else "-"}",
+                slot,
+            )
+            NvView(choice, lte, nr, wcdma)
+        } catch (failure: com.efira.app.modem.qc.RootFailure) {
+            throw failure
+        } catch (failure: IOException) {
+            ModemJournal.add("Bands through NV not read: ${failure.message}", slot)
+            null
+        }
+    }
+
+    /**
+     * The bands of [section] › [page] ("Band Disable" › "LTE Disable", "Band Selection" › "NR/LTE"), the modem's own
+     * (opening the pages changes nothing; picking a band there would). NR takes only the NR lines. Kept per firmware.
+     */
+    private fun menuBands(slot: Int, section: String, page: String, family: BandFamily): Set<Int>? {
+        val key = "nv_${family.name.lowercase()}_$firmware"
+        prefs.getString(key, null)?.let { saved -> runCatching { JSONArray(saved) }.getOrNull()?.let { list -> return (0 until list.length()).map { list.optInt(it) }.toSet() } }
+        val parent = menu.open(slot).item(section)?.let { menu.select(it) } ?: return null
+        val list = parent.item(page)?.let { menu.select(it) } ?: return null
+        val nr = family == BandFamily.NR_SA
+        val bands = list.lines.filter { it.checked != null }.mapNotNull { if (nr) NvBands.nrBand(it.label) else bandNumber(family, it.label) }.toSet()
+        if (bands.isEmpty()) return null
+        prefs.edit().putString(key, JSONArray(bands.sorted()).toString()).apply()
+        return bands
+    }
+
+    /** Sets [family] to [bands] through NV (all of them: the modem's own choice) and has the modem take it. */
+    private fun nvSetBands(slot: Int, family: BandFamily, bands: Set<Int>, mode: Mode) {
+        val view = nvView(slot) ?: throw IOException(NO_BAND_PAGE)
+        val own = view.own[family] ?: throw IOException("this modem's ${family.title} bands are not set here")
+        if (!own.containsAll(bands)) throw IOException("the modem has no ${family.title} ${(bands - own).sorted().joinToString(", ")}")
+        if (family == BandFamily.LTE && bands.isEmpty() && heldLte(slot) != null) throw IOException("the LTE cell lock keeps LTE on; release it first")
+        nvBands.set(slot, view.choice, family, bands.takeIf { it != own }, own)
+        adopt(slot, mode)
+    }
+
+    /**
+     * GSM, WCDMA and LTE on (the modem's own bands) or off through NV (LTE: band [NvBands.LTE_NONE] alone), NR by its
+     * mode.
+     */
+    private fun nvTechnologies(slot: Int, technologies: Set<Rat>, mode: Mode) {
+        val view = nvView(slot) ?: throw IOException(NO_BAND_PAGE)
+        val nr = Rat.NR in technologies
+        val families = BY_LISTS.filter { it in view.own }
+        if (families.none { RATS[it] in technologies } && !nr) throw IOException("nothing would be left to use")
+        if (Rat.LTE !in technologies && heldLte(slot) != null) throw IOException("the LTE cell lock keeps LTE on; release it first")
+        var changed = false
+        for (family in families) {
+            val on = RATS[family] in technologies
+            if (on == view.now[family].orEmpty().isNotEmpty()) continue
+            nvBands.set(slot, view.choice, family, if (on) null else emptySet(), view.own.getValue(family))
+            changed = true
+        }
+        when {
+            nr && mode.off -> resetMode(slot)
+            !nr && !mode.off -> pickMode(slot, "Disable")
+            changed -> adopt(slot, mode)
+        }
+    }
+
+    /** Puts every NV list back to the modem's own choice; true if one changed (the caller has the modem take it). */
+    private fun nvClear(slot: Int): Boolean {
+        val view = nvView(slot) ?: return false
+        val choice = view.choice
+        val back = buildList {
+            if (choice.lte != null) add(BandFamily.LTE)
+            if (BandFamily.NR_SA in view.own && choice.sa != null && choice.sa != view.own[BandFamily.NR_SA]) add(BandFamily.NR_SA)
+            if (BandFamily.NR_NSA in view.own && choice.nsa != null) add(BandFamily.NR_NSA)
+            if (BandFamily.GSM in view.own && view.now[BandFamily.GSM] != view.own[BandFamily.GSM]) add(BandFamily.GSM)
+            if (BandFamily.WCDMA in view.own && choice.wcdma != null) add(BandFamily.WCDMA)
+        }
+        for (family in back) nvBands.set(slot, choice, family, null, view.own[family].orEmpty())
+        return back.isNotEmpty()
+    }
+
+    /**
+     * Has the modem take band NV just written: setting the NR mode in the menu, even to the one in force, reloads its
+     * band choice. A mode the app can't name is left alone and the modem restarted instead.
+     */
+    private fun adopt(slot: Int, mode: Mode) {
+        when {
+            mode.off -> pickMode(slot, "Disable")
+            mode.mode != null -> pickMode(slot, MODE_NAMES.getValue(mode.mode))
+            !restartNow(slot) -> throw IOException("the bands are stored, but the modem takes them only at its next start")
+        }
+    }
+
     private fun pickAll(list: EngScreen): EngScreen {
         val all = list.lines.firstOrNull { it.label.equals("set ALL", ignoreCase = true) } ?: throw IOException("no «set ALL» in «${list.title}»")
         return menu.select(all)
@@ -404,9 +600,9 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
     /**
      * Fills "LTE Cell Locking" / "NR SA Cell Locking" with band, channel and PCI (null: whole channel). The modem then
      * keeps to that technology alone (an LTE lock makes the band choice "LTE, all bands"), so the previous choice is
-     * saved for the release.
+     * saved for the release. [before] null: a menu without the band page, with no band choice to save or narrow.
      */
-    private fun lockCell(slot: Int, nr: Boolean, channel: Int, pci: Int?, before: Bands, defaults: Map<BandFamily, Set<Int>>) {
+    private fun lockCell(slot: Int, nr: Boolean, channel: Int, pci: Int?, before: Bands?, defaults: Map<BandFamily, Set<Int>>) {
         val band = if (nr) {
             com.efira.app.modem.qc.nrBandForArfcn(channel.toLong(), defaults[BandFamily.NR_SA].orEmpty()) ?: throw IOException("NR-ARFCN $channel is in no NR band")
         } else {
@@ -415,7 +611,14 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
         val free = heldLte(slot) == null && heldNr(slot) == null
         // The field keeps the previous lock's PCI: for a whole channel write the form's "none".
         val none = if (nr) NR_NO_PCI else LTE_NO_PCI
-        writeLock(slot, nr, band, channel.toString() to channel.toString(), pci?.let { "$it" to "$it" } ?: none)
+        if (nr && nvNrHeld(slot) != null) {
+            nvNr.lock(slot, channel, pci)
+            nrKnown = null
+        } else {
+            writeLock(slot, nr, band, channel.toString() to channel.toString(), pci?.let { "$it" to "$it" } ?: none)
+        }
+        // Without the band page an NR SA lock holds in idle only ([keepToBand]).
+        if (before == null) return
         // Bands to restore: those before the first lock. Over an existing lock (whose bands it set) nothing new is
         // saved; over a lock this app didn't set, the modem's own choice.
         if (free || prefs.getString("prelock_$slot", null) == null) rememberBands(slot, before.takeIf { free }, defaults)
@@ -429,7 +632,7 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
      * into the connection). Restored on release ([releaseCell]).
      */
     private fun keepToBand(slot: Int, band: Int, defaults: Map<BandFamily, Set<Int>>) {
-        val now = readBands(slot)
+        val now = readBands(slot) ?: return
         val lists = if (now.manual) now.lists else defaults
         val changes = lockBands(band).filter { (family, bands) -> lists[family].orEmpty() != bands }
         if (changes.isNotEmpty()) setBands(slot, changes, defaults, readMode(slot))
@@ -509,7 +712,8 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
      * form, then "Freq Lock Reset", which alone would leave the modem on the old channel at every start (no 5G SA
      * again, or "emergency calls only" with another SIM). With [defaults], restores the band choice from before.
      */
-    private fun releaseCell(slot: Int, defaults: Map<BandFamily, Set<Int>>?, mode: Mode, before: Bands) {
+    private fun releaseCell(slot: Int, defaults: Map<BandFamily, Set<Int>>?, mode: Mode, before: Bands?) {
+        if (heldChannels(slot).channels != null) releaseChannels(slot)
         // This SIM's own lock only: the RIL's release also resets the PCI, which the modem shares between SIMs, so
         // releasing the other SIM's cell lock seen here ([lteLock]) would turn it into a channel lock.
         if (heldLte(slot) != null) {
@@ -517,8 +721,13 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
         }
         if (heldNr(slot) != null) {
             // Its "Done" sets the band choice to NR only; the previous choice is restored below.
-            if (prefs.getString("prelock_$slot", null) == null) rememberBands(slot, before, defaults ?: emptyMap())
-            writeLock(slot, nr = true, band = null, channel = "0" to "0", cell = NR_NO_PCI)
+            if (before != null && prefs.getString("prelock_$slot", null) == null) rememberBands(slot, before, defaults ?: emptyMap())
+            if (nvNrHeld(slot) != null) {
+                nvNr.release(slot)
+                nrKnown = null
+            } else {
+                writeLock(slot, nr = true, band = null, channel = "0" to "0", cell = NR_NO_PCI)
+            }
         }
         // A menu without the section has no lock of its own to reset.
         menu.open(slot).item("Frequency Lock")?.let { menu.pick(menu.select(it), "Freq Lock Reset") }
@@ -526,10 +735,11 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
         if (heldLte(slot) != null || heldNr(slot) != null) throw IOException("the modem did not let go of the lock")
         val saved = prefs.getString("prelock_$slot", null)?.let { runCatching { JSONObject(it) }.getOrNull() }
         prefs.edit().remove(lockKey(slot)).remove("prelock_$slot").apply()
-        if (defaults == null) return
+        // A menu without the band page has no band choice to restore.
+        if (defaults == null || before == null) return
         if (saved == null) {
             // A lock this app didn't set: "LTE, all bands" is the lock's doing, not a choice to keep.
-            val bands = readBands(slot)
+            val bands = readBands(slot) ?: return
             if (bands.manual && lockMade(bands.lists[BandFamily.LTE], defaults)) automaticBands(slot)
             return
         }
@@ -538,14 +748,33 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
             saved.optJSONArray(family.name)?.let { list -> (0 until list.length()).map { list.optInt(it) }.toSet() }.orEmpty()
         }
         if (!saved.optBoolean("manual") || lockMade(lists[BandFamily.LTE], defaults)) {
-            if (readBands(slot).manual) automaticBands(slot)
+            if (readBands(slot)?.manual == true) automaticBands(slot)
         } else {
             // The lock's "LTE, all bands" holds numbers the LTE list has no line for, so no untick removes them and
             // LTE could never be emptied again: start from the modem's own choice.
-            if (lockMade(readBands(slot).lists[BandFamily.LTE], defaults)) automaticBands(slot)
+            if (lockMade(readBands(slot)?.lists?.get(BandFamily.LTE), defaults)) automaticBands(slot)
             setBands(slot, lists, defaults, mode)
         }
         restoreMode(slot, mode)
+    }
+
+    /**
+     * Locks LTE to several whole channels through NV ([NvChannelLock]), taken at the modem's next start. A lock of the
+     * RIL's goes first: the modem keeps to one.
+     */
+    private fun lockChannels(slot: Int, earfcns: List<Int>) {
+        val capacity = heldChannels(slot).capacity
+        if (capacity < earfcns.size) throw IOException(if (capacity == 0) "this modem locks one LTE channel at a time" else "this modem locks up to $capacity LTE channels")
+        earfcns.firstOrNull { lteBandForEarfcn(it) == null }?.let { throw IOException("EARFCN $it is in no LTE band") }
+        val record = lteRecord(slot)
+        if (!lteByNv && record?.let { lteLock(it) } != null) menu.unlock(slot)
+        channels.lock(slot, earfcns)
+        channelsKnown = null
+    }
+
+    private fun releaseChannels(slot: Int) {
+        channels.release(slot)
+        channelsKnown = null
     }
 
     // ── The network selection ─────────────────────────────────────────────
@@ -582,7 +811,33 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
     // ── The lock the modem holds ──────────────────────────────────────────
 
     /** The LTE lock, read from the modem ([lteRecord]; the menu doesn't show it); null too where nothing can say. */
-    private fun heldLte(slot: Int, lock: IntArray? = lteRecord(slot)): CellLock? = lock?.let { lteLock(it) }
+    private fun heldLte(slot: Int, lock: IntArray? = lteRecord(slot)): CellLock? =
+        heldChannels(slot).channels?.let { CellLock(it.first(), -1) } ?: lock?.let { lteLock(it) }
+
+    /**
+     * Several LTE channels locked through NV ([channels]); null when it holds one or none (a single channel shows in
+     * the RIL's record, or [lteRecord]'s from NV). [capacity]: how many the list takes, 0 without the items.
+     */
+    private class HeldChannels(val slot: Int, val channels: List<Int>?, val capacity: Int)
+
+    /** [HeldChannels] cached per command, cleared when the list is written. */
+    private var channelsKnown: HeldChannels? = null
+
+    private fun heldChannels(slot: Int): HeldChannels {
+        channelsKnown?.takeIf { it.slot == slot }?.let { return it }
+        val read = if (ShannonNv.pixel) {
+            try {
+                channels.held(slot)
+            } catch (failure: com.efira.app.modem.qc.RootFailure) {
+                throw failure
+            } catch (_: IOException) {
+                null
+            }
+        } else {
+            null
+        }
+        return HeldChannels(slot, read?.first?.takeIf { it.size > 1 }, read?.second ?: 0).also { channelsKnown = it }
+    }
 
     /**
      * The LTE lock record: the vendor RIL's ([EngMenu.lock]), or on a Pixel whose RIL has no such request the NV
@@ -607,6 +862,11 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
      */
     private fun heldNr(slot: Int): CellLock? {
         nrKnown?.let { return it.lock }
+        // A Pixel's lock is read from NV, where the form keeps it ([NvNrLock]).
+        nvNrHeld(slot)?.let { held ->
+            nrKnown = NrHeld(held.lock, form = true, nv = true)
+            return held.lock
+        }
         val locks = menu.open(slot).item("Frequency Lock")?.let { menu.select(it) }
         val line = locks?.item("NR SA Cell Locking")
         if (line == null) {
@@ -629,14 +889,27 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
     /** NR SA lock cached for the current command; null if not read yet or written since. */
     private var nrKnown: NrHeld? = null
 
-    private class NrHeld(val lock: CellLock?, val form: Boolean)
+    private class NrHeld(val lock: CellLock?, val form: Boolean, val nv: Boolean = false)
+
+    /** The NR SA lock from NV on a Pixel; null off a Pixel or where the firmware lacks the items. */
+    private fun nvNrHeld(slot: Int): NvNrLock.Held? {
+        if (!ShannonNv.pixel) return null
+        return try {
+            nvNr.held(slot)
+        } catch (failure: com.efira.app.modem.qc.RootFailure) {
+            throw failure
+        } catch (_: IOException) {
+            null
+        }
+    }
 
     /**
      * The locks as one comparable string: the LTE record [lock] ([lteRecord]: the RIL's, or NV's, marked; null where
      * neither can say) and the NR SA lock [nr].
      */
-    private fun signature(lock: IntArray?, nr: CellLock?): String =
-        (if (lock != null && lteByNv) NV_RECORD else "") + (lock?.take(4)?.joinToString("/") ?: "-") + "|" + (nr?.toString() ?: "")
+    private fun signature(slot: Int, lock: IntArray?, nr: CellLock?): String =
+        (if (lock != null && lteByNv) NV_RECORD else "") + (lock?.take(4)?.joinToString("/") ?: "-") + "|" + (nr?.toString() ?: "") +
+            (heldChannels(slot).channels?.let { "|channels " + it.joinToString(",") } ?: "")
 
     /**
      * The lock the modem started with, which is the one in force (locks apply and release only at start): the first
@@ -661,13 +934,23 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
 
     /**
      * The [Forcing] state of [bands], [mode] and the locks ([record]: RIL's, null where it can't say; [nr]: NR SA
-     * form's; [held]: both). A lock the modem can't report is left out (null), not shown as off.
+     * form's; [held]: both). A lock the modem can't report is left out (null), not shown as off. [bands] null: a menu
+     * without the band page, where no band is known (lists saved before may be another firmware's).
      */
-    private fun state(slot: Int, bands: Bands, mode: Mode, record: IntArray?, nr: CellLock?, held: String): Forcing {
+    private fun state(slot: Int, bands: Bands?, mode: Mode, record: IntArray?, nr: CellLock?, held: String): Forcing {
         // The modem's own lists are visible only outside manual mode: save them then.
-        if (!bands.manual && bands.lists.isNotEmpty()) saveDefaults(slot, bands.lists)
-        val defaults = defaults(slot) ?: bands.lists
-        val now = if (bands.manual) bands.lists else defaults
+        if (bands != null && !bands.manual && bands.lists.isNotEmpty()) saveDefaults(slot, bands.lists)
+        val nv = if (bands == null) nvView(slot) else null
+        val defaults = when {
+            nv != null -> nv.own
+            bands == null -> emptyMap()
+            else -> defaults(slot) ?: bands.lists
+        }
+        val now = when {
+            nv != null -> nv.now
+            bands?.manual == true -> bands.lists
+            else -> defaults
+        }
         val technologies = buildSet {
             if (now[BandFamily.GSM].orEmpty().isNotEmpty()) add(Rat.GSM)
             if (now[BandFamily.WCDMA].orEmpty().isNotEmpty()) add(Rat.WCDMA)
@@ -678,26 +961,30 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
         for (family in listOf(BandFamily.LTE, BandFamily.NR_SA, BandFamily.WCDMA, BandFamily.GSM)) defaults[family]?.let { hardware[family] = it }
         // NR NSA: the modem's own list is shorter than what it ticks in manual mode, so every band ever seen there is
         // selectable, and all of them count as allowed while the modem chooses.
-        val nsaSeen = remembered(slot, "nsa") + defaults[BandFamily.NR_NSA].orEmpty() + (if (bands.manual) bands.lists[BandFamily.NR_NSA].orEmpty() else emptySet())
-        remember(slot, "nsa", nsaSeen)
-        val sub6 = nsaSeen.filter { it < 257 }.toSet()
-        if (sub6.isNotEmpty()) hardware[BandFamily.NR_NSA] = sub6
+        if (bands != null) {
+            val nsaSeen = remembered(slot, "nsa") + defaults[BandFamily.NR_NSA].orEmpty() + (if (bands.manual) bands.lists[BandFamily.NR_NSA].orEmpty() else emptySet())
+            remember(slot, "nsa", nsaSeen)
+            val sub6 = nsaSeen.filter { it < 257 }.toSet()
+            if (sub6.isNotEmpty()) hardware[BandFamily.NR_NSA] = sub6
+        }
+        nv?.own?.get(BandFamily.NR_NSA)?.let { hardware[BandFamily.NR_NSA] = it }
         // NR as a technology and mode; its band list is the SA one (NSA is handled as a whole).
         defaults[BandFamily.NR_SA]?.let { hardware[BandFamily.NR] = it }
         val lte = record?.let { lteLock(it) }
         val allowed = HashMap(now)
-        if (!bands.manual) hardware[BandFamily.NR_NSA]?.let { allowed[BandFamily.NR_NSA] = it }
+        if (nv == null && bands?.manual != true) hardware[BandFamily.NR_NSA]?.let { allowed[BandFamily.NR_NSA] = it }
         return Forcing(
             technologies = technologies,
             bands = allowed.filterKeys { it in hardware },
             nrMode = mode.mode ?: NrMode.BOTH,
             hardware = hardware,
-            lteCells = record?.let { listOfNotNull(lte) },
+            lteCells = heldChannels(slot).channels?.map { CellLock(it, -1) } ?: record?.let { listOfNotNull(lte) },
             // Where no number can be typed only a lock already held is shown (it cannot be released there either).
-            nrCells = listOfNotNull(nr).takeIf { nrKnown?.form != false && (menu.canType || it.isNotEmpty()) },
+            nrCells = listOfNotNull(nr).takeIf { nrKnown?.form != false && (menu.canType || nrKnown?.nv == true || it.isNotEmpty()) },
             nrCell = null,
             nrSeparate = true,
             maxCells = 1,
+            maxChannels = heldChannels(slot).capacity.coerceAtLeast(1),
             pciOptional = true,
             nrModeForced = !mode.byDefault,
             nrModeText = mode.text.takeIf { mode.mode == null && it.isNotEmpty() },
@@ -709,6 +996,7 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
             usage = runCatching { subscription(slot) }.getOrNull()?.let(usages::read),
             via = if (menu.canType) null else VIA_PORT,
             viaModemMenu = !menu.canType,
+            bandsNote = bandsUnknown.takeIf { bands == null && nv == null },
         )
     }
 
@@ -863,6 +1151,24 @@ class ShannonForcing(context: Context, overPort: () -> Boolean = { false }) {
          * Pixel has the HAL and would only lose its cell locks, so there only a debug build offers it, for testing.
          */
         val portOffered: Boolean get() = !ShannonNv.pixel || com.efira.app.BuildConfig.DEBUG
+
+        /** Why a band or technology change is refused on a menu without the band page ([noBandPage]). */
+        private const val NO_BAND_PAGE = "this modem's menu has no band page the app knows"
+
+        /**
+         * True when [top] ("Network Setting") is a whole page without "Multi Band Selection": its NR mode or cell lock
+         * section is there. A page drawn only in part is not taken for another menu.
+         */
+        fun noBandPage(top: EngScreen): Boolean =
+            top.item(BANDS_PAGE) == null && (top.item("NR MODE SETTING") != null || top.item("Frequency Lock") != null)
+
+        /** Sections of [top] that may hold the bands on a menu without "Multi Band Selection": not the forbid lists. */
+        fun bandPages(top: EngScreen): List<String> = top.lines
+            .filter { it.checked != null && it.label.contains("Band", ignoreCase = true) && !it.label.contains("Forbid", ignoreCase = true) }
+            .map { it.label }
+
+        /** The GSM bands a Shannon modem has (`GL3.Edge_Band_Config`'s four bits). */
+        private val GSM_ALL = setOf(850, 900, 1800, 1900)
 
         /** Technologies switched on and off by their band lists (NR by its mode instead). */
         private val BY_LISTS = listOf(BandFamily.LTE, BandFamily.WCDMA, BandFamily.GSM)

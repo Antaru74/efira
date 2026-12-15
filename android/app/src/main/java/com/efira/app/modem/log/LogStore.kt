@@ -414,8 +414,18 @@ class LogStore internal constructor(
             copy.parentFile?.deleteRecursively()
             throw failure
         }
+        copies[copy.path] = entry
         return copy
     }
+
+    /** Logs in the chosen folder by the path of their copy from [readable]. */
+    private val copies = ConcurrentHashMap<String, Entry>()
+
+    /** The listed log [file] was read from ([readable]): itself or the document it is a copy of; null for an import. Blocking. */
+    fun entryOf(file: File): Entry? = copies[file.path] ?: listing().entries.firstOrNull { it.file?.path == file.path }
+
+    /** A place for a log made from another (a part of it, [LogCut]) before it is kept ([saveCopy]). */
+    fun partFile(name: String): File = File(sharedPlace(), "${clean(name).ifEmpty { "log" }}.${LogFormat.EXTENSION}")
 
     class EmptyLog : IOException("the log holds no records")
 

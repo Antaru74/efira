@@ -120,7 +120,6 @@ internal class PreferencesMemory(private val preferences: SharedPreferences) : M
             when {
                 key.startsWith("halSpecs.") && value is String -> KeptSearches.ofEarlier(value)?.let { edit.putString("$SEARCHES.$rest", it.text()) }
                 key.startsWith("halChannels.") && value == true -> edit.putString("$WANTS_CHANNELS.$rest", "1")
-                key.startsWith("halClearsLeftOut.") && value == true -> edit.putString("$NAMES_EVERY_NETWORK.$rest", "1")
                 key.startsWith("halFirstFillAttempt.") && value is Int -> edit.putString("$FIRST_LIST.$rest", value.toString())
             }
         }
@@ -143,13 +142,22 @@ internal class PreferencesMemory(private val preferences: SharedPreferences) : M
         /** It holds an LTE or NR band lock with no channels named. */
         const val BANDS_ALONE = "bandsAlone"
 
-        /** It switches off RATs a request leaves out, so every request names them all. */
-        const val NAMES_EVERY_NETWORK = "namesEveryNetwork"
+        /**
+         * It switches off RATs a request leaves out, so every request names them all. A GSM or UMTS lock is no sign of
+         * it: the two share one mask, and a list with one takes the other off on any Qualcomm radio.
+         */
+        const val NAMES_EVERY_NETWORK = "switchesOffUnnamed"
 
         /** The first "every band" list it accepts ("….lte", "….nr", "….lte+nr"). */
         const val FIRST_LIST = "firstList"
 
         /** After "anything" it reported GSM without 1800. */
         const val UNSEEN_1800 = "unseen1800"
+
+        /** "Anything" turned GSM 1800 back on. */
+        const val RESTORES_1800 = "restores1800"
+
+        /** Its MediaTek radio took a band lock and didn't follow it; the value is the firmware it was seen on. */
+        const val IGNORES_LOCKS = "ignoresLocks"
     }
 }

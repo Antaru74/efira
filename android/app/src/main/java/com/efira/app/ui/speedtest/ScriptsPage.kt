@@ -1660,11 +1660,10 @@ private fun resultDetail(result: StepResult, unit: SpeedUnit, cell: Boolean): St
 
 private fun oneDecimal(value: Double, digits: Int = 1): String = NumberFormat.getNumberInstance().apply { maximumFractionDigits = digits; minimumFractionDigits = 0 }.format(value)
 
-private fun msText(ms: Double): String = NumberFormat.getNumberInstance().apply { maximumFractionDigits = if (ms < 10) 1 else 0 }.format(ms)
 
 /** Bytes as MB or GB, decimal (as operators count). */
 @Composable
-private fun bytesText(bytes: Long): String {
+internal fun bytesText(bytes: Long): String {
     val format = NumberFormat.getNumberInstance().apply { maximumFractionDigits = 1 }
     return if (bytes >= 1_000_000_000L) stringResource(R.string.script_gigabytes, format.format(bytes / 1e9)) else stringResource(R.string.speed_megabytes, format.format(bytes / 1e6))
 }

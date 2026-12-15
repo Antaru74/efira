@@ -105,6 +105,8 @@ internal object ModemWidgets {
             }
             // Speed test widget: during a test (speed so far, at most every second) and at its end.
             launch {
+                // Without the widget the history may wait; one placed later is drawn by [refresh].
+                if (WidgetKit.ids(app, SpeedWidget::class.java).isNotEmpty()) services.speedTests.historyReady()
                 combine(services.speedTests.state, services.speedTests.history) { _, _ -> }.collect {
                     val view = SpeedWidget.now(app)
                     val now = System.currentTimeMillis()
@@ -204,7 +206,12 @@ internal object ModemWidgets {
         SignalWidget.push(context, view, signalNow(context), live)
         LogWidget.push(context, LogWidget.now(context))
         ForcingWidget.push(context)
-        SpeedWidget.push(context, SpeedWidget.now(context))
+        // In a process started for the widgets the history is still being read.
+        val app = context.applicationContext as EfiraApp
+        app.scope.launch {
+            app.services.speedTests.historyReady()
+            synchronized(lock) { SpeedWidget.push(app, SpeedWidget.now(app)) }
+        }
         SiteWidget.push(context, siteNow(context), live)
     }
 

@@ -32,6 +32,7 @@ import com.efira.app.EfiraApp
 import com.efira.app.R
 import com.efira.app.core.CellFiles
 import com.efira.app.core.ThemeMode
+import com.efira.app.ui.modem.readingWidth
 import com.efira.app.ui.files.FilesSettingsGroup
 import com.efira.app.ui.glass.GlassState
 import com.efira.app.ui.glass.glassPage
@@ -82,6 +83,7 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
                 .fillMaxSize()
                 .windowInsetsPadding(WindowInsets.statusBars)
                 .verticalScroll(rememberScrollState())
+                .readingWidth()
                 .padding(horizontal = 12.dp),
         ) {
             Text(stringResource(R.string.set_title), style = AppType.xxl, color = colors.foreground, modifier = Modifier.padding(top = 20.dp, bottom = 16.dp, start = 4.dp))

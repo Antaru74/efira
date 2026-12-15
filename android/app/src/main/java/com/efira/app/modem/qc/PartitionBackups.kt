@@ -7,6 +7,13 @@ import android.os.Process
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -19,7 +26,13 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /** One backup zip of the modem's partitions: name, size, time and location. */
-class PartitionBackup(val name: String, val size: Long, val modified: Long, val uri: Uri?, val file: File?)
+class PartitionBackup(val name: String, val size: Long, val modified: Long, val uri: Uri?, val file: File?) {
+    /** Made on a phone of this model, by the name: the folder may hold other phones' backups too. */
+    val ofThisModel: Boolean get() = name.startsWith(PREFIX)
+}
+
+/** Every backup made here is named this plus its time. */
+private val PREFIX = "modem_partitions_${Build.MODEL.replace(Regex("[^A-Za-z0-9]+"), "-")}_"
 
 /**
  * Read-only backups of the modem's own partitions (root): one zip each with the images, manifest.json (sizes and
@@ -29,14 +42,56 @@ class PartitionBackup(val name: String, val size: Long, val modified: Long, val 
  * space compresses). Shannon (Pixel): efs (NV files, IMEI, calibration), efs_backup, modem_userdata and persist, f2fs
  * file systems the phone keeps mounted; 320 MB raw, ~2.5 MB zipped on an Exynos 5400.
  */
-class PartitionBackups(private val context: Context, private val folder: () -> Uri?) {
+class PartitionBackups(private val context: Context, private val scope: CoroutineScope, private val folder: () -> Uri?) {
     private val resolver get() = context.contentResolver
     private val own: File get() = File(File(context.getExternalFilesDir(null) ?: context.filesDir, "modem_logs"), BACKUPS)
+
+    /**
+     * [found]: the folder's backups, newest first; null until read. [part]: the partition being read while a backup is
+     * made ("" before the first), else null. [error]: why the last one failed.
+     */
+    data class State(val found: List<PartitionBackup>? = null, val part: String? = null, val error: String? = null) {
+        val making: Boolean get() = part != null
+
+        /** The newest backup of this phone's model. */
+        val newest: PartitionBackup? get() = found?.firstOrNull { it.ofThisModel }
+    }
+
+    private val current = MutableStateFlow(State())
+    val state: StateFlow<State> get() = current
+
+    /** Reads the folder again (it may have changed outside the app) and forgets an earlier failure. */
+    fun refresh() {
+        scope.launch(Dispatchers.IO) { reread { it.copy(error = null) } }
+    }
+
+    /** Makes a backup in [scope], so it outlives the UI that asked; does nothing while one is being made. */
+    fun make(shannon: Boolean = false) {
+        if (current.getAndUpdate { if (it.making) it else it.copy(part = "", error = null) }.making) return
+        scope.launch(Dispatchers.IO) {
+            val failure = runCatching { take(shannon) { part -> current.update { it.copy(part = part) } } }.exceptionOrNull()
+            reread { state -> state.copy(part = null, error = failure?.let { it.message ?: it.javaClass.simpleName }) }
+        }
+    }
+
+    fun delete(backup: PartitionBackup) {
+        scope.launch(Dispatchers.IO) {
+            remove(backup)
+            reread()
+        }
+    }
+
+    /** Reads the folder; [change] goes into the same update, so the end of a backup and the backup appear at once. */
+    @Synchronized
+    private fun reread(change: (State) -> State = { it }) {
+        val found = runCatching { list() }.getOrDefault(emptyList())
+        current.update { change(it).copy(found = found) }
+    }
 
     /** Partitions to back up; missing ones are skipped (not every phone has fsc). */
     private fun partitions(shannon: Boolean) = if (shannon) listOf("efs", "efs_backup", "modem_userdata", "persist") else listOf("modemst1", "modemst2", "fsg", "fsc")
 
-    fun list(): List<PartitionBackup> {
+    private fun list(): List<PartitionBackup> {
         val tree = folder()
         val found = if (tree != null) {
             val dir = backupsDirectory(tree, create = false) ?: return emptyList()
@@ -52,7 +107,7 @@ class PartitionBackups(private val context: Context, private val folder: () -> U
      * Reads the partitions (root) of a Qualcomm or, if [shannon], a Shannon modem and writes the zip. [progress] gets
      * the partition being read. Blocks for a few seconds.
      */
-    fun take(shannon: Boolean = false, progress: (String) -> Unit): PartitionBackup {
+    private fun take(shannon: Boolean, progress: (String) -> Unit) {
         val work = File(context.cacheDir, "partition_backup").apply { deleteRecursively(); mkdirs() }
         val uid = Process.myUid()
         val read = ArrayList<JSONObject>()
@@ -74,8 +129,7 @@ class PartitionBackups(private val context: Context, private val folder: () -> U
                 read += JSONObject().put("name", name).put("size", parts[0].toLongOrNull() ?: image.length()).put("sha256", parts[1]).put("device", parts[2])
             }
             if (read.isEmpty()) throw IOException("this phone has none of the modem's partitions")
-            val stamp = SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.US).format(Date())
-            val name = "modem_partitions_${Build.MODEL.replace(Regex("[^A-Za-z0-9]+"), "-")}_$stamp.zip"
+            val name = PREFIX + SimpleDateFormat("yyyy-MM-dd_HHmmss", Locale.US).format(Date()) + ".zip"
             val manifest = JSONObject()
                 .put("made", System.currentTimeMillis())
                 .put("maker", Build.MANUFACTURER).put("model", Build.MODEL).put("device", Build.DEVICE)
@@ -83,9 +137,9 @@ class PartitionBackups(private val context: Context, private val folder: () -> U
                 .put("baseband", RootShell.run("getprop gsm.version.baseband")?.out?.trim().orEmpty())
                 .put("modem", if (shannon) "shannon" else "qualcomm")
                 .put("partitions", JSONArray(read))
-            val (out, result) = open(name)
-            out.use { stream ->
-                ZipOutputStream(stream.buffered()).use { zip ->
+            val (out, backup) = open(name)
+            try {
+                ZipOutputStream(out.buffered()).use { zip ->
                     zip.putNextEntry(ZipEntry("manifest.json"))
                     zip.write(manifest.toString(2).toByteArray())
                     zip.closeEntry()
@@ -99,14 +153,17 @@ class PartitionBackups(private val context: Context, private val folder: () -> U
                         zip.closeEntry()
                     }
                 }
+            } catch (failure: Exception) {
+                // Cut short (no space left), it would pass for a backup.
+                remove(backup)
+                throw failure
             }
-            return result()
         } finally {
             work.deleteRecursively()
         }
     }
 
-    fun delete(backup: PartitionBackup) {
+    private fun remove(backup: PartitionBackup) {
         backup.uri?.let { runCatching { DocumentsContract.deleteDocument(resolver, it) } }
         backup.file?.delete()
     }
@@ -114,18 +171,23 @@ class PartitionBackups(private val context: Context, private val folder: () -> U
     /** A URI other apps can read the backup through (for sharing). */
     fun shareUri(backup: PartitionBackup): Uri = backup.uri ?: FileProvider.getUriForFile(context, context.packageName + ".files", backup.file!!)
 
-    /** Opens the zip under the picked folder's `backups` (else the app's own); the lambda returns what was written. */
-    private fun open(name: String): Pair<OutputStream, () -> PartitionBackup> {
+    /** Opens the zip under the picked folder's `backups` (else the app's own), with where it is. */
+    private fun open(name: String): Pair<OutputStream, PartitionBackup> {
         val tree = folder()
         if (tree != null) {
             val dir = backupsDirectory(tree, create = true) ?: throw IOException("the folder for the logs cannot be written")
             val uri = DocumentsContract.createDocument(resolver, dir, "application/zip", name) ?: throw IOException("the folder for the logs cannot be written")
-            val stream = resolver.openOutputStream(uri) ?: throw IOException("the folder for the logs cannot be written")
-            return stream to { list().firstOrNull { it.name == name } ?: PartitionBackup(name, 0, System.currentTimeMillis(), uri, null) }
+            val backup = PartitionBackup(name, 0, 0, uri, null)
+            val stream = runCatching { resolver.openOutputStream(uri) }.getOrNull()
+            if (stream == null) {
+                remove(backup)
+                throw IOException("the folder for the logs cannot be written")
+            }
+            return stream to backup
         }
         own.mkdirs()
         val file = File(own, name)
-        return file.outputStream() to { PartitionBackup(name, file.length(), file.lastModified(), null, file) }
+        return file.outputStream() to PartitionBackup(name, 0, 0, null, file)
     }
 
     private fun readme(names: List<String>, shannon: Boolean): String = buildString {

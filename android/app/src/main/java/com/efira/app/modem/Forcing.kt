@@ -63,6 +63,8 @@ data class Forcing(
     val nrSeparate: Boolean? = null,
     /** Max cells of one channel in a lock (Shannon: one). [pciOptional]: a whole channel can be locked. */
     val maxCells: Int = 6,
+    /** Whole LTE channels one lock may cover (Shannon through NV: the list's length); 1 where a lock is one channel. */
+    val maxChannels: Int = 1,
     val pciOptional: Boolean = false,
     /** True when the NR mode differs from the modem default; null: any mode but SA+NSA counts. */
     val nrModeForced: Boolean? = null,
@@ -132,6 +134,13 @@ data class Forcing(
     val androidBandMenu: Boolean = false,
     /** Said in the 2G and 3G band editors: such a lock may not be taken back fully on this path; else null. */
     val legacyBandsNote: String? = null,
+    /** Bands the modem has off with no lock on their family: the access path can't name them (GSM 1800). */
+    val off: Map<BandFamily, Set<Int>> = emptyMap(),
+    /**
+     * Why bands and technologies can't be set: the modem's menu lacks the page the app sets them through (Shannon
+     * firmware with another band menu); null otherwise. [hardware] is then empty and the NR mode stays settable.
+     */
+    val bandsNote: String? = null,
 ) {
     val modeForced: Boolean get() = nrModeForced ?: (nrMode != NrMode.BOTH)
 
@@ -207,8 +216,11 @@ sealed class ForcingCommand {
     data class Bands(val family: BandFamily, val bands: Set<Int>) : ForcingCommand()
     data class Mode(val mode: NrMode) : ForcingCommand()
 
-    /** Locks to these cells of one channel; no PCIs locks the whole channel. */
-    data class LockCells(val earfcn: Int, val pcis: List<Int>) : ForcingCommand()
+    /**
+     * Locks to these cells of one channel; no PCIs locks the whole channel. [more]: further whole channels, where
+     * [Forcing.maxChannels] allows them (then without PCIs).
+     */
+    data class LockCells(val earfcn: Int, val pcis: List<Int>, val more: List<Int> = emptyList()) : ForcingCommand()
     data object ReleaseCells : ForcingCommand()
 
     /** Locks to one NR cell, or to its whole channel without a PCI; [arfcn] is the SSB's. */
@@ -240,7 +252,7 @@ sealed class ForcingCommand {
         is Technologies -> "Network type " + technologies.sortedBy { it.ordinal }.joinToString(" + ") { it.label }
         is Bands -> family.title + " bands " + (if (bands.isEmpty()) "all" else bands.sorted().joinToString(", "))
         is Mode -> "NR " + mode.label
-        is LockCells -> if (pcis.isEmpty()) "Frequency lock $earfcn" else "Cell lock " + pcis.joinToString(", ") { "$earfcn/$it" }
+        is LockCells -> if (pcis.isEmpty()) "Frequency lock " + (listOf(earfcn) + more).joinToString(", ") else "Cell lock " + pcis.joinToString(", ") { "$earfcn/$it" }
         ReleaseCells -> "Cell lock released"
         is LockNrCell -> "NR cell lock " + (pci?.let { "$arfcn/$it" } ?: "$arfcn")
         ReleaseNrCell -> "NR cell lock released"

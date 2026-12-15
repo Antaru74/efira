@@ -16,6 +16,7 @@ import com.efira.app.core.CellIdFormat
 import com.efira.app.core.CellsHead
 import com.efira.app.core.HighlightPlace
 import com.efira.app.core.Highlights
+import com.efira.app.modem.RadioCell
 import com.efira.app.core.NamesSide
 import com.efira.app.core.ChartLine
 import com.efira.app.core.ListOrder
@@ -124,6 +125,9 @@ internal data class ModemCustom(
     val messagePane: MessagePane,
     val legends: Legends,
 )
+
+/** Metres per LTE timing advance unit in the shown readings (SourceKind.taStepM). */
+internal val LocalTaStepM = staticCompositionLocalOf { RadioCell.LTE_TA_STEP_M }
 
 /** Display settings for the SIM in [slot] (from 0); null for the all-SIM ones. */
 @Composable

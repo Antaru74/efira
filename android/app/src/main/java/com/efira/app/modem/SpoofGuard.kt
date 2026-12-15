@@ -12,8 +12,11 @@ class Fix(val lat: Double, val lon: Double, val accuracyM: Double, val at: Long)
  */
 class Station(val id: String, val lat: Double, val lon: Double, val nearM: Double, val farM: Double) {
     companion object {
-        /** [spreadM]: how far the cell may be from that point (a station with several sites). */
-        fun of(id: String, lat: Double, lon: Double, cell: RadioCell, spreadM: Double = 0.0): Station {
+        /**
+         * [spreadM]: how far the cell may be from that point (a station with several sites); [taStepM]: metres per
+         * timing advance unit.
+         */
+        fun of(id: String, lat: Double, lon: Double, cell: RadioCell, spreadM: Double = 0.0, taStepM: Double = RadioCell.LTE_TA_STEP_M): Station {
             val mhz = cell.arfcn?.let { channel ->
                 when (cell.rat) {
                     Rat.LTE -> com.efira.app.modem.qc.lteDownlinkMhz(channel)
@@ -31,7 +34,7 @@ class Station(val id: String, val lat: Double, val lon: Double, val nearM: Doubl
                 else -> 2_000.0 to 5_000.0
             }
             // The advance is at least the distance to the station; the margin covers site error and remote radio heads.
-            val advance = cell.timingAdvanceMetres
+            val advance = cell.timingAdvanceMetres(taStepM)
             val reach = advance?.let { it + TA_MARGIN_M } ?: near
             val most = advance?.let { minOf(far, it + TA_FAR_MARGIN_M) } ?: far
             return Station(id, lat, lon, reach + spreadM, maxOf(most, reach) + spreadM)

@@ -1,5 +1,7 @@
 package com.efira.app.ui.modem
 
+import android.content.Context
+import android.content.Intent
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -36,6 +39,8 @@ import com.efira.app.modem.ModemMonitor
 import com.efira.app.modem.qc.EfsChange
 import com.efira.app.modem.qc.EfsFileCopy
 import com.efira.app.modem.qc.EfsSnapshotInfo
+import com.efira.app.modem.qc.PartitionBackup
+import com.efira.app.modem.qc.PartitionBackups
 import com.efira.app.ui.components.ButtonKind
 import com.efira.app.ui.components.AppButton
 import com.efira.app.ui.components.AppIcon
@@ -244,41 +249,25 @@ internal fun ColumnScope.EfsSnapshotsView(modem: ModemMonitor) {
 @Composable
 internal fun PartitionBackupsSection(modem: ModemMonitor, shannon: Boolean = false) {
     val colors = appColors
-    val scope = rememberCoroutineScope()
-    val context = androidx.compose.ui.platform.LocalContext.current
-    var backups by remember { mutableStateOf<List<com.efira.app.modem.qc.PartitionBackup>?>(null) }
-    var reading by remember { mutableStateOf<String?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val state by modem.partitionBackups.state.collectAsStateWithLifecycle()
     var deleting by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) { backups = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runCatching { modem.partitionBackups.list() }.getOrDefault(emptyList()) } }
-    fun reload() {
-        scope.launch { backups = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runCatching { modem.partitionBackups.list() }.getOrDefault(emptyList()) } }
-    }
+    LaunchedEffect(Unit) { modem.partitionBackups.refresh() }
     Hairline(colors.border.copy(alpha = colors.border.alpha * 0.6f))
     Text(stringResource(R.string.backup_title), style = AppType.smMedium, color = colors.foreground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp))
     Text(stringResource(if (shannon) R.string.backup_note_shannon else R.string.backup_note), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp))
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(reading?.let { stringResource(R.string.backup_reading, it) }.orEmpty(), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.weight(1f))
-        AppButton(stringResource(R.string.backup_take), {
-            if (reading == null) {
-                error = null
-                reading = "…"
-                scope.launch {
-                    runCatching { modem.partitionBackup { reading = it } }.onFailure { error = it.message ?: it.javaClass.simpleName }
-                    reading = null
-                    reload()
-                }
-            }
-        }, height = 34.dp, enabled = reading == null, loading = reading != null)
+        Text(state.part?.let { stringResource(R.string.backup_reading, it) }.orEmpty(), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.weight(1f))
+        AppButton(stringResource(R.string.backup_take), { modem.partitionBackups.make(shannon) }, height = 34.dp, enabled = !state.making, loading = state.making)
     }
-    error?.let { Problem(stringResource(R.string.modem_forcing_failed, it)) }
-    for (backup in backups.orEmpty()) {
+    state.error?.let { Problem(stringResource(R.string.modem_forcing_failed, it)) }
+    for (backup in state.found.orEmpty()) {
         val asked = deleting == backup.name
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Column(Modifier.weight(1f)) {
                 Text(stamp(backup.modified), style = AppType.sm, color = colors.foreground)
                 Text(
-                    if (asked) stringResource(R.string.efs_snapshot_delete_hint) else String.format(java.util.Locale.US, "%.1f MB · %s", backup.size / 1_048_576.0, backup.name),
+                    if (asked) stringResource(R.string.efs_snapshot_delete_hint) else "${megabytes(backup.size)} · ${backup.name}",
                     style = AppType.xs, color = if (asked) colors.destructive else colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -289,17 +278,13 @@ internal fun PartitionBackupsSection(modem: ModemMonitor, shannon: Boolean = fal
                     } else {
                         modem.partitionBackups.delete(backup)
                         deleting = null
-                        reload()
                     }
                 }, shape = CircleShape, pressedScale = 0.9f).then(if (asked) Modifier.background(colors.destructive.copy(alpha = 0.18f), CircleShape) else Modifier),
                 contentAlignment = Alignment.Center,
             ) { AppIcon(R.drawable.ic_delete, tint = if (asked) colors.destructive else colors.mutedForeground, size = 18.dp, description = stringResource(R.string.backup_delete)) }
             AppButton(stringResource(R.string.backup_share), {
                 deleting = null
-                val uri = modem.partitionBackups.shareUri(backup)
-                val send = android.content.Intent(android.content.Intent.ACTION_SEND).setType("application/zip").putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                    .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                context.startActivity(android.content.Intent.createChooser(send, backup.name).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                shareBackup(context, modem.partitionBackups, backup)
             }, kind = ButtonKind.OUTLINE, height = 32.dp)
         }
     }
@@ -348,5 +333,16 @@ private fun Contents(title: String, copy: EfsFileCopy?) {
         Text(text, style = AppType.monoXs, color = colors.foreground)
     }
 }
+
+internal fun shareBackup(context: Context, backups: PartitionBackups, backup: PartitionBackup) {
+    val send = Intent(Intent.ACTION_SEND).setType("application/zip").putExtra(Intent.EXTRA_STREAM, backups.shareUri(backup))
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    context.startActivity(Intent.createChooser(send, backup.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+}
+
+/** When the backup was made and its size. */
+internal fun backupLine(backup: PartitionBackup): String = "${stamp(backup.modified)} · ${megabytes(backup.size)}"
+
+private fun megabytes(bytes: Long): String = String.format(Locale.US, "%.1f MB", bytes / 1_048_576.0)
 
 private fun stamp(at: Long): String = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.US).format(Date(at))

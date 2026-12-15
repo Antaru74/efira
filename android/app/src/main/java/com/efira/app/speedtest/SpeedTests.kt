@@ -31,11 +31,13 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -58,6 +60,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import java.io.File
 import java.io.IOException
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -83,7 +86,8 @@ enum class Transport(val key: String) {
  * Why a test failed. [DAILY_LIMIT]: the provider's tests a day are used up (the failure's detail is when the next one
  * may start, epoch ms); [CONSENT]: its terms were not agreed to on this phone.
  */
-enum class Failure { STOPPED, NO_CELLULAR, NO_NETWORK, SERVER, VPN, RATE_LIMITED, DAILY_LIMIT, CONSENT }
+/** Why a test ended early. LOCAL_NETWORK: Android closed the server's address to the app ([LocalNetwork]). */
+enum class Failure { STOPPED, NO_CELLULAR, NO_NETWORK, SERVER, VPN, LOCAL_NETWORK, RATE_LIMITED, DAILY_LIMIT, CONSENT }
 
 enum class SpeedUnit(val key: String, val bitsPerUnit: Double) {
     MBIT("mbit", 1e6), MBYTE("mbyte", 8e6);
@@ -105,7 +109,15 @@ data class SpeedOptions(
     val unit: SpeedUnit = SpeedUnit.MBIT,
     /** Speedometer maximum in [unit]; 0 = grows with the speed. */
     val scale: Int = 0,
+    /** Tests one after another until stopped ([SpeedSeries]). */
+    val repeat: Boolean = false,
+    /** [repeat]: seconds between two tests. */
+    val pause: Int = DEFAULT_PAUSE,
+    /** [repeat]: the series ends once it has moved this many GB (decimal, as operators count); 0 = no limit. */
+    val limitGb: Int = DEFAULT_LIMIT_GB,
 ) {
+    fun overLimit(bytes: Long): Boolean = limitGb > 0 && bytes >= limitGb * 1_000_000_000L
+
     /** Switches the unit, keeping the scale's position among the choices (Mbps 1000 → MB/s 100). */
     fun withUnit(value: SpeedUnit): SpeedOptions {
         if (value == unit) return this
@@ -133,6 +145,14 @@ data class SpeedOptions(
         val SECONDS = 3..120
         val SECONDS_TYPED = 3..3600
         val DEFAULT_SECONDS = 5..15
+
+        /** Preset pauses and data limits of a series, 0 (none) first; any other in the typed ranges is allowed too. */
+        val PAUSES = listOf(0, 5, 15, 30, 60)
+        val PAUSES_TYPED = 0..3600
+        const val DEFAULT_PAUSE = 5
+        val LIMITS_GB = listOf(0, 1, 5, 10, 50)
+        val LIMITS_GB_TYPED = 0..1000
+        const val DEFAULT_LIMIT_GB = 10
 
         fun seconds(min: Int, max: Int): IntRange {
             val low = min.coerceIn(SECONDS_TYPED)
@@ -451,20 +471,23 @@ class SpeedResult(
         /** Maximum points per stored curve. */
         private const val CURVE_POINTS = 150
 
-        /** Downsamples [curve] to at most [CURVE_POINTS] chunk means; a chunk with no known value stays unknown. */
+        /**
+         * Downsamples [curve] to at most [CURVE_POINTS] chunk means; a chunk with no known value stays unknown. A view
+         * of a float array, as in [fromJson]: the history keeps thousands of curves, and a boxed float takes 20 bytes.
+         */
         fun squeeze(curve: List<Float>): List<Float> {
-            if (curve.size <= CURVE_POINTS) return curve
+            if (curve.size <= CURVE_POINTS) return curve.toFloatArray().asList()
             val step = (curve.size + CURVE_POINTS - 1) / CURVE_POINTS
             return curve.chunked(step) { part ->
                 val known = part.filter { it >= 0f }
                 if (known.isEmpty()) Meter.UNKNOWN else known.average().toFloat()
-            }
+            }.toFloatArray().asList()
         }
 
         fun fromJson(json: JsonObject): SpeedResult? {
             val at = json["at"]?.jsonPrimitive?.longOrNull ?: return null
             fun d(name: String) = json[name]?.jsonPrimitive?.doubleOrNull
-            fun curve(name: String) = (json[name] as? JsonArray)?.mapNotNull { it.jsonPrimitive.floatOrNull }.orEmpty()
+            fun curve(name: String) = (json[name] as? JsonArray)?.mapNotNull { it.jsonPrimitive.floatOrNull }.orEmpty().toFloatArray().asList()
             // Old results had one "seconds" value for both directions.
             val fixed = json["seconds"]?.jsonPrimitive?.intOrNull?.let { it * 1000L }
             val downBps = d("down")
@@ -579,8 +602,17 @@ data class SpeedTestState(
     val endedAt: Long = 0,
     /** Stop was asked: what is measured no longer counts, the test is ending. */
     val stopping: Boolean = false,
+    /** The repeated tests this one belongs to; null for a single test. */
+    val series: SpeedSeries? = null,
 ) {
-    val running: Boolean get() = phase == Phase.CONNECTING || phase == Phase.PING || phase == Phase.DOWNLOAD || phase == Phase.UPLOAD
+    /** A test is under way. */
+    val testing: Boolean get() = phase == Phase.CONNECTING || phase == Phase.PING || phase == Phase.DOWNLOAD || phase == Phase.UPLOAD
+
+    /** [testing], or between two tests of a series. */
+    val running: Boolean get() = testing || series?.going == true
+
+    /** Bytes of both directions so far. */
+    val moved: Long get() = (downBytes ?: 0) + (upBytes ?: 0)
 }
 
 internal class TestFailure(val failure: Failure, message: String? = null) : Exception(message)
@@ -626,13 +658,21 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
             ),
             unit = SpeedUnit.ofKey(prefs.getString("unit", null)),
             scale = SpeedOptions.scale(prefs.getInt("scale", 0), SpeedUnit.ofKey(prefs.getString("unit", null))),
+            repeat = prefs.getBoolean("repeat", false),
+            pause = prefs.getInt("repeatPause", SpeedOptions.DEFAULT_PAUSE).coerceIn(SpeedOptions.PAUSES_TYPED),
+            limitGb = prefs.getInt("repeatLimitGb", SpeedOptions.DEFAULT_LIMIT_GB).coerceIn(SpeedOptions.LIMITS_GB_TYPED),
         ),
     )
     val options: StateFlow<SpeedOptions> = _options
 
-    private val _history = MutableStateFlow(readHistory())
-    /** Newest first. */
-    val history: StateFlow<List<SpeedResult>> = _history
+    private val results = SpeedHistory(
+        File(context.filesDir, "speedtest/history.jsonl"), scope,
+        before = ::readOldHistory, onMoved = { prefs.edit().remove("history").apply() },
+    )
+    /** Newest first; empty until it is read, seconds after the start or on [historyReady]. */
+    val history: StateFlow<List<SpeedResult>> = results.list
+
+    suspend fun historyReady() = results.settled()
 
     private val _providerTests = MutableStateFlow(readProviderTests())
     /** Start times (epoch ms) of the last day's tests on providers with a daily limit, by kind key. */
@@ -653,7 +693,7 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
     val both: StateFlow<BothSims?> = _both
 
     /** Unbound client for probing addresses; tests use their own, bound to the tested network. */
-    private val probeClient: OkHttpClient by lazy { baseClient().build() }
+    private val probeClient: OkHttpClient by lazy { baseClient().localChecked(null).build() }
 
     fun server(): SpeedServer = _servers.value.firstOrNull { it.id == _selected.value } ?: SpeedServer.CLOUDFLARE
 
@@ -729,7 +769,7 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
         listPingKept(server.id)?.let { return it.getOrNull() }
         val provider = server.kind.provider
         val ms = listPinging.withPermit {
-            kotlinx.coroutines.withTimeoutOrNull(LIST_PING_WAIT_MS) {
+            withTimeoutOrNull(LIST_PING_WAIT_MS) {
                 try {
                     if (provider != null) providerPing(provider, server) else httpPing(server)
                 } catch (_: IOException) {
@@ -776,6 +816,9 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
             .putInt("upMax", value.up.last)
             .putString("unit", value.unit.key)
             .putInt("scale", value.scale)
+            .putBoolean("repeat", value.repeat)
+            .putInt("repeatPause", value.pause)
+            .putInt("repeatLimitGb", value.limitGb)
             .remove("seconds")
             .apply()
     }
@@ -800,19 +843,14 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
         if (_selected.value == id) select(SpeedServer.CLOUDFLARE_ID)
     }
 
-    fun deleteResult(at: Long) {
-        _history.update { list -> list.filterNot { it.at == at } }
-        writeHistory()
-    }
+    fun deleteResult(at: Long) = results.delete(at)
 
-    fun clearHistory() {
-        _history.value = emptyList()
-        writeHistory()
-    }
+    fun clearHistory() = results.clear()
 
     /**
-     * Stops the test. During the download or upload the current direction ends as if its time were up, the rest is
-     * skipped and the partial result goes into the history. Earlier phases have nothing to keep and are cancelled.
+     * Stops the test, and the series it belongs to. During the download or upload the current direction ends as if its
+     * time were up, the rest is skipped and the partial result goes into the history. Earlier phases and the pause of a
+     * series have nothing to keep and are cancelled.
      */
     fun stop() {
         _state.update { if (it.running) it.copy(stopping = true) else it }
@@ -833,7 +871,19 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
         _both.value = null
     }
 
+    /** One test, or with [SpeedOptions.repeat] a series of them where the server allows it. */
     fun start() {
+        val server = server()
+        if (!_options.value.repeat || !server.repeats) return startOnce()
+        if (job?.isActive == true) return
+        _both.value = null
+        stopping = false
+        begin(server, _options.value, SpeedSeries(since = System.currentTimeMillis(), startedAt = SystemClock.elapsedRealtime()))
+        job = scope.launch(Dispatchers.Default) { awake(SERIES_WAKE_MS) { repeated(server) } }
+    }
+
+    /** One test whatever [SpeedOptions.repeat] says: starts from outside the app's page (widget, computer). */
+    fun startOnce() {
         if (job?.isActive == true) return
         _both.value = null
         stopping = false
@@ -842,6 +892,39 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
         begin(server, options)
         job = scope.launch(Dispatchers.Default) { awake { test(server, options) } }
     }
+
+    /**
+     * Runs the series from [begin] to its end. The options are read anew for every test; turning
+     * [SpeedOptions.repeat] off lets the current test finish, or ends the pause.
+     */
+    private suspend fun repeated(server: SpeedServer) {
+        try {
+            while (true) {
+                coroutineScope {
+                    val limit = launch {
+                        _state.first { state ->
+                            (state.phase == Phase.DOWNLOAD || state.phase == Phase.UPLOAD) &&
+                                _options.value.overLimit((state.series?.bytes ?: 0) + state.moved)
+                        }
+                        stop()
+                    }
+                    test(server, _options.value)
+                    limit.cancel()
+                }
+                val series = _state.value.series ?: return
+                if (stopping || !series.waiting) return
+                val left = series.nextAt - SystemClock.elapsedRealtime()
+                val changed = if (left <= 0) null else withTimeoutOrNull(left) { _options.first { !it.repeat || it.overLimit(series.bytes) } }
+                if (changed != null) return endSeries(if (changed.repeat) SeriesEnd.LIMIT else SeriesEnd.DONE)
+                begin(server, _options.value, series)
+            }
+        } finally {
+            endSeries(SeriesEnd.STOPPED)
+        }
+    }
+
+    /** Ends a series still going; one that has ended keeps its reason. */
+    private fun endSeries(end: SeriesEnd) = _state.update { it.copy(series = it.series?.ended(end, SystemClock.elapsedRealtime())) }
 
     /**
      * Tests each SIM in turn over mobile data (the current data SIM first), moving data to each and back afterwards.
@@ -904,11 +987,11 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
     }
 
     /** Keeps the CPU awake during [block] so long tests go on with the screen off; the modem service keeps the app. */
-    private suspend fun awake(block: suspend () -> Unit) {
+    private suspend fun awake(maxMs: Long = WAKE_MAX_MS, block: suspend () -> Unit) {
         val wake = context.getSystemService(PowerManager::class.java)
             ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "efira:speedtest")
             ?.apply { setReferenceCounted(false) }
-        wake?.acquire(WAKE_MAX_MS)
+        wake?.acquire(maxMs)
         try {
             block()
         } finally {
@@ -916,18 +999,30 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
         }
     }
 
-    private fun begin(server: SpeedServer, options: SpeedOptions) {
+    private fun begin(server: SpeedServer, options: SpeedOptions, series: SpeedSeries? = null) {
         // A provider's servers may end a direction sooner ([SpeedProvider.longestSeconds]); the curves span what runs.
         val longest = server.kind.provider?.longestSeconds
         fun within(range: IntRange) = if (longest == null) range else minOf(range.first, longest)..minOf(range.last, longest)
+        // Within a series, where and on which cell it measures stand until the new test reads them.
+        val before = _state.value.takeIf { series != null && series.tests + series.failed > 0 }
         _state.value = SpeedTestState(
             Phase.CONNECTING, server = server, downSeconds = within(options.down), upSeconds = within(options.up), autoStreams = options.streams == SpeedOptions.AUTO_STREAMS,
-            startedAt = SystemClock.elapsedRealtime(),
+            startedAt = SystemClock.elapsedRealtime(), series = series?.copy(nextAt = 0),
+            where = before?.where, transport = before?.transport, cell = before?.cell,
         )
     }
 
-    /** Sets the final state (done, stopped or failed) and the end time. */
-    private fun ended(change: (SpeedTestState) -> SpeedTestState) = _state.update { change(it).copy(endedAt = SystemClock.elapsedRealtime()) }
+    /**
+     * Sets the final state (done, stopped or failed) and the end time; a series moves on in the same update, so its
+     * state never stops counting as running between two tests.
+     */
+    private fun ended(change: (SpeedTestState) -> SpeedTestState) {
+        val now = SystemClock.elapsedRealtime()
+        _state.update {
+            val test = change(it).copy(endedAt = now)
+            test.copy(series = test.series?.after(test, _options.value, now))
+        }
+    }
 
     /** Runs one test, from [begin] to a result in the history or a failed state. */
     private suspend fun test(server: SpeedServer, options: SpeedOptions): Unit = coroutineScope {
@@ -1090,15 +1185,20 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
                 upPingHighMs = up?.latency?.maxMs,
                 packetLoss = loss,
             )
-            _history.update { (listOf(result) + it).take(HISTORY_SIZE) }
-            writeHistory()
+            results.add(result)
             ended { it.copy(phase = Phase.DONE, cell = main ?: it.cell, result = result, failure = Failure.STOPPED.takeIf { result.stopped }) }
         } catch (e: CancellationException) {
             ended { it.copy(phase = Phase.FAILED, failure = Failure.STOPPED, liveBps = 0.0) }
         } catch (e: TestFailure) {
-            ended { it.copy(phase = Phase.FAILED, failure = e.failure, detail = e.message, liveBps = 0.0) }
+            // Without a network, the cell kept from a series' last test no longer stands.
+            val unbound = binding == null
+            ended { it.copy(phase = Phase.FAILED, failure = e.failure, detail = e.message, liveBps = 0.0, cell = it.cell.takeUnless { unbound }) }
         } catch (e: IOException) {
-            val failure = if ((e as? HttpStatus)?.rateLimited == true) Failure.RATE_LIMITED else Failure.SERVER
+            val failure = when {
+                (e as? HttpStatus)?.rateLimited == true -> Failure.RATE_LIMITED
+                LocalNetwork.blocked(e) -> Failure.LOCAL_NETWORK
+                else -> Failure.SERVER
+            }
             ended { it.copy(phase = Phase.FAILED, failure = failure, detail = e.message ?: e.javaClass.simpleName, liveBps = 0.0) }
         } finally {
             if (measuring === meter) measuring = null
@@ -1205,22 +1305,29 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
 
     /**
      * A client bound to [network], with one HTTP/1.1 connection per stream (HTTP/2 would share one) and a pool big
-     * enough for the most streams that can be typed in. Addresses Android closes to the app there fail at once
-     * ([LocalNetwork]); a literal one in a URL skips the lookup, so it is checked per request.
+     * enough for the most streams that can be typed in.
      */
     internal fun clientFor(network: Network): OkHttpClient = baseClient()
         .socketFactory(LowUnsentSockets(network.socketFactory))
+        .localChecked(network)
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectionPool(ConnectionPool(SpeedOptions.STREAMS_TYPED.last + 2, 1, TimeUnit.MINUTES))
+        .retryOnConnectionFailure(false)
+        .build()
+
+    /**
+     * Fails at once on addresses Android closes to the app on [network] (null: the default network) ([LocalNetwork]),
+     * where a connection would time out. A literal address in a URL skips the lookup, so it is checked per request.
+     */
+    private fun OkHttpClient.Builder.localChecked(network: Network?): OkHttpClient.Builder = this
         .dns(object : Dns {
-            override fun lookup(hostname: String): List<InetAddress> = LocalNetwork.open(context, network, network.getAllByName(hostname).toList())
+            override fun lookup(hostname: String): List<InetAddress> =
+                LocalNetwork.open(context, network, network?.getAllByName(hostname)?.toList() ?: Dns.SYSTEM.lookup(hostname))
         })
         .addInterceptor { chain ->
             LocalNetwork.checkLiteral(context, network, chain.request().url.host)
             chain.proceed(chain.request())
         }
-        .protocols(listOf(Protocol.HTTP_1_1))
-        .connectionPool(ConnectionPool(SpeedOptions.STREAMS_TYPED.last + 2, 1, TimeUnit.MINUTES))
-        .retryOnConnectionFailure(false)
-        .build()
 
     /** The answering Cloudflare data centre's airport code ("KBP"). */
     private suspend fun cloudflareColo(client: OkHttpClient): String? = runCatching {
@@ -1254,17 +1361,12 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
         prefs.edit().putString("servers", array.toString()).apply()
     }
 
-    private fun readHistory(): List<SpeedResult> = runCatching {
+    /** The history up to 1.5-beta, a JSON array in the preferences. */
+    private fun readOldHistory(): List<SpeedResult> = runCatching {
         json.parseToJsonElement(prefs.getString("history", null) ?: "[]").jsonArray.mapNotNull { SpeedResult.fromJson(it.jsonObject) }
     }.getOrDefault(emptyList())
 
-    private fun writeHistory() {
-        val array = buildJsonArray { _history.value.forEach { add(it.toJson()) } }
-        prefs.edit().putString("history", array.toString()).apply()
-    }
-
     companion object {
-        private const val HISTORY_SIZE = 200
         private const val LIBRESPEED_LIST_KEPT_MS = 60 * 60_000L
         private const val LIST_PING_KEPT_MS = 5 * 60_000L
         private const val LIST_PING_ROUNDS = 3
@@ -1278,6 +1380,7 @@ class SpeedTests(private val context: Context, private val modem: ModemMonitor, 
 
         /** Longer than a two-SIM test with every direction at its maximum. */
         private val WAKE_MAX_MS = (SpeedOptions.SECONDS_TYPED.last * 4 + 3600) * 1000L
+        private const val SERIES_WAKE_MS = 24 * 3600 * 1000L
     }
 }
 

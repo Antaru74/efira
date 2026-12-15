@@ -50,8 +50,11 @@ import com.efira.app.ui.theme.appColors
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/** The pager's dots and the page set they belong to (the one a long press reorders). */
-internal data class PageDots(val count: Int, val pager: PagerState, val set: PageSet, val source: SourceKind?, val l1: Boolean)
+/**
+ * The pager's dots and the page set they belong to (the one a long press reorders). [span] pages are on screen at once
+ * (WideColumns), their dots all lit.
+ */
+internal data class PageDots(val count: Int, val pager: PagerState, val set: PageSet, val source: SourceKind?, val l1: Boolean, val span: Int = 1)
 
 /** Extra touch area round the small dots. */
 internal val DOTS_TOUCH = 8.dp
@@ -141,8 +144,10 @@ internal fun PageDotsRow(dots: PageDots, modifier: Modifier, onLongPress: () -> 
                 onLongPress = { longPress() },
                 onBegin = { scrub.begin(shown.pager.currentPage, shown.pager.at) },
                 onMove = { by ->
-                    val step = (SCRUB_WAY / (shown.count - 1).coerceAtLeast(1)).coerceIn(SCRUB_LEAST, SCRUB_MOST).toPx()
-                    scrub.move(by / step, shown.count)?.let { page ->
+                    // The pager stops with its last page at the right edge, so with several on screen it has fewer places.
+                    val places = (shown.count - shown.span + 1).coerceAtLeast(1)
+                    val step = (SCRUB_WAY / (places - 1).coerceAtLeast(1)).coerceIn(SCRUB_LEAST, SCRUB_MOST).toPx()
+                    scrub.move(by / step, places)?.let { page ->
                         haptics.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick)
                         shown.pager.requestScrollToPage(page)
                     }
@@ -175,7 +180,9 @@ internal fun PageDotsRow(dots: PageDots, modifier: Modifier, onLongPress: () -> 
                 val step = DOT_STEP.toPx()
                 val left = size.width / 2 - step * (dots.count - 1) / 2
                 for (index in 0 until dots.count) {
-                    drawCircle(lerp(off, on, (1f - abs(at - index)).coerceIn(0f, 1f)), DOT.toPx() / 2, Offset(left + step * index, size.height / 2))
+                    // How much of the dot's page is on screen: the span from [at] covers it.
+                    val lit = minOf(index + 1f, at + dots.span) - maxOf(index.toFloat(), at)
+                    drawCircle(lerp(off, on, lit.coerceIn(0f, 1f)), DOT.toPx() / 2, Offset(left + step * index, size.height / 2))
                 }
             },
     )

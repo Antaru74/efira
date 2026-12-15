@@ -5,9 +5,22 @@
     <string name="efs_tools">Tools</string>
     <string name="efs_lock">Lock editing</string>
     <string name="efs_unlock">Unlock editing</string>
-    <string name="efs_unlock_title">Unlock editing?</string>
-    <string name="efs_unlock_note">EFS holds the radio calibration, the IMEI and carrier settings. A bad write can leave the modem without service, and some of it can\'t be recreated. Back up the partitions first (Snapshots). Every change the editor makes is saved and can be undone under Changed.</string>
-    <string name="efs_unlock_confirm">Unlock</string>
+    <!-- The warning before the editor unlocks, with the partitions backup to make first. -->
+    <string name="efs_unlock_title">Editing EFS is dangerous</string>
+    <string name="efs_unlock_note">EFS is where the modem keeps the IMEI, the radio calibration and the carrier settings.</string>
+    <string name="efs_unlock_risk_signal">One bad write can leave the phone without signal or IMEI, or keep the modem from starting.</string>
+    <string name="efs_unlock_risk_reset">The IMEI and the calibration are unique to this phone. A factory reset won\'t bring them back.</string>
+    <string name="efs_unlock_risk_undo">Old values are kept under Changed, but they can be put back only while the modem still answers.</string>
+    <string name="efs_unlock_anyway">Unlock without a backup</string>
+    <string name="efs_backup_first">Back up first</string>
+    <string name="efs_backup_first_note">Strongly recommended: if EFS breaks, this may be the only way to repair it. One zip with the modem\'s partitions, ready in a few seconds.</string>
+    <string name="efs_backup_making">Backing up…</string>
+    <string name="efs_backup_made">Backed up</string>
+    <string name="efs_backup_keep">A factory reset deletes it, so keep a copy off the phone.</string>
+    <string name="efs_backup_keep_app">A factory reset or uninstalling the app deletes it, so keep a copy off the phone.</string>
+    <string name="efs_backup_again">Make a new backup</string>
+    <string name="efs_backup_failed">Backup failed: %1$s</string>
+    <string name="efs_backup_failed_new">New backup failed: %1$s</string>
     <string name="efs_cancel">Cancel</string>
     <string name="efs_locked_note">Writing is locked: tap the lock in the title bar.</string>
     <string name="efs_search_hint">Search in this folder</string>

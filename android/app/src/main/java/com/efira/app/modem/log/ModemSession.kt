@@ -109,6 +109,20 @@ class ModemSession private constructor(
     private val umts = Track<Timed<Map<Int, com.efira.app.modem.UmtsCellInfo>>> { it.at }
     private val linkHelds = Track<Timed<com.efira.app.modem.LinkHeld>> { it.at }
 
+    /**
+     * Marked moments in time order: app lines named [ModemJournal.MARK] less those taken back ([UnmarkRecord]). Written
+     * under the lock, read without it.
+     */
+    @Volatile
+    private var markTimes: List<Long> = emptyList()
+
+    /** Marks taken back; their lines leave the events too. */
+    @Volatile
+    private var unmarked: Set<Long> = emptySet()
+
+    /** Android's word on each SIM's data, network, links and IMS voice ([LEAD_CODES]), by code and SIM, as it changed. */
+    private val androidStates = HashMap<Int, Track<QcLogRaw>>()
+
     /** Shares the repeating values of what is kept per reading: samples and held figures. */
     private val pool = com.efira.app.modem.ValuePool()
     private val linkHold = com.efira.app.modem.LinkHold(pool)
@@ -164,6 +178,9 @@ class ModemSession private constructor(
     val firstReadingAt: Long? get() = readings.size.takeIf { it > 0 }?.let { readings.keyAt(0) }
     val lastReadingAt: Long? get() = readings.size.takeIf { it > 0 }?.let { readings.keyAt(it - 1) }
 
+    /** How many readings came from [from] to [to]. */
+    fun readingsIn(from: Long, to: Long): Int = readings.count(to) - readings.count(from - 1)
+
     /** The reading after (+1) or before (−1) the one shown at [at]; null at the ends. */
     fun stepFrom(at: Long, direction: Int): Long? {
         val shown = readings.count(at) - 1
@@ -172,7 +189,36 @@ class ModemSession private constructor(
     }
 
     /** Events of all SIMs for the timeline marks; app events, stored under each SIM, appear once. */
-    fun allEvents(): List<ModemEvent> = events.flatMap { it.all() }.distinct().sortedBy { it.at }
+    fun allEvents(): List<ModemEvent> = events.flatMap { it.all() }.distinct().sortedBy { it.at }.let(::withoutUnmarked)
+
+    /** Marked moments, in time order ([mark]; car mode's marks too). */
+    fun marks(): List<Long> = markTimes
+
+    /**
+     * Marks the moment [at] (the moment on screen) with a [ModemJournal.MARK] line; not within [MARK_NEAR_MS] of
+     * another mark. False if nothing was written: a log read back, or ended.
+     */
+    fun mark(at: Long): Boolean = synchronized(lock) {
+        if (writer == null || closed || markTimes.any { kotlin.math.abs(it - at) < MARK_NEAR_MS }) return@synchronized false
+        val line = AppRecord(at, -1, ModemJournal.MARK)
+        store(line)
+        ingestApp(line)
+        true
+    }
+
+    /** Takes back the mark at [mark]; false if there is none, or the log can't be written. */
+    fun unmark(mark: Long): Boolean = synchronized(lock) {
+        if (writer == null || closed || mark !in markTimes) return@synchronized false
+        val record = UnmarkRecord(maxOf(lastAt, mark), mark)
+        store(record)
+        ingestUnmark(record)
+        true
+    }
+
+    private fun withoutUnmarked(list: List<ModemEvent>): List<ModemEvent> {
+        val gone = unmarked
+        return if (gone.isEmpty()) list else list.filter { !(it.title == ModemJournal.MARK && it.at in gone) }
+    }
 
     // ── Input ─────────────────────────────────────────────────────────────
 
@@ -290,6 +336,11 @@ class ModemSession private constructor(
 
     private fun ingestSignals(raws: List<QcLogRaw>) {
         touch(raws.maxOf { it.at })
+        for (raw in raws) {
+            if (raw.code !in LEAD_CODES) continue
+            val track = androidStates.getOrPut((raw.code shl 8) or (raw.sim and 0xFF)) { Track { it.at } }
+            if (track.size == 0 || !track[track.size - 1].payload.contentEquals(raw.payload)) track.add(raw)
+        }
         process(tickTimes.signals(raws))
     }
 
@@ -326,12 +377,25 @@ class ModemSession private constructor(
      * (Http_Get_Start…) keep their own name.
      */
     private fun ingestApp(line: AppRecord) {
+        // A mark put on an earlier moment (a held page) comes after later events; it stays out of their list.
+        val late = line.at + LATE_EVENT_MS < lastAt
         touch(line.at)
         val named = ModemJournal.SCRIPT_EVENT.matchEntire(line.text)
+        if (named?.groupValues?.get(1) == ModemJournal.MARK) {
+            if (line.at !in markTimes) markTimes = (markTimes + line.at).sorted()
+            unmarked = unmarked - line.at
+            if (late) return
+        }
         val event = if (named != null) ModemEvent(line.at, line.slot, named.groupValues[1], named.groupValues[2].ifEmpty { null })
         else ModemEvent(line.at, line.slot, APP_TITLE, line.text)
         val target = slot(line.slot)
         if (target != null) events[target].add(event) else for (track in events) track.add(event)
+    }
+
+    private fun ingestUnmark(record: UnmarkRecord) {
+        touch(record.at)
+        markTimes = markTimes - record.mark
+        unmarked = unmarked + record.mark
     }
 
     private fun slot(slot: Int): Int? = slot.takeIf { it in 0 until SLOTS }
@@ -479,6 +543,43 @@ class ModemSession private constructor(
         writer?.close()
     }
 
+    /**
+     * Seals the open chunks and waits until they are on disk: the file then holds all but the newest records
+     * ([LogCut] of a log being written). Blocking.
+     */
+    fun checkpoint() {
+        synchronized(lock) {
+            if (writer == null || closed) return
+            sealDiag()
+            seal()
+        }
+        // Shut down meanwhile (the log ended): close() has written everything.
+        runCatching { drain() }
+    }
+
+    /**
+     * What a part of this log from [from] to [to] needs ahead of its first record ([LogCut]), each at its own time:
+     * the last fix if at most [LEAD_PLACE_MS] old; Android's last word on each SIM's data, network, links and IMS voice;
+     * an indoor walk going on at [from] (its plan and pins so far) and the plans of the part's own pins.
+     */
+    fun lead(from: Long, to: Long): List<LogRecord> = synchronized(lock) {
+        val out = ArrayList<LogRecord>()
+        places.last(from - 1)?.takeIf { from - it.at <= LEAD_PLACE_MS }?.let { out += PlaceRecord(it.at, it.value.lat, it.value.lon) }
+        for (track in androidStates.values) track.last(from - 1)?.takeIf { it.at < from }?.let { out += SignalRecord(it) }
+        val steps = indoor.all()
+        val before = steps.filter { it.at < from }
+        val plans = HashMap<Long, Timed<IndoorStep>>()
+        for (step in before) (step.value as? IndoorStep.Plan)?.let { plans[it.id] = step }
+        val going = IndoorWalk.of(before).lastOrNull()?.takeIf { it.endAt == null }
+        val wanted = LinkedHashSet<Long>()
+        going?.let { wanted += it.plan.id }
+        for (step in steps) if (step.at in from..to) (step.value as? IndoorStep.Pin)?.let { wanted += it.plan }
+        for (id in wanted) plans[id]?.let { out += IndoorRecord(it.at, it.value) }
+        // Unpin counts the walk's pins from its start, so the walk goes whole.
+        if (going != null) for (step in before) if (step.at >= going.startAt && step.value !is IndoorStep.Plan) out += IndoorRecord(step.at, step.value)
+        out.sortedBy { it.at }
+    }
+
     /** Waits for the writing thread to catch up (tests read the file meanwhile). */
     internal fun drain() {
         diagPacker?.submit {}?.get(30, TimeUnit.SECONDS)
@@ -541,7 +642,7 @@ class ModemSession private constructor(
     private fun snapshot(at: Long): (Reading?, Long?) -> SessionView {
         val place = places.last(at)?.value
         val shownMessages = (0 until SLOTS).associateWith { messages[it].upTo(at) }
-        val shownEvents = (0 until SLOTS).associateWith { events[it].upTo(at) }
+        val shownEvents = (0 until SLOTS).associateWith { withoutUnmarked(events[it].upTo(at)) }
         val accesses = rach.last(at)?.value.orEmpty()
         val bearers = agreed.last(at)?.value.orEmpty()
         val cyclic = prefixes.last(at)?.value.orEmpty()
@@ -657,6 +758,21 @@ class ModemSession private constructor(
         /** An unchanged fix is written again after this long ([addPlace]). */
         private const val SAME_PLACE_MS = 20_000L
 
+        /** Marks closer than this to another are not made: the lock pressed twice. */
+        internal const val MARK_NEAR_MS = 2_000L
+
+        /** An app line this much older than the log's newest record came late ([ingestApp]). */
+        private const val LATE_EVENT_MS = 5_000L
+
+        /** A fix older than this before a part's start is not the place it starts at ([lead]). */
+        private const val LEAD_PLACE_MS = 60_000L
+
+        /** Android's state lines ([com.efira.app.modem.qc.ShellLogs]) a part keeps from before its start ([lead]). */
+        private val LEAD_CODES = setOf(
+            com.efira.app.modem.qc.ShellLogs.CODE_LINKS, com.efira.app.modem.qc.ShellLogs.CODE_NETWORK,
+            com.efira.app.modem.qc.ShellLogs.CODE_DATA_SIM, com.efira.app.modem.qc.ShellLogs.CODE_IMS_VOICE,
+        )
+
         /** Event title for a note. */
         const val NOTE_TITLE = "Forcing"
 
@@ -748,6 +864,7 @@ class ModemSession private constructor(
                     indoor.add(Timed(record.at, record.step))
                     touch(record.at)
                 }
+                is UnmarkRecord -> ingestUnmark(record)
                 // Not part of the timeline; kept for tools that read the file.
                 is RawsRecord, is DiagRecord -> Unit
             }

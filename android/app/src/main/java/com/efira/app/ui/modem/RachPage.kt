@@ -7,7 +7,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.Text
+import com.efira.app.ui.settings.Text
+import com.efira.app.ui.settings.hideId
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -28,6 +29,8 @@ import com.efira.app.modem.SpeechCodecs
 import com.efira.app.modem.VolteCall
 import com.efira.app.modem.callTechnology
 import com.efira.app.modem.qc.RadioTick
+import com.efira.app.modem.rohcRate
+import com.efira.app.modem.speechBySize
 import com.efira.app.ui.settings.Card
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
@@ -326,22 +329,29 @@ private fun clock(at: Long): String = SimpleDateFormat("HH:mm:ss", Locale.US).fo
 
 /**
  * The call's SIP dialog and its RTP each way over the last second. Latency is half the RTCP round trip ([link]); jitter
- * is RFC 3550, of the received stream; the codec is the modem's ([speech]), else the SDP's for the payload type. The
- * technology is [callTechnology]'s: [nr] (the serving cell is NR SA) and [registered] (Android's IMS registration) only
- * where the modem and SIP say nothing.
+ * is RFC 3550, of the received stream; the codec is the modem's ([speech]), else the SDP's for the payload type, its
+ * rate from the speech packets' size where the modem gives no rate ([speechBySize]). The technology is
+ * [callTechnology]'s: [nr] (the serving cell is NR SA) and [registered] (Android's IMS registration) only where the
+ * modem and SIP say nothing.
  */
 @Composable
 private fun VolteSection(call: VolteCall?, down: RtpStream?, up: RtpStream?, speech: SpeechCodecs?, link: CallLink?, nr: Boolean, registered: ImsVoice?) {
     val technology = callTechnology(link?.access, call?.access, registered, nr)
     PageHeading(if (technology == ImsVoice.NR) "VoNR Analysis" else "VxLTE Analysis")
     val colors = appColors
-    fun codec(stream: RtpStream?): String? = stream?.takeIf { it.payloadType >= 0 }?.let { call?.codecs?.get(it.payloadType)?.substringBefore('/') ?: "PT ${it.payloadType}" }
+    fun codec(stream: RtpStream?): String? {
+        val type = stream?.payloadType?.takeIf { it >= 0 } ?: return null
+        val sdp = call ?: return "PT $type"
+        val encoding = sdp.codecs[type] ?: return "PT $type"
+        val sized = stream.speechBytes?.let { speechBySize(encoding, it, type in sdp.headerFull) }
+        return sized?.let(::kbpsNamed) ?: encoding.substringBefore('/')
+    }
     Card {
         Spacer(Modifier.height(4.dp))
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp)) {
             Cell("SIP Call ID", null, 1f) {
                 val id = call?.callId
-                if (id == null) Dash() else Text(id, style = AppType.xs.copy(fontFeatureSettings = "tnum"), color = ModemInk.second, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+                if (id == null) Dash() else Text(hideId(id), style = AppType.xs.copy(fontFeatureSettings = "tnum"), color = ModemInk.second, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
             }
         }
         Facts("SIP Request", call?.request, "SIP Response", call?.response)
@@ -357,11 +367,16 @@ private fun VolteSection(call: VolteCall?, down: RtpStream?, up: RtpStream?, spe
         PartLine()
         MatrixTitles(listOf("Downlink", "Uplink"))
         MatrixLine("SSRC", 2) { Plain((if (it == 0) down else up)?.ssrcText) }
-        // The modem's codec with its rate ("EVS-SWB 13.2 kbps"), else the SDP's name for the payload type ("EVS").
+        // The modem's codec with its rate ("EVS-SWB/13.2 kbps"), else the SDP's name for the payload type ("EVS"), with
+        // the rate its packets' size gives ("AMR-WB/12.65 kbps").
         MatrixLine("Codec", 2) { FitPlain((if (it == 0) speech?.down else speech?.up)?.let(::kbpsNamed) ?: codec(if (it == 0) down else up)) }
         MatrixLine("Throughput", 2) { Plain((if (it == 0) down else up)?.kbps?.let { rate -> "${trim(rate)} kbps" }) }
-        // Compressed vs original header size over the last second.
-        MatrixLine("RoHC Rate", 2) { Plain((if (it == 0) link?.rohcDown else link?.rohcUp)?.let { rate -> "%.1f %%".format(Locale.US, rate) }) }
+        // Compressed vs original header size over the last second; "~": worked out from the bearer's bytes (rohcRate).
+        MatrixLine("RoHC Rate", 2) {
+            val own = if (it == 0) link?.rohcDown else link?.rohcUp
+            val found = if (own == null) rohcRate((if (it == 0) down else up)?.headerBytes, call) else null
+            Plain((own ?: found)?.let { rate -> (if (own == null) "~" else "") + "%.1f %%".format(Locale.US, rate) })
+        }
         MatrixLine("Packets", 2) { Plain((if (it == 0) down else up)?.let { stream -> stream.total?.let { n -> "$n" + if (stream.totalLost > 0) " (−${stream.totalLost})" else "" } }) }
         // Shannon's own count of received packets dropped and late.
         if (down?.modemDropped != null) MatrixLine("Dropped / Late", 2) { Plain(if (it == 0) "${down.modemDropped} / ${down.modemLate ?: 0}" else null) }

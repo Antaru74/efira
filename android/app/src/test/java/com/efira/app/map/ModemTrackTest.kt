@@ -19,7 +19,7 @@ class ModemTrackTest {
 
     /** One fix per second, about 11 m apart heading north. */
     private fun walk(count: Int, from: Long = 0, lat: Double = 50.44): List<Timed<LatLon>> =
-        List(count) { Timed(from + it * 1_000L, LatLon(lat + it * 0.0001, 30.52)) }
+        List(count) { Timed(from + it * 1_000L, LatLon(lat + it * 0.0001, 8.52)) }
 
     private fun sample(at: Long, cell: Long?, rsrp: Double?) = Sample(
         at = at, cellId = cell, rsrp = rsrp, rsrq = null, sinr = null, rssi = null, s1Rsrp = null, s1Sinr = null, s1Rssi = null,
@@ -80,7 +80,7 @@ class ModemTrackTest {
     @Test
     fun aJumpIsNotWalked() {
         // A stale fix 900 m away, a second before the walk: it gets a dot but adds no distance.
-        val places = listOf(Timed(0L, LatLon(50.432, 30.52))) + walk(4, from = 1_000)
+        val places = listOf(Timed(0L, LatLon(50.432, 8.52))) + walk(4, from = 1_000)
         val view = ModemTrack.build(places, places.map { sample(it.at, 1L, -80.0) }, TrackMetric.RSRP, level, grey)
         assertEquals(5, dots(view))
         assertTrue(view.stats.metres in 30.0..35.0)
@@ -108,7 +108,7 @@ class ModemTrackTest {
     fun aStandingPhoneGetsADotForEveryReading() {
         // One fix, then readings 250 ms apart, alternating good and bad: each is drawn over the previous, as
         // one-dot runs.
-        val places = listOf(Timed(0L, LatLon(50.44, 30.52)))
+        val places = listOf(Timed(0L, LatLon(50.44, 8.52)))
         val samples = List(8) { sample(it * 250L, 1L, if (it % 2 == 0) -85.0 else -110.0) }
         val view = ModemTrack.build(places, samples, TrackMetric.RSRP, level, grey)
         assertEquals(8, view.size)
@@ -132,7 +132,7 @@ class ModemTrackTest {
     @Test
     fun aFixOlderThanAMinuteIsNoPlace() {
         // Location lost after the first fix: readings more than a minute later get no dot.
-        val places = listOf(Timed(0L, LatLon(50.44, 30.52)))
+        val places = listOf(Timed(0L, LatLon(50.44, 8.52)))
         val samples = List(5) { sample(it * 30_000L, 1L, if (it % 2 == 0) -85.0 else -110.0) }
         val view = ModemTrack.build(places, samples, TrackMetric.RSRP, level, grey)
         assertEquals(3, view.size)
@@ -197,13 +197,13 @@ class ModemTrackTest {
     fun everyDotKeepsItsMomentForATap() {
         // A reading 0.5 s after the first, same colour and fix, gets no dot or moment of its own. A fix with no
         // reading near it is a no-data dot at the fix's moment.
-        val places = walk(3) + Timed(20_000L, LatLon(50.45, 30.52))
+        val places = walk(3) + Timed(20_000L, LatLon(50.45, 8.52))
         val samples = listOf(sample(0, 1L, -80.0), sample(500, 1L, -80.0), sample(1_000, 1L, -80.0), sample(2_000, 1L, -110.0))
         val view = ModemTrack.build(places, samples, TrackMetric.RSRP, level, grey)
         assertEquals(view.size, view.points.size)
         assertEquals(listOf(0L, 1_000L, 2_000L, 20_000L), view.points.at.toList())
         assertEquals(50.45, view.points.lat[3], 1e-9)
-        assertEquals(30.52, view.points.lon[3], 1e-9)
+        assertEquals(8.52, view.points.lon[3], 1e-9)
         // A long walk: every dot is kept.
         val long = walk(200)
         val walked = ModemTrack.build(long, long.map { sample(it.at, 1L, -80.0) }, TrackMetric.RSRP, level, grey)
@@ -247,8 +247,8 @@ class ModemTrackTest {
         val view = ModemTrack.build(places, samples, TrackMetric.RSRP, level, grey)
         assertEquals(4_000L, runs(view).getJSONObject(0).getJSONObject("properties").getLong("e"))
         assertEquals(2, view.points.upTo(3_200L))
-        assertEquals(setOf(0), view.points.cellsWithin(doubleArrayOf(30.0, 50.0, 31.0, 51.0), 1))
-        assertEquals(emptySet<Int>(), view.points.cellsWithin(doubleArrayOf(30.0, 50.0, 31.0, 51.0), 0))
+        assertEquals(setOf(0), view.points.cellsWithin(doubleArrayOf(8.0, 50.0, 9.0, 51.0), 1))
+        assertEquals(emptySet<Int>(), view.points.cellsWithin(doubleArrayOf(8.0, 50.0, 9.0, 51.0), 0))
     }
 
     @Test
@@ -273,6 +273,21 @@ class ModemTrackTest {
         assertEquals(4_000L, b.lastAt)
         assertEquals(1_500L, b.servedMs)
         assertEquals(1, b.times)
+    }
+
+    @Test
+    fun aMomentIsPlacedWhereTheTrackDrawsItsReading() {
+        // Fixes for 5 s, a gap, one more at 120 s.
+        val places = walk(5) + Timed(120_000L, LatLon(50.5, 8.6))
+        val reading = ModemTrack.build(places, listOf(sample(2_500, 1L, -80.0)), TrackMetric.RSRP, level, grey).points
+        val placed = ModemTrack.placeAt(places, 2_500)
+        assertEquals(reading.lat[0], placed?.lat)
+        assertEquals(reading.lon[0], placed?.lon)
+        // Before the first fix: the next one within reach; the last fix too old and the next too far: nowhere.
+        assertEquals(50.44, ModemTrack.placeAt(places, -3_000)?.lat)
+        assertEquals(null, ModemTrack.placeAt(places, -6_000))
+        assertEquals(null, ModemTrack.placeAt(places, 70_000))
+        assertEquals(50.5, ModemTrack.placeAt(places, 116_000)?.lat)
     }
 
     @Test

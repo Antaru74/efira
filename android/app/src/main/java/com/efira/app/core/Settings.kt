@@ -4,6 +4,7 @@ import android.app.UiModeManager
 import android.content.Context
 import android.os.Build
 import android.provider.Settings as SystemSettings
+import com.efira.app.modem.RadioCell
 import com.efira.app.modem.qc.L3FilterTemplate
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -51,6 +52,9 @@ enum class RawDiag(val key: String, val level: Int) { OFF("off", 0), STANDARD("s
 
 /** How often the modem is read with root. */
 enum class ModemRate(val key: String, val ms: Long) { SECOND("1s", 1_000), HALF("500ms", 500), QUARTER("250ms", 250) }
+
+/** One way metres per unit of the LTE timing advance in Android's readings: 16 Ts by default, longer on some phones. */
+enum class TaStep(val key: String, val metres: Double) { STANDARD("78", RadioCell.LTE_TA_STEP_M), LONG("144", 144.0) }
 
 /** NR cell ID formats: the whole NCI or gNB / cell, in decimal or hex. */
 enum class NrCellIdFormat(val key: String, val split: Boolean, val hex: Boolean) {
@@ -205,6 +209,8 @@ class Settings(private val context: Context) {
     val modemBatteryAsked: Stored<Boolean> = boolValue("modemBatteryAsked", false)
     /** Set once the permissions page (ModemAccessPage) has been shown; it then stays closed at start. */
     val modemAccessShown: Stored<Boolean> = boolValue("modemAccessShown", false)
+    /** The hold lock marks the moment it holds in the log being recorded. Default off. */
+    val modemMarkOnHold: Stored<Boolean> = boolValue("modemMarkOnHold", false)
     /** Handover marks on the modem map's track. Default on. */
     val modemMapHandovers: Stored<Boolean> = boolValue("modemMapHandovers", true)
     /** DL / UL speeds beside the modem map's track (TrackLabels). Default off. */
@@ -262,6 +268,14 @@ class Settings(private val context: Context) {
     val gpsGuard: Stored<Boolean> = boolValue("gpsGuard", true)
     /** Floating bar hidden over the modem pages; kept between runs, reset on leaving the pages. */
     val modemBarHidden: Stored<Boolean> = boolValue("modemBarHidden", false)
+    /**
+     * The hint on bringing the floating bar back was shown (BarHint), once per install. Decided and stored at the first
+     * start that knows the key: settings already there mean an updated install, which counts as shown.
+     */
+    val modemBarHintShown: Stored<Boolean> = "modemBarHintShown".let { key ->
+        if (!prefs.contains(key)) prefs.edit().putBoolean(key, prefs.all.isNotEmpty()).apply()
+        boolValue(key, false)
+    }
     /** Scale of the modem panel and pages; 1 = as designed. 0.9 unless set: at 1 they read large on a phone. */
     val modemScale: Stored<Float> = floatValue("modemScale", 0.9f)
     /** Car mode: announce handovers and lost / regained service aloud. Default off. */
@@ -289,6 +303,8 @@ class Settings(private val context: Context) {
     }
     /** Root read rate, for the screen and the log alike. */
     val modemRate: Stored<ModemRate> = enumValue("modemRate", ModemRate.SECOND, ModemRate.entries) { it.key }
+    /** LTE timing advance unit without root ([TaStep]); the modem's own values keep the standard one. */
+    val modemTaStep: Stored<TaStep> = enumValue("modemTaStep", TaStep.STANDARD, TaStep.entries) { it.key }
 
     // Per-SIM choices: a value for all SIMs plus optional SIM 1 / SIM 2 overrides (SimScoped).
 

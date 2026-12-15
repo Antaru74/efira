@@ -551,7 +551,8 @@ final class Export {
         if (cell.getSinrReported()) out.put("sinrReported", true);
         put(out, "cqi", cell.getCqi());
         put(out, "ta", cell.getTimingAdvance());
-        put(out, "taMetres", tenths(cell.getTimingAdvanceMetres()));
+        // A log does not say which unit its phone's Android counts in: the standard 16 Ts.
+        put(out, "taMetres", tenths(cell.timingAdvanceMetres(RadioCell.LTE_TA_STEP_M)));
         // NR without root: Android's timing advance in microseconds, not the modem's steps.
         put(out, "taUs", cell.getTimingAdvanceUs());
         put(out, "beam", cell.getBeam());

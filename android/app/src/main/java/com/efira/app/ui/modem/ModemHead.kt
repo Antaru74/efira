@@ -95,6 +95,9 @@ internal class ModemHead {
     /** On the map, px from the head's top: end of the title bar (menus drop from it) and end of the card. */
     var mapTitleEnd by mutableIntStateOf(0)
     var mapEnd by mutableIntStateOf(0)
+
+    /** Px right of the map's card: 0 unless a wide window narrows it to the modem column (WideColumns). */
+    var mapCardRoom by mutableIntStateOf(0)
 }
 
 /** Page ↔ map morph duration. */
@@ -106,7 +109,9 @@ internal val HEAD_EASE = CubicBezierEasing(0.2f, 0f, 0f, 1f)
 /**
  * Draws [ModemHead]. [morph] runs 0 (page) to 1 (map); [shown] is the head's opacity. Both are read in layout and draw
  * only. [glass] is null without a map. [toMap] says which title bar takes taps. [panel] is the serving panel content,
- * null when there is none; [panelLook] applies the page's SIM fade and held-reading grey to it.
+ * null when there is none; [panelLook] applies the page's SIM fade and held-reading grey to it. In a wide window
+ * (WideColumns) the head is narrower than the window, in px read at layout (0 or more than the width: the whole width):
+ * on a page the title bar [pageWidth] and the panel [panelWidth], on the map the card [cardWidth].
  */
 @Composable
 internal fun ModemHeadView(
@@ -120,6 +125,9 @@ internal fun ModemHeadView(
     panel: (@Composable () -> Unit)?,
     panelLook: Modifier,
     modifier: Modifier = Modifier,
+    pageWidth: () -> Int = { 0 },
+    panelWidth: () -> Int = { 0 },
+    cardWidth: () -> Int = { 0 },
 ) {
     val colors = appColors
     val density = LocalDensity.current
@@ -189,16 +197,20 @@ internal fun ModemHeadView(
         val side = CARD_INSET.roundToPx()
         val inset = (side * m).roundToInt()
         val drop = (CARD_DROP.toPx() * m).roundToInt()
-        val title = measurables[1].measure(Constraints.fixedWidth((width - 2 * inset).coerceAtLeast(0)))
+        fun part(px: Int) = (if (px in 1 until width) px else width).toFloat()
+        val card = part(cardWidth())
+        val outer = lerp(part(pageWidth()), card, m).roundToInt()
+        val title = measurables[1].measure(Constraints.fixedWidth((outer - 2 * inset).coerceAtLeast(0)))
         // With no panel and none animating, AnimatedVisibility emits nothing, so there is no third child.
-        val panelPlaced = measurables.getOrNull(2)?.measure(Constraints.fixedWidth(width))
+        val panelPlaced = measurables.getOrNull(2)?.measure(Constraints.fixedWidth(lerp(part(panelWidth()), card, m).roundToInt()))
         val panelHeight = panelPlaced?.height ?: 0
         val body = title.height + panelHeight
-        val shadow = measurables[0].measure(Constraints.fixed((width - 2 * side).coerceAtLeast(0), body))
+        val shadow = measurables[0].measure(Constraints.fixed((outer - 2 * side).coerceAtLeast(0), body))
         head.panelHeight = panelHeight
         // 0 until the map's title bar has been laid out.
         head.mapTitleEnd = if (heights[1] > 0) CARD_DROP.roundToPx() + heights[1] else 0
         head.mapEnd = if (heights[1] > 0) head.mapTitleEnd + panelHeight else 0
+        head.mapCardRoom = width - card.roundToInt()
         layout(width, drop + body) {
             shadow.place(side, drop)
             title.place(inset, drop)

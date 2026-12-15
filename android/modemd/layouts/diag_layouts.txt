@@ -35,7 +35,10 @@
 #   B883   channels: which blocks follow a carrier's header (1 PUSCH, 2 PUCCH, 4 SRS, 8 PRACH, 16 one that cannot
 #          be walked); pucch, srs: the block's fixed part, pucch_item, srs_item: one counted entry of it;
 #          top28: bit i set = MCS table i has indices up to 28, else up to 27; retx: the tx_type of a repeat
-#   B887   head: a record's header size; fr2: 1 on mmWave; layers: the layer count minus one
+#   B887   head: a record's header size; fr2: 1 on mmWave; layers: the layer count minus one; widths: 1 where the
+#          bandwidth code walks TS 38.101's whole list of FR1 widths (5 … 30, 35, 40, 45, 50, 60 … 100), 0 where it
+#          leaves out 35 and 45 MHz. vodafone.de's n78 carrier (217 RBs at 30 kHz, 80 MHz) is code 10 in 3.14 and 12
+#          in 5.0; Telekom.de's (245 RBs, 90 MHz) 13 in 5.0
 #   B97F   layer_size, cell_size: the headers a layer's cells and a cell's beams follow; serving_cell: 255 on a
 #          carrier that serves nothing; rx23, rx01: the serving cell's RSRP on receivers 2, 3 (in the layer) and
 #          0, 1 (in a beam); beam_l2_*: used when the beam's filtered RSRP is 0. From 3.2 a layer's header holds a
@@ -54,7 +57,7 @@
 #          ends on its last 48-byte record (60 longer), and its PUSCH records give the same RBs, repeat and block
 #          size as the B139 of the same carrier and subframe
 #   B168, B179, B88A, B975   length: the minimum log length
-#   Versions not yet seen from a modem: B825 3.12 is read as 3.11; B887 5.1, 5.2 as 3.14; B883 5.0, 5.1 and 5.3
+#   Versions not yet seen from a modem: B825 3.12 is read as 3.11; B887 5.1, 5.2 as 5.0; B883 5.0, 5.1 and 5.3
 #   as 5.2 (5.3's SRS entry differs inside, same size), 5.4 with a PUSCH block four bytes longer and the
 #   modulation further on; B88A 4.0, 4.1 and 5.0–5.4: 5.0, 5.1 as 3.19, from 5.2 the first message four bytes
 #   later and the answer twelve.
@@ -296,29 +299,29 @@ log B883  NR5G MAC UL Physical Channel Schedule Report
   5.3 = 5.2
 
 log B887  NR5G MAC PDSCH Status
-  cols records first= blocks head= size= pci arfcn scell bw fr2 mu rnti pass bytes mcs new_tx rbs layers mod rx
+  cols records first= blocks head= size= pci arfcn scell bw fr2 mu rnti pass bytes mcs new_tx rbs layers mod rx widths=
   fits head: blocks
   fits size: pci arfcn scell bw fr2 mu rnti pass bytes mcs new_tx rbs layers mod rx
-  2.0   120:8  16  32:8  8  20  32:10  42:18  4:4  25:4  63:1  60:3  87:4   128:1  69:18  91:5  129:1  96:9  125:2  -      -
-  2.1   120:8  16  32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  -      -
-  2.2   120:8  16  32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  -      -
-  2.3   120:8  16  32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  150:2
-  2.4   120:8  16  32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  150:2
-  2.5   120:8  16  32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  150:2
-  3.0   56:8   8   32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  150:2
-  3.2   56:8   8   32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  150:2
-  3.3   56:8   8   32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  150:2
-  3.4   56:8   8   32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  149:3
-  3.5   56:8   8   32:8  8  24  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  149:3
-  3.6   56:8   8   32:8  8  24  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  149:3
-  3.10  56:8   8   32:8  8  28  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  149:3
-  3.13  56:8   8   32:8  8  36  32:10  42:22  1:4  22:4  -     87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  147:3  150:3
-  3.14  56:8   8   32:8  8  36  32:10  42:22  1:4  22:4  -     87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  147:3  150:3
+  2.0   120:8  16  32:8  8  20  32:10  42:18  4:4  25:4  63:1  60:3  87:4   128:1  69:18  91:5  129:1  96:9  125:2  -      -      0
+  2.1   120:8  16  32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  -      -      0
+  2.2   120:8  16  32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  -      -      0
+  2.3   120:8  16  32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  150:2  0
+  2.4   120:8  16  32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  150:2  0
+  2.5   120:8  16  32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  150:2  0
+  3.0   56:8   8   32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  150:2  0
+  3.2   56:8   8   32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  150:2  0
+  3.3   56:8   8   32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  150:2  0
+  3.4   56:8   8   32:8  8  20  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  149:3  0
+  3.5   56:8   8   32:8  8  24  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  149:3  0
+  3.6   56:8   8   32:8  8  24  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  149:3  0
+  3.10  56:8   8   32:8  8  28  32:10  42:22  4:4  25:4  29:1  87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  146:3  149:3  0
+  3.13  56:8   8   32:8  8  36  32:10  42:22  1:4  22:4  -     87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  147:3  150:3  0
+  3.14  56:8   8   32:8  8  36  32:10  42:22  1:4  22:4  -     87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  147:3  150:3  0
+  5.0   56:8   8   32:8  8  36  32:10  42:22  1:4  22:4  -     87:3  114:4  128:1  69:18  90:6  129:1  96:9  125:2  147:3  150:3  1
   3.7 = 3.6
   3.8 = 3.6
-  5.0 = 3.14
-  5.1 = 3.14
-  5.2 = 3.14
+  5.1 = 5.0
+  5.2 = 5.0
 
 log B97F  NR5G ML1 Searcher Measurement Database Update Ext
   cols layers first= layer_size= cell_size= beam_size= arfcn cc cells serving_pci serving_cell serving_ssb rx23[2] pci beams rsrp rsrq beam_ssb rx01[2] beam_rsrp beam_rsrq beam_l2_rsrp beam_l2_rsrq block block_size= cell_snr block_rsrp block_snr

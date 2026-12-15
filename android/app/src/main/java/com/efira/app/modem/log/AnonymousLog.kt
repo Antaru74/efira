@@ -136,6 +136,8 @@ object AnonymousLog {
             // Only script step names: their details name servers and files, and other app lines may name anything.
             is AppRecord -> ModemJournal.SCRIPT_EVENT.matchEntire(record.text)?.let { AppRecord(record.at + shift, record.slot, it.groupValues[1]) }
             is SignalRecord -> signal(record.raw)
+            // Only a moment.
+            is UnmarkRecord -> UnmarkRecord(record.at + shift, record.mark + shift)
             // Raw DIAG names everything: the copy goes without it (its chunks are never read here).
             // A floor plan identifies the building as a location does: neither goes, nor the pins on it.
             is PlaceRecord, is RawsRecord, is DiagRecord, is IndoorRecord -> null
@@ -216,7 +218,7 @@ object AnonymousLog {
                 }
                 is NoteRecord -> text(record.text)
                 is AppRecord -> text(record.text)
-                is StoppedRecord -> Unit
+                is StoppedRecord, is UnmarkRecord -> Unit
                 is SignalRecord -> signals.leak(record.raw, bits)?.let { throw Leak(it) }
                 is PlaceRecord -> throw Leak("a place")
                 is IndoorRecord -> throw Leak("a floor plan")

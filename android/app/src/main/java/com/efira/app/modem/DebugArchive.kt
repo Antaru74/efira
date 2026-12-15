@@ -125,6 +125,7 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
             step("root manager") { su("root/root.txt", shell(ROOT_COMMANDS)) }
             step("processes") { su("root/processes.txt", shell(PROCESS_COMMANDS)) }
             step("devices") { su("root/devices.txt", shell(DEVICE_COMMANDS)) }
+            step("diag driver") { su("root/diag-driver.txt", DIAG_DRIVER_SCRIPT) }
             if (com.efira.app.modem.mtk.MediatekSource.likely()) step("mediatek devices") { su("root/mediatek.txt", shell(MEDIATEK_COMMANDS)) }
             step("selinux") { su("root/selinux.txt", shell(SELINUX_COMMANDS)) }
             step("modules") { su("root/modules.txt", shell(MODULE_COMMANDS)) }
@@ -633,6 +634,28 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
             "ls -laZ /data/vendor/radio | head -n 200",
             "ls -laZR /data/vendor/radio/ota_uecap | head -n 200",
         )
+        /**
+         * The kernel's DIAG driver as it sees itself, from its debugfs files: per peripheral whether its feature mask
+         * came (status), the commands each one registered (table), its channels (socketinfo, rpmsginfo). A modem
+         * missing there gives no log to any reader (modemd/efira-diagd.c modem_probe). Where debugfs is not mounted,
+         * it is mounted for the read and unmounted again; phones without /dev/diag (diag-router) have no such files.
+         * Without debugfs at all, the rpmsg devices still show whether the modem opened its DIAG channels to the
+         * driver (DIAG_CTRL, DIAG_DATA, DIAG_CMD, DIAG_DCI_* on its edge, kernel 4.14).
+         */
+        private val DIAG_DRIVER_SCRIPT = listOf(
+            "[ -e /dev/diag ] || { echo 'no /dev/diag: the kernel has no DIAG driver'; exit 0; }",
+            "echo '== rpmsg devices'; ls /sys/bus/rpmsg/devices 2>&1; echo; echo '== rpmsg drivers'; ls /sys/bus/rpmsg/drivers 2>&1; echo",
+            "d=/sys/kernel/debug; m=0",
+            "[ -d \$d/diag ] || { mount -t debugfs debugfs \$d && m=1; }",
+            "if [ -d \$d/diag ]; then",
+            "  ls -la \$d/diag",
+            "  for f in status table socketinfo rpmsginfo dci_stats power; do",
+            "    [ -r \$d/diag/\$f ] && { echo; echo \"== \$f\"; cat \$d/diag/\$f | head -c 262144; }",
+            "  done",
+            "else echo 'no diag in debugfs'; fi",
+            "if [ \$m = 1 ]; then umount \$d; u=\$?; echo; echo \"(debugfs was mounted for this read; umount exit \$u)\"; fi",
+        ).joinToString("\n")
+
         /** MediaTek: the modem log service and its ports, AT channel holders, and the services' init files. */
         private val MEDIATEK_COMMANDS = listOf(
             "cat /sys/kernel/ccci/version /sys/kernel/ccci/boot",

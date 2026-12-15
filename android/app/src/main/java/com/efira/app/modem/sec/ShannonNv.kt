@@ -164,6 +164,13 @@ class ShannonNv(private val context: Context) {
         return NvWriteResult(failed, absent, confirmed, failed.isNotEmpty() && interceptorRunning())
     }
 
+    /**
+     * Restarts the modem with the firmware's own command `AT+GOOGCPRESET` (the phone stays up; it reads its NV again
+     * as it starts, about 15 s on an Exynos 5400). True when the modem took the command.
+     */
+    @Synchronized
+    fun resetModem(): Boolean = at(listOf("AT+GOOGCPRESET"), waitSeconds = 5).firstOrNull()?.ok == true
+
     /** What the app changed on this firmware, newest first. */
     fun changes(): List<NvChange> = loadJournal().values.filterNotNull().filter { it.firmware == firmware }.sortedByDescending { it.at }
 

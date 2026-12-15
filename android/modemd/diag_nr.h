@@ -264,10 +264,13 @@ static void b823(const uint8_t *p, int n) {
 
 /* ── B887: downlink transport blocks ───────────────────────────────────────────────────────────────────────── */
 
-/* MHz for a B887 bandwidth code; 0: unknown. The code walks 3GPP's list without 35 and 45 MHz: 5 to 30 in steps of 5,
- * then 40 to 100 in steps of 10. On mmWave only code 1, 100 MHz, is known. */
-static int b887_mhz(unsigned code, int fr2) {
+/* MHz for a B887 bandwidth code; 0: unknown. The code walks TS 38.101-1's list of widths: the whole list where the
+ * layout says so (B887_WIDTHS), else without 35 and 45 MHz: 5 to 30 in steps of 5, then 40 to 100 in steps of 10. On
+ * mmWave only code 1, 100 MHz, is known. */
+static int b887_mhz(unsigned code, int fr2, int whole) {
+    static const uint8_t WHOLE[] = { 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100 };
     if (fr2) return code == 1 ? 100 : 0;
+    if (whole) return code < sizeof WHOLE ? WHOLE[code] : 0;
     return code < 6 ? 5 * ((int)code + 1) : code < 13 ? 10 * ((int)code - 2) : 0;
 }
 
@@ -284,7 +287,8 @@ static void b887_block(const int32_t *L, const uint8_t *b) {
     if (carrier < 0) return;
     unsigned width = f_has(L[B887_BW]) ? f_get(b, L[B887_BW]) : 99, mu = f_has(L[B887_MU]) ? f_get(b, L[B887_MU]) : 99;
     unsigned mod = f_has(L[B887_MOD]) ? f_get(b, L[B887_MOD]) : DL_MODS, receivers = f_has(L[B887_RX]) ? f_get(b, L[B887_RX]) : 4;
-    S->nr[carrier].tb = (struct nr_tb_info){ cell, b887_mhz(width, f_get(b, L[B887_FR2]) != 0), mu < 4 ? 15 << mu : 0 };
+    int mhz = b887_mhz(width, f_get(b, L[B887_FR2]) != 0, L[B887_WIDTHS]);
+    S->nr[carrier].tb = (struct nr_tb_info){ cell, mhz, mu < 4 ? 15 << mu : 0 };
     struct nr_win *w = &S->nr[carrier].win;
     w->blocks++;
     w->bytes += bytes;

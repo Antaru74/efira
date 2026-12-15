@@ -77,7 +77,7 @@ internal fun ColumnScope.EfsChanged(modem: ModemMonitor, kept: List<EfsKept>, vi
                         }
                     }
                 }
-                if (!editor.unlocked) EfsNote(stringResource(R.string.efs_locked_note))
+                LockedNote(editor)
             }
             if (content != null) {
                 item { Text(stringResource(R.string.efs_kept_before), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 4.dp)) }
@@ -97,7 +97,7 @@ internal fun ColumnScope.EfsChanged(modem: ModemMonitor, kept: List<EfsKept>, vi
 
     LazyColumn(Modifier.weight(1f, fill = false), contentPadding = PaddingValues(bottom = LocalCapsBottom.current)) {
         item { EfsNote(stringResource(if (kept.isEmpty()) R.string.efs_changed_none else R.string.efs_changed_note)) }
-        if (kept.isNotEmpty() && !editor.unlocked) item { EfsNote(stringResource(R.string.efs_locked_note), Modifier.padding(top = 0.dp)) }
+        if (kept.isNotEmpty()) item { LockedNote(editor) }
         if (kept.size > 1) {
             item {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.End) {

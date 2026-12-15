@@ -76,7 +76,7 @@ class ModemService : Service() {
         }
         retype()
         // Runs the widget's speed test here, with the modem read meanwhile, so the result carries the cell.
-        if (intent?.action == ACTION_SPEED_TEST) (application as EfiraApp).services.speedTests.start()
+        if (intent?.action == ACTION_SPEED_TEST) (application as EfiraApp).services.speedTests.startOnce()
         return START_NOT_STICKY
     }
 

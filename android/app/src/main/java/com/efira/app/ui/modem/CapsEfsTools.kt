@@ -57,7 +57,7 @@ internal fun ColumnScope.EfsTools(modem: ModemMonitor, slot: Int, editor: EfsEdi
     val colors = appColors
     val keyboard = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
     Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(bottom = maxOf(LocalCapsBottom.current, keyboard + 8.dp))) {
-        if (!editor.unlocked) EfsNote(stringResource(R.string.efs_locked_note))
+        LockedNote(editor)
         NvTool(modem, slot, editor)
         Hairline(colors.border.copy(alpha = colors.border.alpha * 0.6f), Modifier.padding(top = 10.dp))
         CodeTool(modem, editor)

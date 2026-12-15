@@ -42,11 +42,14 @@ class SpeedWidget : AppWidgetProvider() {
         val failure: String?,
         val before: List<Result>,
         val unit: SpeedUnit,
+        /** Between two repeated tests. */
+        val waiting: Boolean = false,
     ) {
-        val running: Boolean get() = phase == Phase.CONNECTING || phase == Phase.PING || phase == Phase.DOWNLOAD || phase == Phase.UPLOAD
+        val testing: Boolean get() = phase == Phase.CONNECTING || phase == Phase.PING || phase == Phase.DOWNLOAD || phase == Phase.UPLOAD
+        val running: Boolean get() = testing || waiting
 
         /** What a redraw would show, except the live speed (redrawn at most every second during a test). */
-        val drawn: String get() = "$phase|${shown?.at}|${shown?.downBps}|${shown?.upBps}|${shown?.pingMs}|$failure|${before.size}|$unit"
+        val drawn: String get() = "$phase|$waiting|${shown?.at}|${shown?.downBps}|${shown?.upBps}|${shown?.pingMs}|$failure|${before.size}|$unit"
     }
 
     internal companion object {
@@ -58,7 +61,7 @@ class SpeedWidget : AppWidgetProvider() {
         fun now(context: Context): SpeedView {
             val tests = WidgetKit.services(context).speedTests
             val state = tests.state.value
-            val history = tests.history.value.map { Result(it.at, it.downBps, it.upBps, it.pingMs, it.cell) }
+            val history = tests.history.value.take(6).map { Result(it.at, it.downBps, it.upBps, it.pingMs, it.cell) }
             val unit = tests.options.value.unit
             val failure = when (state.failure) {
                 null -> null
@@ -66,6 +69,7 @@ class SpeedWidget : AppWidgetProvider() {
                 Failure.NO_CELLULAR -> context.getString(R.string.speed_no_cellular)
                 Failure.NO_NETWORK -> context.getString(R.string.speed_no_network)
                 Failure.VPN -> context.getString(R.string.speed_vpn)
+                Failure.LOCAL_NETWORK -> context.getString(R.string.speed_local_network)
                 Failure.RATE_LIMITED -> context.getString(R.string.speed_rate_limited)
                 Failure.DAILY_LIMIT -> {
                     val provider = state.server?.kind?.provider
@@ -75,11 +79,11 @@ class SpeedWidget : AppWidgetProvider() {
                 Failure.CONSENT -> context.getString(R.string.speed_consent_needed)
                 Failure.SERVER -> context.getString(R.string.speed_server_failed, state.detail ?: "—")
             }.takeIf { state.phase == Phase.FAILED }
-            if (state.running) {
+            if (state.testing) {
                 val now = Result(System.currentTimeMillis(), state.downBps, state.upBps, state.ping?.ms, state.cell)
                 return SpeedView(state.phase, state.progress, state.liveBps.takeIf { it >= 0 }, now, null, history.take(5), unit)
             }
-            return SpeedView(state.phase, 0f, null, history.firstOrNull(), failure, history.drop(1).take(5), unit)
+            return SpeedView(state.phase, 0f, null, history.firstOrNull(), failure, history.drop(1).take(5), unit, waiting = state.running)
         }
 
         fun push(context: Context, view: SpeedView) {
@@ -102,17 +106,18 @@ class SpeedWidget : AppWidgetProvider() {
             views.setContentDescription(R.id.speed_run, context.getString(if (view.running) R.string.widget_speed_stop else R.string.widget_speed_run))
             views.setOnClickPendingIntent(R.id.speed_run, if (view.running) WidgetActions.stopSpeedTest(context) else run(context))
 
-            views.setTextViewText(R.id.speed_title, when (view.phase) {
-                Phase.CONNECTING -> context.getString(R.string.widget_speed_connecting)
-                Phase.PING -> context.getString(R.string.widget_speed_pinging)
-                Phase.DOWNLOAD -> context.getString(R.string.widget_speed_downloading)
-                Phase.UPLOAD -> context.getString(R.string.widget_speed_uploading)
+            views.setTextViewText(R.id.speed_title, when {
+                view.waiting -> context.getString(R.string.widget_speed_waiting)
+                view.phase == Phase.CONNECTING -> context.getString(R.string.widget_speed_connecting)
+                view.phase == Phase.PING -> context.getString(R.string.widget_speed_pinging)
+                view.phase == Phase.DOWNLOAD -> context.getString(R.string.widget_speed_downloading)
+                view.phase == Phase.UPLOAD -> context.getString(R.string.widget_speed_uploading)
                 else -> context.getString(R.string.widget_speed_title)
             })
-            views.setViewVisibility(R.id.speed_progress, if (view.running) View.VISIBLE else View.GONE)
-            if (view.running) views.setProgressBar(R.id.speed_progress, 100, (view.progress * 100).toInt().coerceIn(0, 100), view.phase == Phase.CONNECTING)
+            views.setViewVisibility(R.id.speed_progress, if (view.testing) View.VISIBLE else View.GONE)
+            if (view.testing) views.setProgressBar(R.id.speed_progress, 100, (view.progress * 100).toInt().coerceIn(0, 100), view.phase == Phase.CONNECTING)
             val shown = view.shown
-            views.setViewVisibility(R.id.speed_when, if (shown != null && !view.running) View.VISIBLE else View.GONE)
+            views.setViewVisibility(R.id.speed_when, if (shown != null && !view.testing) View.VISIBLE else View.GONE)
             if (shown != null) views.setTextViewText(R.id.speed_when, WidgetKit.moment(context, shown.at))
 
             views.setTextViewText(R.id.speed_down_label, context.getString(R.string.widget_speed_down))
@@ -126,7 +131,7 @@ class SpeedWidget : AppWidgetProvider() {
             views.setTextViewText(R.id.speed_up_unit, unit)
             views.setTextViewText(R.id.speed_ping_unit, "ms")
             // The smallest size has no room for both the progress and the cell line.
-            views.setViewVisibility(R.id.speed_cell, if (view.running && size == 0) View.GONE else View.VISIBLE)
+            views.setViewVisibility(R.id.speed_cell, if (view.testing && size == 0) View.GONE else View.VISIBLE)
             views.setTextViewText(R.id.speed_cell, when {
                 view.failure != null -> view.failure
                 shown == null -> context.getString(R.string.widget_speed_none)

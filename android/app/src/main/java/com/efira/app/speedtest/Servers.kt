@@ -116,7 +116,8 @@ class SpeedServer(val id: String, val name: String, val kind: ServerKind, val ba
 
 /** Why an address was rejected as a server. */
 class ProbeFailure(val reason: Reason, val detail: String? = null) : Exception(detail ?: reason.name) {
-    enum class Reason { BAD_ADDRESS, CLEARTEXT, UNREACHABLE, UNKNOWN }
+    /** LOCAL_NETWORK: Android closes the address to the app ([LocalNetwork]). */
+    enum class Reason { BAD_ADDRESS, CLEARTEXT, UNREACHABLE, LOCAL_NETWORK, UNKNOWN }
 }
 
 /**
@@ -153,6 +154,8 @@ object ServerProbe {
                 total >= least
             }
         } catch (e: IOException) {
+            // The other forms of the address go to the same host: no use trying them.
+            if (LocalNetwork.blocked(e)) throw ProbeFailure(ProbeFailure.Reason.LOCAL_NETWORK)
             lastError = e.message ?: e.javaClass.simpleName
             false
         }

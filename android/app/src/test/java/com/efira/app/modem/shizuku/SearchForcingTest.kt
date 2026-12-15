@@ -33,15 +33,16 @@ class SearchForcingTest {
         /** Every wait of the post-lock watch, in order. */
         waits: MutableList<Long>? = null,
         model: String = "Maker.Model",
+        firmware: String = "build/1",
+        memory: FakeMemory = FakeMemory(),
         /** Channels seen on the SIM's network before. */
         remembered: (Rat) -> List<Int> = { emptyList() },
         cells: () -> List<RadioCell>? = { onB3 },
     ): Stand {
         val radio = FakeRadio()
-        val memory = FakeMemory()
         val restarts = ArrayList<Sim>()
         val log = ArrayList<String>()
-        val phone = Phone(qualcomm, mediatek, model, samsungMenu).apply { fewNrBands = listOf(1, 3, 28, 78) }
+        val phone = Phone(qualcomm, mediatek, model, samsungMenu, firmware).apply { fewNrBands = listOf(1, 3, 28, 78) }
         val forcing = SearchForcing(
             radio, memory, phone, sight = { _, _ -> cells() }, restartRadio = { restarts += it; null }, log = { log += it }, pause = { waits?.add(it) },
             remembered = { _, rat -> remembered(rat) },
@@ -265,7 +266,7 @@ class SearchForcingTest {
             listOf(Search(Rat.LTE, listOf(3, 7)), Search(Rat.NR, known.getValue(Rat.NR)), Search(Rat.GSM, listOf(8, 9, 10, 11, 12, 13)), Search(Rat.WCDMA, listOf(1, 2, 3, 4, 5, 8, 9, 19))),
             stand.radio.requests.last(),
         )
-        assertEquals("1", stand.memory.kept["namesEveryNetwork.Maker.Model"])
+        assertEquals("1", stand.memory.kept["switchesOffUnnamed.Maker.Model"])
         // Only the lock is kept; the rest isn't one.
         assertEquals(listOf(Kept(Rat.LTE, listOf(3, 7), emptyList(), false)), stand.forcing.kept(sim).all)
     }
@@ -273,7 +274,7 @@ class SearchForcingTest {
     @Test
     fun everyBandIsNamedInTheListThePhoneTakesAndThatIsRemembered() = runBlocking {
         val stand = stand(qualcomm = true)
-        stand.memory["namesEveryNetwork.Maker.Model"] = "1"
+        stand.memory["switchesOffUnnamed.Maker.Model"] = "1"
         // A radio that knows neither B103 nor n105.
         stand.radio.onSearch = { request -> if (request.any { 103 in it.bands || 105 in it.bands }) Taken.NO else Taken.YES }
         stand.forcing.lockBands(sim, Rat.GSM, listOf(900), known)
@@ -388,7 +389,7 @@ class SearchForcingTest {
         // The lock names every network beside it, and GSM comes out without 1800: that is said.
         val notes = stand.forcing.lockBands(sim, Rat.LTE, listOf(3), known)
         assertEquals(listOf(Remark(R.string.shizuku_gsm_1800_off)), notes)
-        assertEquals("1", stand.memory.kept["namesEveryNetwork.Maker.Model"])
+        assertEquals("1", stand.memory.kept["switchesOffUnnamed.Maker.Model"])
         // Clear all: "anything" alone, which gives the modem every band back, 1800 too.
         stand.radio.requests.clear()
         assertEquals(emptyList<Remark>(), stand.forcing.freeAll(sim, known))
@@ -406,7 +407,7 @@ class SearchForcingTest {
     fun aRadioThatNeverListsNrIsNotToldEveryBandAfterARelease() = runBlocking {
         val stand = stand(qualcomm = true)
         stand.radio.likeQualcomm(listsNr = false)
-        stand.memory["namesEveryNetwork.Maker.Model"] = "1"
+        stand.memory["switchesOffUnnamed.Maker.Model"] = "1"
         stand.forcing.lockBands(sim, Rat.LTE, listOf(3), known)
         stand.radio.requests.clear()
         // No NR in its answer before or after: that is no lost NR, and "anything" stays the last word.
@@ -466,11 +467,80 @@ class SearchForcingTest {
         assertEquals(emptyList<Search>(), stand.radio.requests.first())
         assertEquals(emptyList<Search>(), stand.radio.requests.last())
         assertTrue(stand.radio.held!!.first { it.rat == Rat.LTE }.bands.size > 1)
-        // From then on a list without 1800 is no lock there, and isn't said again.
+        // From then on a list without 1800 is no lock there, and isn't said again; 1800 shows as off.
         assertEquals("1", stand.memory.kept["unseen1800.Maker.Model"])
         assertEquals(KeptSearches.NONE, stand.forcing.kept(sim))
+        assertEquals(SearchForcing.Gsm1800.STAYS_OFF, stand.forcing.gsm1800(sim, stand.forcing.kept(sim)))
         stand.forcing.lockBands(sim, Rat.LTE, listOf(3), known)
         assertEquals(emptyList<Remark>(), stand.forcing.freeAll(sim, known).filter { it.text == R.string.shizuku_gsm_1800_stayed_off })
+    }
+
+    /**
+     * A Qualcomm radio interface that sets only the masks a list names, GSM and UMTS sharing one, and leaves everything
+     * as it is on "anything".
+     */
+    private fun FakeRadio.likeQualcommByMask() {
+        keeps = false
+        held = capability
+        onSearch = { request ->
+            val older = setOf(Rat.GSM, Rat.WCDMA)
+            val named = request.map { it.rat }.toSet().let { if (it.any(older::contains)) it + older else it }
+            held = listOf(Rat.GSM, Rat.WCDMA, Rat.LTE, Rat.NR).mapNotNull { rat ->
+                if (rat !in named) held!!.firstOrNull { it.rat == rat }
+                else request.filter { it.rat == rat }.flatMap { it.bands }.distinct().filter { rat != Rat.GSM || it != 12 }.ifEmpty { null }?.let { Search(rat, it) }
+            }
+            Taken.YES
+        }
+    }
+
+    @Test
+    fun anLteLockLeavesGsm1800OnWhereItsMaskIsNotNamed() = runBlocking {
+        val stand = stand(qualcomm = true)
+        stand.radio.likeQualcommByMask()
+        // Stored by older versions from a GSM lock alone: ignored.
+        stand.memory["namesEveryNetwork.Maker.Model"] = "1"
+        assertEquals(SearchForcing.Gsm1800.AT_RISK, stand.forcing.gsm1800(sim, stand.forcing.kept(sim)))
+        assertEquals(emptyList<Remark>(), stand.forcing.lockBands(sim, Rat.LTE, listOf(3), known))
+        assertEquals(listOf(listOf(Search(Rat.LTE, listOf(3)))), stand.radio.requests)
+        assertTrue(GsmBands.DCS_1800 in stand.radio.held!!.first { it.rat == Rat.GSM }.bands)
+        stand.forcing.freeAll(sim, known)
+        assertTrue(GsmBands.DCS_1800 in stand.radio.held!!.first { it.rat == Rat.GSM }.bands)
+        // Nor does a GSM lock teach it: UMTS is named beside the lock, LTE and NR stay.
+        stand.forcing.lockBands(sim, Rat.GSM, listOf(900), known)
+        assertNull(stand.memory.kept["switchesOffUnnamed.Maker.Model"])
+    }
+
+    @Test
+    fun a3gLostToAGsmListIsNamedAgainByARelease() = runBlocking {
+        val stand = stand(qualcomm = true)
+        stand.radio.likeQualcommByMask()
+        stand.radio.held = listOf(gsmWithout1800) + capability.drop(2)
+        stand.memory["unseen1800.Maker.Model"] = "1"
+        stand.forcing.freeAll(sim, known)
+        val held = stand.radio.held!!
+        assertTrue(held.any { it.rat == Rat.WCDMA } && held.any { it.rat == Rat.GSM })
+        // 2G lost the same way comes back too, if without 1800.
+        stand.radio.held = capability.drop(1)
+        stand.forcing.freeAll(sim, known)
+        assertEquals(setOf(8, 9, 10, 11, 13), stand.radio.held!!.first { it.rat == Rat.GSM }.bands.toSet())
+        assertEquals(SearchForcing.Gsm1800.STAYS_OFF, stand.forcing.gsm1800(sim, stand.forcing.kept(sim)))
+    }
+
+    @Test
+    fun aModemThatLacks3gIsLeftOnAnythingAfterARelease() = runBlocking {
+        // It resets on "anything" and has no 3G: a list naming every band would only take 1800 away again.
+        val stand = stand(qualcomm = true)
+        stand.radio.keeps = false
+        val own = capability.filter { it.rat != Rat.WCDMA }
+        stand.radio.held = listOf(gsmWithout1800) + own.drop(1)
+        stand.radio.onSearch = { request ->
+            if (request.isEmpty()) stand.radio.held = own
+            Taken.YES
+        }
+        assertEquals(emptyList<Remark>(), stand.forcing.freeAll(sim, known))
+        assertEquals(listOf(emptyList<Search>()), stand.radio.requests)
+        // It gave 1800 back, so a lock is no risk there.
+        assertNull(stand.forcing.gsm1800(sim, stand.forcing.kept(sim)))
     }
 
     // ── MediaTek ──
@@ -478,13 +548,46 @@ class SearchForcingTest {
     @Test
     fun aMediatekRadioGetsTheBandsWithTheirChannels() = runBlocking {
         // Its radio turns the request into the modem's channel lock: bands alone would lock no channel.
-        val stand = stand(mediatek = true)
+        var cells = onB3
+        val stand = stand(mediatek = true) { cells }
+        stand.radio.onSearch = { request ->
+            if (request.any { 3050 in it.channels }) cells = listOf(RadioCell(Rat.LTE, CellRole.PRIMARY, arfcn = 3050, band = 7))
+            Taken.YES
+        }
         val notes = stand.forcing.lockBands(sim, Rat.LTE, listOf(7), known)
         assertEquals(listOf(listOf(Search(Rat.LTE, listOf(7), listOf(3050)))), stand.radio.requests)
-        // The phone stayed on B3 even after the radio restart.
-        assertEquals(listOf(Remark(R.string.shizuku_mtk_channels, "EARFCN", listOf(3050)), Remark(R.string.shizuku_band_lock_ignored, "LTE", "B3")), notes)
-        assertEquals(listOf(sim), stand.restarts)
+        assertEquals(listOf(Remark(R.string.shizuku_mtk_channels, "EARFCN", listOf(3050))), notes)
         assertEquals(listOf(7), stand.forcing.kept(sim).bands(Rat.LTE))
+    }
+
+    @Test
+    fun aMediatekRadioThatDoesNotFollowTheLockGetsItTakenBack() {
+        val memory = FakeMemory()
+        val stand = stand(mediatek = true, memory = memory)
+        // The phone stays on B3 with a B7 cell in sight, even after the radio restart.
+        assertEquals(Remark(R.string.shizuku_mtk_lock_ignored, "LTE", "B3"), refusal { stand.forcing.lockBands(sim, Rat.LTE, listOf(7), known) })
+        assertEquals(listOf(sim), stand.restarts)
+        assertEquals(Search(Rat.LTE, listOf(7), listOf(3050)), stand.radio.requests.first().single())
+        assertTrue(stand.radio.requests.last().none { it.rat == Rat.LTE && it.bands == listOf(7) })
+        assertNull(stand.forcing.kept(sim).bands(Rat.LTE))
+        // A later lock isn't sent at all on that firmware.
+        val sent = stand.radio.requests.size
+        assertEquals(Remark(R.string.shizuku_mtk_ignores_locks), refusal { stand.forcing.lockBands(sim, Rat.LTE, listOf(3), known) })
+        assertEquals(sent, stand.radio.requests.size)
+        // After a firmware update it is tried again.
+        val updated = stand(mediatek = true, memory = memory, firmware = "build/2")
+        runBlocking { updated.forcing.lockBands(sim, Rat.LTE, listOf(3), known) }
+        assertEquals(listOf(Search(Rat.LTE, listOf(3), listOf(1300))), updated.radio.requests.last())
+    }
+
+    @Test
+    fun aMediatekLockOnChannelsSeenOnlyBeforeIsNotHeldAgainstTheRadio() {
+        // No cell of the band in sight: the phone may have stayed for want of one, so later locks still go out.
+        val stand = stand(mediatek = true, remembered = { if (it == Rat.LTE) listOf(6300) else emptyList() })
+        assertEquals(Remark(R.string.shizuku_mtk_lock_ignored, "LTE", "B3"), refusal { stand.forcing.lockBands(sim, Rat.LTE, listOf(20), known) })
+        val sent = stand.radio.requests.size
+        assertEquals(Remark(R.string.shizuku_mtk_lock_ignored, "LTE", "B3"), refusal { stand.forcing.lockBands(sim, Rat.LTE, listOf(20), known) })
+        assertTrue(stand.radio.requests.size > sent)
     }
 
     @Test

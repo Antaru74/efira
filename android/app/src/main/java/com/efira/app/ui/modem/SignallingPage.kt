@@ -113,7 +113,6 @@ import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.log.LogStore
 import com.efira.app.modem.log.ModemSession
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -185,6 +184,8 @@ internal fun SignallingPage(
     wholeList: () -> List<L3Message>? = { null },
     /** A UE Capability Information's containers as sent (MessageDecoder.capabilityContainers), for sharing; blocking. */
     containersOf: (L3Message) -> List<Pair<String, ByteArray>> = { emptyList() },
+    /** Takes the list's scroll state (true) and gives it back (false), for the arrow to the newest (NewestArrow). */
+    arrow: (ListAt, Boolean) -> Unit = { _, _ -> },
 ) {
     val colors = appColors
     val scope = rememberCoroutineScope()
@@ -224,8 +225,10 @@ internal fun SignallingPage(
     }
     // The heading is outside the list. With newest last the items are rows (or the empty-state line).
     val lastIndex = (if (count == 0) 1 else 0) + count - 1
-    val saved = rememberLazyListState()
-    val list = if (newestLast) rememberListAtNewest(lastIndex) else saved
+    val top = rememberListAtTop()
+    val at = if (newestLast) rememberListAtNewest(lastIndex) else top
+    val list = at.list
+    ShareList(at, arrow)
     var first by remember { mutableStateOf(true) }
     LaunchedEffect(words, filter) {
         if (first) first = false else list.scrollToItem(if (newestLast) lastIndex.coerceAtLeast(0) else 0)
@@ -339,7 +342,7 @@ internal fun SignallingPage(
                         ) {
                             Text(message.line, style = AppType.smMedium, color = ModemInk.value, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(end = 1.dp))
                             for (fact in message.facts) {
-                                Box(Modifier.padding(vertical = 2.dp)) { FactChip(fact, hideIdsIn(factText(context, fact))) }
+                                Box(Modifier.padding(vertical = 2.dp)) { FactChip(fact, factTextHidingIds(context, fact)) }
                             }
                         }
                     } else {
@@ -360,8 +363,8 @@ internal fun SignallingPage(
         heading()
         searchField()
     }, {
-        // Newest first: the list keeps its first visible item by key, so a row inserted above the first row would stay
-        // out of view. A thin first item keeps a list at its top following new rows (0 dp would count as scrolled past).
+        // Newest first: the thin first item that keeps the list following new rows (rememberListAtTop); 0 dp would
+        // count as scrolled past.
         if (!newestLast) item(key = "top") { Spacer(Modifier.height(1.dp)) }
         rows()
     }, Modifier.listScrollbar(list))
@@ -812,7 +815,7 @@ private fun ColumnScope.MessageBody(
     ) { shownTab ->
         Column(Modifier.fillMaxWidth()) {
             if (open.shows(shownTab)) {
-                if (message.facts.isNotEmpty()) FactsOverview(message.facts.map { it to hideIdsIn(factText(context, it)) })
+                if (message.facts.isNotEmpty()) FactsOverview(message.facts.map { it to factTextHidingIds(context, it) })
                 if (overview != null) CapabilityOverview(overview, message.at) { open.combos = it }
                 if (carriers != null) CarriersOverview(carriers, message.arfcn)
             } else {
@@ -1216,6 +1219,8 @@ internal fun EventsPage(
     onMoment: (Long) -> Unit,
     padding: PaddingValues = ListPagePadding,
     newestLast: Boolean = false,
+    /** As in SignallingPage. */
+    arrow: (ListAt, Boolean) -> Unit = { _, _ -> },
 ) {
     val colors = appColors
     var marked by remember { mutableStateOf<ModemEvent?>(null) }
@@ -1231,6 +1236,8 @@ internal fun EventsPage(
     val runs = remember(events) { secondRuns(events) }
     val markInk = colors.foreground.copy(alpha = if (colors.isDark) 0.11f else 0.07f)
     val rows: LazyListScope.() -> Unit = {
+        // Newest first: as in SignallingPage, without it the list stays on the second it opened on.
+        if (!newestLast) item(key = "top") { Spacer(Modifier.height(1.dp)) }
         if (events.isEmpty()) {
             item { Text(stringResource(R.string.modem_events_empty), style = AppType.xs, color = colors.mutedForeground, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) }
         }
@@ -1268,11 +1275,12 @@ internal fun EventsPage(
     }
     // Pinned in both orders: sticky headings stick to the list's top edge, which must be below the heading and the
     // panel, not under them.
-    val list = if (newestLast) {
+    val at = if (newestLast) {
         // Rows: the headings and events, or the single empty-state line.
         rememberListAtNewest((if (events.isEmpty()) 1 else 0) + events.size + runs.size - 2)
-    } else rememberLazyListState()
-    PinnedHeadList(list, padding, { PageHeading("Events") }, rows, Modifier.listScrollbar(list))
+    } else rememberListAtTop()
+    ShareList(at, arrow)
+    PinnedHeadList(at.list, padding, { PageHeading("Events") }, rows, Modifier.listScrollbar(at.list))
 }
 
 /** Where each run of events within one clock second starts in [events], then events.size. */
@@ -1365,23 +1373,4 @@ private fun PinnedHeadList(list: LazyListState, padding: PaddingValues, head: @C
         val under = remember(padding, start) { RoomPadding(start, 0.dp) { padding.calculateBottomPadding() } }
         LazyColumn(listModifier.fillMaxWidth().weight(1f), state = list, contentPadding = under, content = rows)
     }
-}
-
-/** Newest-at-bottom list state: opens at [lastIndex] and follows new rows while the last one is in view. */
-@Composable
-private fun rememberListAtNewest(lastIndex: Int): LazyListState {
-    val list = remember { LazyListState(lastIndex.coerceAtLeast(0)) }
-    // The previous last row: if it is still in view above the end padding (under the bars), follow to the new last row,
-    // laid out yet or not. A shorter list (a log rewound) also jumps to its end.
-    var shownLast by remember { mutableIntStateOf(-1) }
-    LaunchedEffect(lastIndex) {
-        if (lastIndex >= 0) {
-            val info = list.layoutInfo
-            val last = info.visibleItemsInfo.firstOrNull { it.index == shownLast }
-            val inSight = last != null && last.offset + last.size <= info.viewportEndOffset - info.afterContentPadding + last.size / 2
-            if (shownLast < 0 || lastIndex < shownLast || inSight) list.scrollToItem(lastIndex)
-        }
-        shownLast = lastIndex
-    }
-    return list
 }

@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.R
 import com.efira.app.modem.ModemMonitor
+import com.efira.app.modem.sec.ShannonCombos
 import com.efira.app.modem.sec.UeCapPrefs
 import com.efira.app.ui.components.ButtonKind
 import com.efira.app.ui.components.AppButton
@@ -59,6 +60,8 @@ internal fun ShannonPrefsEditor(modem: ModemMonitor, slot: Int, bottom: Dp) {
     var busy by remember { mutableStateOf(false) }
     // A read error clears on the next good read; an apply error on the next change.
     var readError by remember { mutableStateOf<String?>(null) }
+    // Files the app can't tell apart or has none of: said as such, not as a refusal.
+    var without by remember { mutableStateOf<ShannonCombos.Failure.Kind?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var askedAt by remember { mutableStateOf<Long?>(null) }
     var askedHere by remember { mutableStateOf(false) }
@@ -67,7 +70,9 @@ internal fun ShannonPrefsEditor(modem: ModemMonitor, slot: Int, bottom: Dp) {
 
     suspend fun reload() {
         val read = runCatching { modem.shannonPrefs() }
-        readError = read.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName }
+        val failure = read.exceptionOrNull()
+        without = (failure as? ShannonCombos.Failure)?.kind?.takeIf { it == ShannonCombos.Failure.Kind.SERIES_FILES || it == ShannonCombos.Failure.Kind.NO_FILES }
+        readError = failure?.takeIf { without == null }?.let { it.message ?: it.javaClass.simpleName }
         // A failed read keeps the previous state.
         read.getOrNull()?.let { state = it }
     }
@@ -119,7 +124,15 @@ internal fun ShannonPrefsEditor(modem: ModemMonitor, slot: Int, bottom: Dp) {
     if (now == null) {
         Column(Modifier.fillMaxSize().padding(bottom = bottom)) {
             readError?.let { Problem(stringResource(R.string.modem_forcing_failed, it)) }
-            Text(stringResource(if (busy) R.string.modem_forcing_reading else R.string.modem_forcing_unread), style = AppType.sm, color = colors.mutedForeground, modifier = Modifier.padding(16.dp))
+            val said = when {
+                busy -> R.string.modem_forcing_reading
+                without == ShannonCombos.Failure.Kind.SERIES_FILES -> R.string.shannon_prefs_series
+                without == ShannonCombos.Failure.Kind.NO_FILES -> R.string.shannon_prefs_no_files
+                else -> R.string.modem_forcing_unread
+            }
+            androidx.compose.animation.Crossfade(said, animationSpec = tween(SAID_MS), label = "prefs-said") { text ->
+                Text(stringResource(text), style = AppType.sm, color = colors.mutedForeground, modifier = Modifier.padding(16.dp))
+            }
         }
         return
     }

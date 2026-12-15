@@ -82,7 +82,10 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -94,9 +97,12 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.R
 import com.efira.app.EfiraApp
+import com.efira.app.modem.ModemJournal
 import com.efira.app.modem.log.AnonymousLog
 import com.efira.app.modem.log.Cursor
+import com.efira.app.modem.log.LogCut
 import com.efira.app.modem.log.LogFormat
+import com.efira.app.modem.log.OpenedLog
 import com.efira.app.modem.log.LogStore
 import com.efira.app.modem.log.ModemPlayer
 import com.efira.app.modem.log.ModemSession
@@ -130,84 +136,213 @@ import kotlin.math.ln
 /** Replay speed multipliers, cycled in order. */
 private val SPEEDS = listOf(1, 2, 5, 10, 30)
 
-/** Draws no glass of its own; it sits on StashedPopup's. */
+/** What the bar's first line shows: the moment, the part picked to keep, or a part just saved. */
+private enum class TopLine { PLAY, TRIM, SAVED }
+
+/**
+ * Draws no glass of its own; it sits on StashedPopup's. Marks ([ModemSession.marks]) stand on the timeline as flags,
+ * stepped through and listed by the chip after the clock. With [ModemPlayer.trim] the bar picks a part of the log to
+ * keep ([CutSheet]).
+ */
 @Composable
-internal fun ReplayBar(cursor: Cursor, revision: Long, player: ModemPlayer, logName: Boolean = false) {
+internal fun ReplayBar(cursor: Cursor, revision: Long, player: ModemPlayer, services: EfiraApp.Services, logName: Boolean = false) {
     val colors = appColors
     val session = cursor.session
+    val live = cursor.log == null
     val start = session.firstReadingAt ?: session.firstAt
     // A live session keeps growing while held, so its end moves with every reading.
     val end = remember(session, revision) { maxOf(session.lastReadingAt ?: session.lastAt, start + 1) }
-    val marks = remember(session, revision) { session.allEvents().map { it.at } }
+    // Marks have flags of their own.
+    val marks = remember(session, revision) { session.allEvents().mapNotNull { event -> event.at.takeIf { event.title != ModemJournal.MARK } } }
+    val flags = remember(session, revision) { session.marks() }
+    val part by player.trim.collectAsStateWithLifecycle()
     // Slow-drag level: each step the finger is raised above the timeline halves the drag (0 = on it).
     var slow by remember { mutableIntStateOf(0) }
-    Column(Modifier.fillMaxWidth().padding(start = 14.dp, end = 10.dp, top = 10.dp, bottom = 6.dp)) {
-        Row(Modifier.padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(replayClock(cursor.at), style = AppType.number.copy(fontWeight = FontWeight(600)), color = colors.foreground)
-            val name = cursor.log?.nameWithoutExtension?.takeIf { logName }
-            if (name != null) {
-                Text(
-                    name, style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f).padding(start = 8.dp, end = 8.dp),
-                )
-            } else {
-                Spacer(Modifier.weight(1f))
+    // The part's end being dragged: 0 its start, 1 its end, −1 none.
+    var handle by remember { mutableIntStateOf(-1) }
+    var listing by remember { mutableStateOf(false) }
+    var cutting by remember { mutableStateOf<CutRequest?>(null) }
+    var saved by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(saved) {
+        if (saved == null) return@LaunchedEffect
+        delay(SAVED_SHOWN_MS)
+        saved = null
+    }
+    // Kept for the way out of the trim line.
+    val lastPart = remember { arrayOfNulls<LongRange>(1) }
+    part?.let { lastPart[0] = it }
+    val lastSaved = remember { arrayOfNulls<String>(1) }
+    saved?.let { lastSaved[0] = it }
+    // Back leaves the part being picked before the log.
+    androidx.activity.compose.BackHandler(part != null) { player.endTrim() }
+    // The chunks' sizes, read once per trim, for the part's expected size.
+    val chunks by produceState<OpenedLog?>(null, session, part != null) {
+        value = if (part == null) null else withContext(Dispatchers.IO) { LogCut.chunksOf(cursor.log ?: session.file) }
+    }
+    Column(Modifier.fillMaxWidth().padding(start = 14.dp, end = 10.dp, top = 6.dp, bottom = 6.dp)) {
+        val line = when {
+            saved != null -> TopLine.SAVED
+            part != null -> TopLine.TRIM
+            else -> TopLine.PLAY
+        }
+        AnimatedContent(
+            line, Modifier.padding(end = 4.dp),
+            transitionSpec = { fadeIn(tween(FOLD_MS)) togetherWith fadeOut(tween(FOLD_MS)) using SizeTransform(clip = false) },
+            contentAlignment = Alignment.CenterStart,
+            label = "replay-line",
+        ) { shown ->
+            Row(Modifier.fillMaxWidth().heightIn(min = TOP_LINE), verticalAlignment = Alignment.CenterVertically) {
+                when (shown) {
+                    TopLine.PLAY -> {
+                        Text(replayClock(cursor.at), style = AppType.number.copy(fontWeight = FontWeight(600)), color = colors.foreground)
+                        AnimatedVisibility(
+                            flags.isNotEmpty() || live,
+                            Modifier.offset(y = -DIGITS_RISE),
+                            enter = fadeIn(tween(FOLD_MS)) + androidx.compose.animation.expandHorizontally(tween(FOLD_MS, easing = FoldEase), expandFrom = Alignment.Start),
+                            exit = fadeOut(tween(150)) + androidx.compose.animation.shrinkHorizontally(tween(FOLD_MS, easing = FoldEase), shrinkTowards = Alignment.Start),
+                        ) {
+                            MarksChip(
+                                flags, cursor.at, Modifier.padding(start = 8.dp), onGo = player::seek, onList = { listing = true },
+                                onAdd = if (live) ({ services.modem.mark(session, cursor.at) }) else null,
+                            )
+                        }
+                        val name = cursor.log?.nameWithoutExtension?.takeIf { logName }
+                        if (name != null) {
+                            Text(
+                                name, style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(start = 8.dp, end = 8.dp),
+                            )
+                        } else {
+                            Spacer(Modifier.weight(1f))
+                        }
+                        val right = if (slow > 0) {
+                            stringResource(R.string.modem_replay_slow, slowRate(slow))
+                        } else if (live) {
+                            val behind = end - cursor.at
+                            if (behind < 1_000) stringResource(R.string.modem_live) else stringResource(R.string.modem_replay_behind, duration(behind))
+                        } else {
+                            duration(cursor.at - start) + " / " + duration(end - start)
+                        }
+                        Text(right, style = AppType.xs, color = if (slow > 0) colors.primary else colors.mutedForeground, maxLines = 1)
+                        Box(
+                            Modifier.padding(start = 4.dp).size(width = 32.dp, height = TOP_LINE)
+                                .pressable({ player.startTrim() }, shape = CircleShape, pressedScale = 0.9f),
+                            contentAlignment = Alignment.Center,
+                        ) { AppIcon(R.drawable.ic_scissors, tint = colors.mutedForeground, size = 16.dp, description = stringResource(R.string.modem_trim)) }
+                    }
+                    TopLine.TRIM -> {
+                        val shownPart = part ?: lastPart[0] ?: (start..end)
+                        TrimEnds(shownPart, handle)
+                        Spacer(Modifier.weight(1f))
+                        val size = remember(chunks, shownPart) {
+                            chunks?.let { LogCut.estimate(it, shownPart.first, shownPart.last, until = session.lastAt.takeIf { live }) }
+                        }
+                        val about = listOfNotNull(
+                            if (slow > 0) stringResource(R.string.modem_replay_slow, slowRate(slow)) else duration(shownPart.last - shownPart.first),
+                            size?.let { stringResource(R.string.modem_trim_size, sizeText(it.records + it.diag)) },
+                        ).joinToString(" · ")
+                        Text(about, style = AppType.xs, color = if (slow > 0) colors.primary else colors.mutedForeground, maxLines = 1)
+                    }
+                    TopLine.SAVED -> {
+                        AppIcon(R.drawable.ic_check, tint = colors.emerald, size = 16.dp)
+                        Text(
+                            stringResource(R.string.modem_trim_saved, saved ?: lastSaved[0].orEmpty()), style = AppType.xsSemibold, color = colors.emerald,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 6.dp),
+                        )
+                    }
+                }
             }
-            val right = if (slow > 0) {
-                stringResource(R.string.modem_replay_slow, slowRate(slow))
-            } else if (cursor.log == null) {
-                val behind = end - cursor.at
-                if (behind < 1_000) stringResource(R.string.modem_live) else stringResource(R.string.modem_replay_behind, duration(behind))
-            } else {
-                duration(cursor.at - start) + " / " + duration(end - start)
-            }
-            Text(right, style = AppType.xs, color = if (slow > 0) colors.primary else colors.mutedForeground, maxLines = 1)
         }
         TimelineSlider(
             start = start,
             end = end,
-            fraction = ((cursor.at - start).toDouble() / (end - start)).toFloat().coerceIn(0f, 1f),
+            at = cursor.at,
             marks = marks,
+            flags = flags,
+            part = part,
             onSeek = player::seek,
             onScrub = player::scrub,
             onSlow = { slow = it },
-            modifier = Modifier.padding(end = 4.dp, top = 4.dp, bottom = 2.dp),
+            onPart = player::setTrim,
+            onHandle = { handle = it },
+            modifier = Modifier.padding(end = 4.dp, top = 8.dp, bottom = 2.dp),
         )
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            // The transport buttons split what the speed chip and the close button leave, each up to TRANSPORT_WIDTH,
-            // so narrow screens shrink them instead of pushing the close button out.
-            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                val wide = Modifier.weight(1f, fill = false).widthIn(min = 44.dp, max = TRANSPORT_WIDTH).fillMaxWidth()
-                RoundButton(R.drawable.ic_previous, stringResource(R.string.modem_replay_back), wide, repeat = true) { player.step(-1) }
-                RoundButton(
-                    if (cursor.playing) R.drawable.ic_pause else R.drawable.ic_play,
-                    stringResource(if (cursor.playing) R.string.modem_replay_pause else R.string.modem_replay_play),
-                    wide,
-                    filled = true,
-                ) { player.toggle() }
-                RoundButton(R.drawable.ic_next, stringResource(R.string.modem_replay_forward), wide, repeat = true) { player.step(1) }
-                // The click takes the speed, not the cursor: a stale accessibility snapshot keeps old click handlers,
-                // and the cursor holds the whole session.
-                val speed = cursor.speed
-                Box(
-                    Modifier
-                        .padding(start = 4.dp)
-                        .height(30.dp)
-                        .background(colors.foreground.copy(alpha = 0.06f), CircleShape)
-                        .pressable({ player.setSpeed(SPEEDS[(SPEEDS.indexOf(speed) + 1) % SPEEDS.size]) }, shape = CircleShape, pressedScale = 0.95f)
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.Center,
-                ) { Text("$speed×", style = AppType.xsSemibold, color = colors.foreground) }
+        AnimatedContent(
+            part != null,
+            transitionSpec = { fadeIn(tween(FOLD_MS)) togetherWith fadeOut(tween(FOLD_MS)) using SizeTransform(clip = false) },
+            contentAlignment = Alignment.CenterStart,
+            label = "replay-buttons",
+        ) { trimming ->
+            if (trimming) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
+                    AppButton(stringResource(R.string.modem_log_cancel), { player.endTrim() }, kind = ButtonKind.GHOST, icon = R.drawable.ic_close, height = 36.dp)
+                    Spacer(Modifier.weight(1f))
+                    val shownPart = part ?: lastPart[0]
+                    val any = shownPart != null && session.readingsIn(shownPart.first, shownPart.last) > 0
+                    AppButton(
+                        stringResource(R.string.modem_trim_save),
+                        { part?.let { cutting = CutRequest(session, cursor.log ?: session.file, live, it.first, it.last) } },
+                        icon = R.drawable.ic_scissors, enabled = any, height = 36.dp, iconGap = 8.dp, contentPadding = PaddingValues(horizontal = 14.dp),
+                    )
+                }
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    // The transport buttons split what the speed chip and the close button leave, each up to TRANSPORT_WIDTH,
+                    // so narrow screens shrink them instead of pushing the close button out.
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                        val wide = Modifier.weight(1f, fill = false).widthIn(min = 44.dp, max = TRANSPORT_WIDTH).fillMaxWidth()
+                        RoundButton(R.drawable.ic_previous, stringResource(R.string.modem_replay_back), wide, repeat = true) { player.step(-1) }
+                        RoundButton(
+                            if (cursor.playing) R.drawable.ic_pause else R.drawable.ic_play,
+                            stringResource(if (cursor.playing) R.string.modem_replay_pause else R.string.modem_replay_play),
+                            wide,
+                            filled = true,
+                        ) { player.toggle() }
+                        RoundButton(R.drawable.ic_next, stringResource(R.string.modem_replay_forward), wide, repeat = true) { player.step(1) }
+                        // The click takes the speed, not the cursor: a stale accessibility snapshot keeps old click handlers,
+                        // and the cursor holds the whole session.
+                        val speed = cursor.speed
+                        Box(
+                            Modifier
+                                .padding(start = 4.dp)
+                                .height(30.dp)
+                                .background(colors.foreground.copy(alpha = 0.06f), CircleShape)
+                                .pressable({ player.setSpeed(SPEEDS[(SPEEDS.indexOf(speed) + 1) % SPEEDS.size]) }, shape = CircleShape, pressedScale = 0.95f)
+                                .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) { Text("$speed×", style = AppType.xsSemibold, color = colors.foreground) }
+                    }
+                    AppButton(
+                        stringResource(if (live) R.string.modem_live else R.string.modem_log_close),
+                        { player.release() },
+                        kind = ButtonKind.GHOST,
+                        icon = if (live) null else R.drawable.ic_close,
+                        height = 36.dp,
+                        trailingIcon = if (live) R.drawable.ic_arrow_right_double else null,
+                        trailingTint = colors.mutedForeground,
+                    )
+                }
             }
-            AppButton(
-                stringResource(if (cursor.log == null) R.string.modem_live else R.string.modem_log_close),
-                { player.release() },
-                kind = ButtonKind.GHOST,
-                icon = if (cursor.log == null) R.drawable.ic_record else R.drawable.ic_close,
-                height = 36.dp,
-            )
         }
     }
+    MarksSheet(listing, session, cursor.at, live, services, onDismiss = { listing = false })
+    CutSheet(cutting, services, onDismiss = { cutting = null }) { name ->
+        cutting = null
+        player.endTrim()
+        saved = name
+    }
+}
+
+/** The part's two ends as clock times, the one being dragged ([handle]) in the accent colour. */
+@Composable
+private fun TrimEnds(part: LongRange, handle: Int) {
+    val colors = appColors
+    val first by androidx.compose.animation.animateColorAsState(if (handle == 0) colors.primary else colors.foreground, tween(FOLD_MS), label = "trim-first")
+    val last by androidx.compose.animation.animateColorAsState(if (handle == 1) colors.primary else colors.foreground, tween(FOLD_MS), label = "trim-last")
+    val style = AppType.number.copy(fontWeight = FontWeight(600))
+    Text(replayClock(part.first), style = style, color = first)
+    Text(" – ", style = style, color = colors.mutedForeground)
+    Text(replayClock(part.last), style = style, color = last)
 }
 
 /**
@@ -239,7 +374,7 @@ private fun RoundButton(icon: Int, description: String, modifier: Modifier, fill
         modifier
             .height(44.dp)
             .padding(4.dp)
-            .background(if (filled) colors.primary else colors.foreground.copy(alpha = 0.06f), CircleShape)
+            .background(if (filled) colors.primary else Color.Transparent, CircleShape)
             .pressable({ if (repeated) repeated = false else onClick() }, shape = CircleShape, pressedScale = 0.94f, interaction = interaction),
         contentAlignment = Alignment.Center,
     ) {
@@ -251,37 +386,50 @@ private fun RoundButton(icon: Int, description: String, modifier: Modifier, fill
 
 /**
  * Events ([marks]) are binned into a column every [MARK_COLUMN]: a long log has thousands, and one mark per event
- * merges into a solid bar. Raising the finger while dragging slows the drag ([onSlow]: halved every [SLOW_STEP], down
- * to 1/2^[SLOWEST]); each new speed continues from the current moment, so the thumb leaves the finger.
+ * merges into a solid bar. [flags] stand above the track; a touch or a drag on the track within [FLAG_PULL] of one lands
+ * on it. Raising the finger while dragging slows the drag ([onSlow]: halved every [SLOW_STEP], down to 1/2^[SLOWEST]);
+ * each new speed continues from the current moment, so the thumb leaves the finger. With a [part] the touch takes the
+ * part's nearer end instead ([onHandle]: 0 start, 1 end, −1 let go), moves it ([onPart]) and the cursor with it.
  */
 @Composable
 private fun TimelineSlider(
     start: Long,
     end: Long,
-    fraction: Float,
+    at: Long,
     marks: List<Long>,
+    flags: List<Long>,
+    part: LongRange?,
     onSeek: (Long) -> Unit,
     onScrub: (Boolean) -> Unit,
     onSlow: (Int) -> Unit,
+    onPart: (Long, Long) -> Unit,
+    onHandle: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = appColors
     val seek by rememberUpdatedState(onSeek)
     val scrub by rememberUpdatedState(onScrub)
     val slowed by rememberUpdatedState(onSlow)
+    val parted by rememberUpdatedState(onPart)
+    val handled by rememberUpdatedState(onHandle)
     val span by rememberUpdatedState(start to end)
+    val flagged by rememberUpdatedState(flags)
+    val picked by rememberUpdatedState(part)
     val haptics = LocalHapticFeedback.current
     // Claim the drag so the bar's swipe doesn't take it.
     val own = LocalOwnDrags.current
+    // Which end of the part is held, for its grip to grow.
+    var holding by remember { mutableIntStateOf(-1) }
     BoxWithConstraints(
         modifier
             .fillMaxWidth()
             .height(32.dp)
             .pointerInput(own) {
-                val thumb = 8.dp.toPx()
+                val thumb = THUMB.toPx() / 2
                 val width = (size.width - 2 * thumb).coerceAtLeast(1f)
                 val onTrack = SLOW_FROM.toPx()
                 val step = SLOW_STEP.toPx()
+                val pull = FLAG_PULL.toPx()
                 fun levelAt(y: Float): Int {
                     val raised = size.height / 2f - y - onTrack
                     return if (raised <= 0f) 0 else minOf(SLOWEST, 1 + (raised / step).toInt())
@@ -292,12 +440,39 @@ private fun TimelineSlider(
                     own.taken = true
                     scrub(true)
                     var (from, to) = span
+                    fun timeAt(x: Float): Long = from + ((to - from) * ((x - thumb) / width).coerceIn(0f, 1f).toDouble()).toLong()
+                    fun xOf(time: Long): Float = thumb + width * ((time - from).toDouble() / (to - from).coerceAtLeast(1)).toFloat()
+                    val held = picked?.let { now -> if (kotlin.math.abs(down.position.x - xOf(now.first)) <= kotlin.math.abs(down.position.x - xOf(now.last))) 0 else 1 } ?: -1
+                    holding = held
+                    if (held >= 0) handled(held)
+                    var snapped: Long? = null
+                    // Within FLAG_PULL of a flag, on the track: the flag's moment.
+                    fun landed(time: Long, level: Int): Long {
+                        val x = xOf(time)
+                        val flag = if (level > 0) null else flagged.minByOrNull { kotlin.math.abs(xOf(it) - x) }?.takeIf { kotlin.math.abs(xOf(it) - x) <= pull }
+                        if (flag != snapped) {
+                            snapped = flag
+                            if (flag != null) haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                        }
+                        return flag ?: time
+                    }
+                    fun put(time: Long) {
+                        val now = picked
+                        if (held < 0 || now == null) {
+                            seek(time)
+                            return
+                        }
+                        val first = if (held == 0) time.coerceIn(from, maxOf(from, now.last - SHORTEST_PART_MS)) else now.first
+                        val last = if (held == 1) time.coerceIn(minOf(to, now.first + SHORTEST_PART_MS), to) else now.last
+                        parted(first, last)
+                        seek(if (held == 0) first else last)
+                    }
                     var level = 0
                     var anchorX = down.position.x
-                    var anchorAt = from + ((to - from) * ((down.position.x - thumb) / width).coerceIn(0f, 1f).toDouble()).toLong()
-                    var at = anchorAt
+                    var anchorAt = timeAt(down.position.x)
+                    var moment = landed(anchorAt, 0)
                     try {
-                        seek(at)
+                        put(moment)
                         drag(down.id) { pointer ->
                             pointer.consume()
                             span.let { from = it.first; to = it.second }
@@ -306,54 +481,123 @@ private fun TimelineSlider(
                                 // Re-anchor so the new speed continues from the current moment.
                                 level = now
                                 anchorX = pointer.position.x
-                                anchorAt = at
+                                anchorAt = moment
                                 slowed(level)
                                 haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                             }
                             val moved = (pointer.position.x - anchorX) / width * (to - from).toDouble() / (1 shl level)
-                            at = (anchorAt + moved.toLong()).coerceIn(from, to)
-                            seek(at)
+                            moment = landed((anchorAt + moved.toLong()).coerceIn(from, to), level)
+                            put(moment)
                         }
                     } finally {
                         own.taken = false
+                        holding = -1
                         slowed(0)
                         scrub(false)
+                        if (held >= 0) handled(-1)
                     }
                 }
             },
         contentAlignment = Alignment.CenterStart,
     ) {
-        val thumb = 16.dp
+        val thumb = THUMB
         val track = maxWidth - thumb
         val columns = (track / MARK_COLUMN).toInt().coerceAtLeast(1)
         val counts = remember(marks, start, end, columns) { markColumns(marks, start, end, columns) }
+        // The part's look comes and goes; its last ends are kept for the way out.
+        val trimmed by animateFloatAsState(if (part != null) 1f else 0f, tween(TRIM_MS, easing = FoldEase), label = "trim")
+        val lastPart = remember { arrayOfNulls<LongRange>(1) }
+        part?.let { lastPart[0] = it }
+        val firstGrip by animateFloatAsState(if (holding == 0) 1f else 0f, tween(FOLD_MS), label = "trim-grip-first")
+        val lastGrip by animateFloatAsState(if (holding == 1) 1f else 0f, tween(FOLD_MS), label = "trim-grip-last")
+        val motion = rememberFlagMotion(flags)
         val mark = colors.foreground
-        Canvas(Modifier.padding(horizontal = thumb / 2).fillMaxWidth().height(MARK_HEIGHT)) {
+        val accent = colors.primary
+        val ground = colors.background
+        val line = colors.border
+        val grip = colors.onPrimary
+        Canvas(Modifier.fillMaxWidth().height(32.dp)) {
+            val left = thumb.toPx() / 2
+            val width = size.width - 2 * left
+            val middle = size.height / 2
+            val span = (end - start).coerceAtLeast(1).toDouble()
+            fun xOf(time: Long): Float = left + width * ((time - start) / span).toFloat().coerceIn(0f, 1f)
+            // Events.
             val most = counts.max()
-            if (most == 0) return@Canvas
-            // Log scale: a single event still shows next to a column of hundreds, which still stands out.
-            val scale = ln(1f + most)
-            val step = size.width / columns
-            val stroke = 1.dp.toPx()
-            for (i in counts.indices) {
-                if (counts[i] == 0) continue
-                val weight = ln(1f + counts[i]) / scale
-                val height = size.height * (MARK_SHORTEST + (1 - MARK_SHORTEST) * weight)
-                val x = step * (i + 0.5f)
-                val top = (size.height - height) / 2
-                drawLine(mark.copy(alpha = 0.18f + 0.22f * weight), Offset(x, top), Offset(x, top + height), stroke)
+            if (most > 0) {
+                // Log scale: a single event still shows next to a column of hundreds, which still stands out.
+                val scale = ln(1f + most)
+                val step = width / columns
+                val tall = MARK_HEIGHT.toPx()
+                val stroke = 1.dp.toPx()
+                for (i in counts.indices) {
+                    if (counts[i] == 0) continue
+                    val weight = ln(1f + counts[i]) / scale
+                    val height = tall * (MARK_SHORTEST + (1 - MARK_SHORTEST) * weight)
+                    val x = left + step * (i + 0.5f)
+                    drawLine(mark.copy(alpha = 0.18f + 0.22f * weight), Offset(x, middle - height / 2), Offset(x, middle + height / 2), stroke)
+                }
+            }
+            // Track, and what has been played or the part picked.
+            val thick = 4.dp.toPx()
+            drawLine(line, Offset(left, middle), Offset(left + width, middle), thick, StrokeCap.Round)
+            val cursorX = xOf(at)
+            if (trimmed < 1f) drawLine(accent.copy(alpha = accent.alpha * (1f - trimmed)), Offset(left, middle), Offset(cursorX, middle), thick, StrokeCap.Round)
+            val shownPart = part ?: lastPart[0]
+            val firstX = shownPart?.let { xOf(it.first) } ?: left
+            val lastX = shownPart?.let { xOf(it.last) } ?: (left + width)
+            if (trimmed > 0f) drawLine(accent.copy(alpha = accent.alpha * trimmed), Offset(firstX, middle), Offset(lastX, middle), thick, StrokeCap.Round)
+            // Flags: a pole up from the track and a pennant above the thumb.
+            val pole = 1.5.dp.toPx()
+            val top = 1.dp.toPx()
+            val pennant = PENNANT_WIDTH.toPx()
+            val pennantTall = PENNANT_HEIGHT.toPx()
+            motion.each { time, shown ->
+                if (shown <= 0f) return@each
+                val x = xOf(time)
+                val ink = accent.copy(alpha = accent.alpha * shown.coerceAtMost(1f))
+                drawLine(ink, Offset(x, middle), Offset(x, top), pole)
+                val flag = Path().apply {
+                    moveTo(x, top)
+                    lineTo(x + pennant * shown, top + pennantTall / 2)
+                    lineTo(x, top + pennantTall)
+                    close()
+                }
+                drawPath(flag, ink)
+            }
+            if (trimmed > 0f) {
+                // Outside the part: veiled.
+                val veil = ground.copy(alpha = 0.62f * trimmed)
+                if (firstX > 0f) drawRect(veil, Offset(0f, 0f), androidx.compose.ui.geometry.Size(firstX, size.height))
+                if (lastX < size.width) drawRect(veil, Offset(lastX, 0f), androidx.compose.ui.geometry.Size(size.width - lastX, size.height))
+            }
+            if (trimmed < 1f) {
+                // The thumb, out of the way while a part is picked: its end moves the cursor.
+                val shown = 1f - trimmed
+                val radius = thumb.toPx() / 2
+                drawCircle(Color.Black.copy(alpha = 0.16f * shown), radius + 1.dp.toPx(), Offset(cursorX, middle + 0.5.dp.toPx()))
+                drawCircle(Color.White.copy(alpha = shown), radius, Offset(cursorX, middle))
+                drawCircle(accent.copy(alpha = accent.alpha * shown), radius - 0.75.dp.toPx(), Offset(cursorX, middle), style = Stroke(1.5.dp.toPx()))
+            }
+            if (trimmed > 0f) {
+                // The part's frame: its two ends as grips joined above and below.
+                val ink = accent.copy(alpha = accent.alpha * trimmed)
+                val edge = 1.5.dp.toPx()
+                val frameTop = 3.dp.toPx()
+                val frameBottom = size.height - 3.dp.toPx()
+                drawLine(ink, Offset(firstX, frameTop), Offset(lastX, frameTop), edge)
+                drawLine(ink, Offset(firstX, frameBottom), Offset(lastX, frameBottom), edge)
+                for ((x, held) in listOf(firstX to firstGrip, lastX to lastGrip)) {
+                    val wide = (GRIP_WIDTH + (GRIP_HELD - GRIP_WIDTH) * held).toPx()
+                    drawRoundRect(
+                        ink, Offset(x - wide / 2, frameTop - edge / 2), androidx.compose.ui.geometry.Size(wide, frameBottom - frameTop + edge),
+                        androidx.compose.ui.geometry.CornerRadius(wide / 2),
+                    )
+                    val notch = 5.dp.toPx()
+                    drawLine(grip.copy(alpha = trimmed), Offset(x, middle - notch), Offset(x, middle + notch), 1.5.dp.toPx(), StrokeCap.Round)
+                }
             }
         }
-        Box(Modifier.padding(horizontal = thumb / 2).fillMaxWidth().height(4.dp).clip(CircleShape).background(colors.border))
-        Box(Modifier.offset(x = thumb / 2).width(track * fraction).height(4.dp).clip(CircleShape).background(colors.primary))
-        Box(
-            Modifier
-                .offset(x = track * fraction)
-                .size(thumb)
-                .shadow(1.dp, CircleShape)
-                .background(Color.White, CircleShape)
-                .border(1.5.dp, colors.primary, CircleShape),
-        )
     }
 }
 
@@ -361,6 +605,33 @@ private fun TimelineSlider(
 private val MARK_COLUMN = 2.dp
 private val MARK_HEIGHT = 16.dp
 private const val MARK_SHORTEST = 0.5f
+
+private val THUMB = 16.dp
+
+/** A flag's pennant, at the top of the timeline, above the thumb. */
+private val PENNANT_WIDTH = 7.dp
+private val PENNANT_HEIGHT = 6.dp
+
+/** A touch this close to a flag lands on it. */
+private val FLAG_PULL = 10.dp
+
+/** The part's grips, and while one is held. */
+private val GRIP_WIDTH = 8.dp
+private val GRIP_HELD = 11.dp
+
+/** A part is at least this long. */
+private const val SHORTEST_PART_MS = 1_000L
+
+private const val TRIM_MS = 220
+
+/** Height of the bar's first line, the same whatever it shows. */
+private val TOP_LINE = 28.dp
+
+/** How far the clock's digits stand above the middle of their line, by the font's metrics: the chip is centred on them. */
+private val DIGITS_RISE = 0.4.dp
+
+/** How long «Saved as…» stays. */
+private const val SAVED_SHOWN_MS = 3_500L
 
 /** Counts [marks] in each of [columns] equal parts of [start]..[end]; marks outside are ignored. */
 private fun markColumns(marks: List<Long>, start: Long, end: Long, columns: Int): IntArray {
@@ -509,8 +780,11 @@ internal fun LogsSheet(visible: Boolean, onDismiss: () -> Unit, services: EfiraA
         }
     }
 
-    /** Opens the file [readable] returns (run off the main thread, as it may copy); [taken] runs once it is ready. */
-    fun play(taken: () -> Unit = {}, readable: () -> File) {
+    /**
+     * Opens the file [readable] returns (run off the main thread, as it may copy), picking a part of it with [trim];
+     * [taken] runs once it is ready.
+     */
+    fun play(taken: () -> Unit = {}, trim: Boolean = false, readable: () -> File) {
         scope.launch {
             val file = try {
                 withContext(Dispatchers.IO) { readable() }
@@ -519,19 +793,21 @@ internal fun LogsSheet(visible: Boolean, onDismiss: () -> Unit, services: EfiraA
                 return@launch
             }
             taken()
-            services.modemPlayer.open(file, ::openFailed)
+            services.modemPlayer.open(file, ::openFailed, trim)
         }
     }
 
-    fun open(entry: LogStore.Entry) {
+    /** Opens [entry], with [trim] picking a part of it; the log being recorded is held instead. */
+    fun open(entry: LogStore.Entry, trim: Boolean = false) {
         onDismiss()
         val session = live
         if (session != null && entry.key == session.file.path) {
             services.modemPlayer.hold()
+            if (trim) services.modemPlayer.startTrim()
             return
         }
         // A log in the chosen folder is read from a copy on the app's storage.
-        play { store.readable(entry, keep = services.modemPlayer.cursor.value?.log) }
+        play(trim = trim) { store.readable(entry, keep = services.modemPlayer.cursor.value?.log) }
     }
 
     /** Moves [entry] into [folder] (null: out of any folder). */
@@ -771,6 +1047,7 @@ internal fun LogsSheet(visible: Boolean, onDismiss: () -> Unit, services: EfiraA
         isLive = acting?.key == live?.file?.path,
         store = store,
         onOpen = { entry -> acting = null; open(entry) },
+        onTrim = { entry -> acting = null; open(entry, trim = true) },
         onSave = { entry -> acting = null; naming = Naming.Save(entry, store.defaultName(entry)) },
         onRename = { entry -> acting = null; naming = Naming.Rename(entry, entry.name) },
         onMove = { entry -> acting = null; moving = entry },
@@ -1376,6 +1653,7 @@ private fun EntryActions(
     isLive: Boolean,
     store: LogStore,
     onOpen: (LogStore.Entry) -> Unit,
+    onTrim: (LogStore.Entry) -> Unit,
     onSave: (LogStore.Entry) -> Unit,
     onRename: (LogStore.Entry) -> Unit,
     onMove: (LogStore.Entry) -> Unit,
@@ -1436,6 +1714,7 @@ private fun EntryActions(
                     }
                 } else {
                     ActionRow(R.drawable.ic_view, stringResource(R.string.modem_log_open)) { onOpen(item) }
+                    ActionRow(R.drawable.ic_scissors, stringResource(R.string.modem_trim)) { onTrim(item) }
                     if (!item.saved) ActionRow(R.drawable.ic_floppy, stringResource(R.string.modem_log_save)) { onSave(item) }
                     if (item.saved && !isLive) ActionRow(R.drawable.ic_edit, stringResource(R.string.modem_log_rename)) { onRename(item) }
                     if (item.saved && !isLive) ActionRow(R.drawable.ic_folder, stringResource(R.string.modem_log_move)) { onMove(item) }
@@ -1750,7 +2029,7 @@ private fun PickRow(entry: LogStore.Entry, ticked: Boolean, onToggle: () -> Unit
 }
 
 @Composable
-private fun FolderChip(active: Boolean, label: String, icon: Int?, onClick: () -> Unit) {
+internal fun FolderChip(active: Boolean, label: String, icon: Int?, onClick: () -> Unit) {
     val colors = appColors
     val shape = RoundedCornerShape(8.dp)
     val on by animateFloatAsState(if (active) 1f else 0f, tween(FOLD_MS), label = "folder-pick")
@@ -1830,7 +2109,7 @@ internal fun duration(ms: Long): String {
 
 /** Binary units; one decimal under 100, the next unit from 1000. */
 @Composable
-private fun sizeText(bytes: Long): String {
+internal fun sizeText(bytes: Long): String {
     fun shown(value: Double) = NumberFormat.getNumberInstance().apply {
         maximumFractionDigits = if (value < 99.95) 1 else 0
         isGroupingUsed = false

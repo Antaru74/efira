@@ -406,6 +406,12 @@ class ModemMonitor(
         return shown
     }
 
+    /** Marks [at] in [session]'s log ([ModemSession.mark]); false if not written. */
+    fun mark(session: ModemSession, at: Long): Boolean = session.mark(at).also { if (it) changes.update { n -> n + 1 } }
+
+    /** Takes back [session]'s mark at [at] ([ModemSession.unmark]). */
+    fun unmark(session: ModemSession, at: Long): Boolean = session.unmark(at).also { if (it) changes.update { n -> n + 1 } }
+
     /** Saves the live log as [name] in [folder] (null: none); recording goes on into it. */
     fun saveSession(session: ModemSession, name: String, folder: String? = null) {
         sampleRaws(session, all = true)
@@ -862,7 +868,7 @@ class ModemMonitor(
     }
 
     /** Whether the SIM has NR at all; null until its bands are read. */
-    fun hasNr(slot: Int): Boolean? = held.value[slot]?.let { !it.hardware[BandFamily.NR].isNullOrEmpty() }
+    fun hasNr(slot: Int): Boolean? = held.value[slot]?.takeIf { it.bandsNote == null }?.let { !it.hardware[BandFamily.NR].isNullOrEmpty() }
 
     private val shannonCombos = com.efira.app.modem.sec.ShannonCombos()
 
@@ -893,6 +899,12 @@ class ModemMonitor(
 
     /** Shannon NV (root): names from the firmware, values over the AT channel. */
     private val shannonNv by lazy { com.efira.app.modem.sec.ShannonNv.of(context) }
+
+    private val modemLteCa by lazy { com.efira.app.modem.sec.ModemLteCa.Reader(context, shannonNv) }
+
+    /** LTE CA a Shannon modem keeps in NV, from its carrier configuration (Exynos 5123, 5300); null where none. */
+    suspend fun shannonModemLte(slot: Int): com.efira.app.modem.sec.ModemLteCa? =
+        kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("LTE combinations read", slot) { modemLteCa.read(slot) } }
 
     suspend fun nvNames(): List<String> = kotlinx.coroutines.withContext(Dispatchers.IO) { shannonNv.names() }
 
@@ -1332,10 +1344,7 @@ class ModemMonitor(
     fun efsSnapshotDelete(info: com.efira.app.modem.qc.EfsSnapshotInfo) = efsSnapshots.delete(info)
 
     /** Backups of modemst1/2, fsg and fsc in the logs folder under `backups` (root, Qualcomm). */
-    val partitionBackups = com.efira.app.modem.qc.PartitionBackups(context) { logs.folder }
-
-    suspend fun partitionBackup(progress: (String) -> Unit): com.efira.app.modem.qc.PartitionBackup =
-        kotlinx.coroutines.withContext(Dispatchers.IO) { partitionBackups.take(com.efira.app.modem.sec.ShannonSource.likely(), progress) }
+    val partitionBackups = com.efira.app.modem.qc.PartitionBackups(context, scope) { logs.folder }
 
     /**
      * Puts [changes] back as the snapshot had them (only [com.efira.app.modem.qc.EfsChange.restorable] ones): low
@@ -1624,11 +1633,12 @@ class ModemMonitor(
         // A new place re-emits an old reading; skip it once stale.
         if (System.currentTimeMillis() - state.takenAt > HEARD_MS) return
         val served = state.sims.mapNotNull { it.primary }
+        val taStepM = state.source.taStepM(settings.modemTaStep.value)
         phonePlace.heard(
             served.mapNotNull { it.cell.mcc }.toSet(),
             served.mapNotNull { it.cell.run { SpoofGuard.cellKey(mcc, mnc, tac, cellId, wide = rat == Rat.LTE || rat == Rat.NR) } }.toSet(),
             served.mapNotNull { serving ->
-                serving.file?.takeIf { it.exact && !it.ambiguous }?.let { Station.of("${it.fileId}:${it.siteIndex}", it.site.lat, it.site.lon, serving.cell) }
+                serving.file?.takeIf { it.exact && !it.ambiguous }?.let { Station.of("${it.fileId}:${it.siteIndex}", it.site.lat, it.site.lon, serving.cell, taStepM = taStepM) }
             },
         )
     }

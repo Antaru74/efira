@@ -7,15 +7,18 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -126,17 +129,20 @@ import com.efira.app.speedtest.Phase
 import com.efira.app.speedtest.ProbeFailure
 import com.efira.app.speedtest.DailyTests
 import com.efira.app.speedtest.DialFigures
+import com.efira.app.speedtest.SeriesEnd
 import com.efira.app.speedtest.ServerKind
 import com.efira.app.speedtest.SpeedProvider
 import com.efira.app.speedtest.SpeedProviders
 import com.efira.app.speedtest.SpeedOptions
 import com.efira.app.speedtest.SpeedResult
+import com.efira.app.speedtest.SpeedSeries
 import com.efira.app.speedtest.SpeedServer
 import com.efira.app.speedtest.SpeedTestState
 import com.efira.app.speedtest.SpeedTests
 import com.efira.app.speedtest.SpeedUnit
 import com.efira.app.speedtest.TestCell
 import com.efira.app.speedtest.Transport
+import com.efira.app.speedtest.repeats
 import com.efira.app.ui.components.ButtonKind
 import com.efira.app.ui.components.GlassModalSheet
 import com.efira.app.ui.components.AppButton
@@ -208,6 +214,7 @@ internal fun SpeedTestScreen(
     val selectedId by tests.selected.collectAsStateWithLifecycle()
     val options by tests.options.collectAsStateWithLifecycle()
     val history by tests.history.collectAsStateWithLifecycle()
+    LaunchedEffect(tests) { tests.historyReady() }
     val both by tests.both.collectAsStateWithLifecycle()
     val providerTests by tests.providerTests.collectAsStateWithLifecycle()
     val server = servers.firstOrNull { it.id == selectedId } ?: SpeedServer.CLOUDFLARE
@@ -232,6 +239,15 @@ internal fun SpeedTestScreen(
     val pick: ((Int) -> Unit)? = if (over) { { slot -> picked = slot } } else null
     val flipSource = remember { MutableInteractionSource() }
     fun stateOf(slot: Int): SpeedTestState? = if (run == null) null else if (slot == run.last) state else run.states[slot]
+
+    val series = state.series
+    val recent = remember(history, series?.since) { if (series == null) emptyList() else history.takeWhile { it.at >= series.since } }
+    // A test of a series is drawn over the one before it, so what the page shows keeps its place between tests.
+    val repeated = series != null && series.tests > 0
+    val previous = remember(recent, state.startedAt) {
+        val started = System.currentTimeMillis() - SystemClock.elapsedRealtime() + state.startedAt
+        recent.firstOrNull { it.at < started }
+    }
 
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxWidth().padding(top = 6.dp), contentAlignment = Alignment.Center) {
@@ -279,7 +295,9 @@ internal fun SpeedTestScreen(
 
             Card {
                 Dial(shown, options, Modifier.fillMaxWidth().height(292.dp).padding(top = 12.dp))
-                Box(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 20.dp), contentAlignment = Alignment.Center) {
+                val repeats = options.repeat && server.repeats && !state.running
+                val foot by animateDpAsState(if (repeats) 8.dp else 20.dp, tween(260, easing = FastOutSlowInEasing), label = "start foot")
+                Box(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = foot), contentAlignment = Alignment.Center) {
                     if (state.running) {
                         AppButton(
                             stringResource(R.string.speed_stop), tests::stop, kind = ButtonKind.OUTLINE, icon = R.drawable.ic_stop_circle, enabled = !state.stopping,
@@ -302,6 +320,15 @@ internal fun SpeedTestScreen(
                         }
                     }
                 }
+                AnimatedVisibility(
+                    repeats,
+                    enter = fadeIn(tween(220)) + expandVertically(tween(260, easing = FastOutSlowInEasing), expandFrom = Alignment.Top),
+                    exit = fadeOut(tween(160)) + shrinkVertically(tween(260, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Top),
+                ) {
+                    Box(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp), contentAlignment = Alignment.Center) {
+                        RepeatLine(options, onClick = { optionsOpen = true })
+                    }
+                }
                 // The last failure, kept while it fades out.
                 val failure = failureText(state)
                 val kept = remember { arrayOfNulls<Pair<String, Failure?>>(1) }
@@ -317,7 +344,7 @@ internal fun SpeedTestScreen(
                     Column {
                         Hairline(colors.border.copy(alpha = colors.border.alpha * 0.6f))
                         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text(text, style = AppType.sm, color = if (why == Failure.STOPPED) colors.mutedForeground else colors.destructive)
+                            Text(text, style = AppType.sm, color = if (why == null || why == Failure.STOPPED) colors.mutedForeground else colors.destructive)
                             // A 429 limits this server only.
                             if (why == Failure.RATE_LIMITED) {
                                 AppButton(
@@ -328,12 +355,23 @@ internal fun SpeedTestScreen(
                         }
                     }
                 }
+                // The series, kept while it folds away.
+                val keptSeries = remember { arrayOfNulls<SpeedSeries>(1) }
+                if (series != null) keptSeries[0] = series
+                AnimatedVisibility(
+                    series != null,
+                    enter = fadeIn(tween(220)) + expandVertically(tween(260, easing = FastOutSlowInEasing), expandFrom = Alignment.Top),
+                    exit = fadeOut(tween(160)) + shrinkVertically(tween(220, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Top),
+                ) {
+                    val current = keptSeries[0] ?: return@AnimatedVisibility
+                    SeriesBlock(current, state, options.limitGb, recent, unit, onOpen = { shownResult = it })
+                }
             }
 
             run?.let { r -> Card { BothSimsBlock(r, unit, shownSlot, pick) } }
 
             Card {
-                val measured = shown.phase != Phase.IDLE && shown.phase != Phase.CONNECTING && shown.phase != Phase.PING || shown.downPing != null
+                val measured = shown.phase != Phase.IDLE && shown.phase != Phase.CONNECTING && shown.phase != Phase.PING || shown.downPing != null || repeated
                 Figures(
                     shown.ping?.ms ?: shown.pingLive.takeIf { shown.phase == Phase.PING }, shown.ping?.jitterMs, shown.downBps, shown.upBps,
                     uploads = (shown.server ?: server).kind.uploads, unit,
@@ -349,7 +387,7 @@ internal fun SpeedTestScreen(
             }
 
             val ghost = other?.takeIf { it.downCurve.isNotEmpty() || it.upCurve.isNotEmpty() }
-            if (shown.downCurve.isNotEmpty() || shown.upCurve.isNotEmpty() || ghost != null) {
+            if (shown.downCurve.isNotEmpty() || shown.upCurve.isNotEmpty() || ghost != null || previous != null) {
                 Card {
                     if (run != null && run.slots.size > 1) {
                         SimPeakAverages(
@@ -369,8 +407,10 @@ internal fun SpeedTestScreen(
                     } else {
                         PeakAverageLines(
                             listOfNotNull(
-                                PeakAverage(false, shown.downPeak, shown.downAverage, live = shown.phase == Phase.DOWNLOAD).takeIf { shown.downPeak != null || shown.downAverage != null },
-                                PeakAverage(true, shown.upPeak, shown.upAverage, live = shown.phase == Phase.UPLOAD).takeIf { shown.upPeak != null || shown.upAverage != null },
+                                PeakAverage(false, shown.downPeak, shown.downAverage, live = shown.phase == Phase.DOWNLOAD)
+                                    .takeIf { shown.downPeak != null || shown.downAverage != null || repeated },
+                                PeakAverage(true, shown.upPeak, shown.upAverage, live = shown.phase == Phase.UPLOAD)
+                                    .takeIf { shown.upPeak != null || shown.upAverage != null || repeated && (shown.server ?: server).kind.uploads },
                             ),
                             unit,
                         )
@@ -381,8 +421,8 @@ internal fun SpeedTestScreen(
                         shown.downCurve, shown.upCurve, unit,
                         Modifier.fillMaxWidth().then(flip).height(130.dp).padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 14.dp),
                         downSlots = slots(shown.downSeconds), upSlots = slots(shown.upSeconds) - (Meter.UPLOAD_SETTLE_MS / Meter.STEP_MS).toInt(),
-                        live = shown.running,
-                        ghostDown = ghost?.downCurve.orEmpty(), ghostUp = ghost?.upCurve.orEmpty(),
+                        live = shown.testing,
+                        ghostDown = ghost?.downCurve ?: previous?.downCurve.orEmpty(), ghostUp = ghost?.upCurve ?: previous?.upCurve.orEmpty(),
                     )
                 }
             }
@@ -397,7 +437,7 @@ internal fun SpeedTestScreen(
     }
 
     ServersSheet(serversOpen, { serversOpen = false }, servers, selectedId, services)
-    OptionsSheet(optionsOpen, { optionsOpen = false }, options, tests::setOptions)
+    OptionsSheet(optionsOpen, { optionsOpen = false }, options, server, tests::setOptions)
     HistorySheet(historyOpen, { historyOpen = false }, history, unit, onOpen = {
         historyOpen = false
         shownResult = it
@@ -429,7 +469,7 @@ private fun TopBar(state: SpeedTestState, options: SpeedOptions, onCollapse: () 
             }
             val result = state.result
             val streams = when {
-                state.running && state.autoStreams -> streamsText(auto = true, state.streamsLive)
+                state.testing && state.autoStreams -> streamsText(auto = true, state.streamsLive)
                 result != null && state.phase == Phase.DONE && result.autoStreams && options.streams == SpeedOptions.AUTO_STREAMS ->
                     streamsText(auto = true, result.streams, result.upStreams)
                 options.streams == SpeedOptions.AUTO_STREAMS -> streamsText(auto = true, null)
@@ -486,6 +526,7 @@ private fun kindLabel(kind: ServerKind): String = stringResource(
 
 @Composable
 private fun failureText(state: SpeedTestState): String? {
+    if (state.series?.end == SeriesEnd.LIMIT) return stringResource(R.string.speed_limit_reached)
     // Stopped mid-measurement: DONE with a partial result, but the failure is still STOPPED.
     if (state.phase != Phase.FAILED && !(state.phase == Phase.DONE && state.failure == Failure.STOPPED)) return null
     return when (state.failure) {
@@ -493,6 +534,7 @@ private fun failureText(state: SpeedTestState): String? {
         Failure.NO_CELLULAR -> stringResource(R.string.speed_no_cellular)
         Failure.NO_NETWORK -> stringResource(R.string.speed_no_network)
         Failure.VPN -> stringResource(R.string.speed_vpn)
+        Failure.LOCAL_NETWORK -> stringResource(R.string.speed_local_network)
         Failure.RATE_LIMITED -> stringResource(R.string.speed_rate_limited)
         Failure.DAILY_LIMIT -> {
             val provider = state.server?.kind?.provider
@@ -506,7 +548,7 @@ private fun failureText(state: SpeedTestState): String? {
 
 /** A time of day in the phone's format (14:05, 2:05 PM). */
 @Composable
-private fun timeText(epochMs: Long): String = android.text.format.DateFormat.getTimeFormat(LocalContext.current).format(java.util.Date(epochMs))
+internal fun timeText(epochMs: Long): String = android.text.format.DateFormat.getTimeFormat(LocalContext.current).format(java.util.Date(epochMs))
 
 /** Tests of the last 24 hours ([times]) against [limit], or when the next may start; read again every minute, as tests leave the 24 hours. */
 @Composable
@@ -611,7 +653,7 @@ private fun Dial(state: SpeedTestState, options: SpeedOptions, modifier: Modifie
     val marks = marksFor(options.scale, unit, peak)
     // Stiff spring so the needle doesn't lag behind the figure.
     val share by animateFloatAsState(dialShare(running, marks), spring(dampingRatio = 1f, stiffness = 2500f, visibilityThreshold = 0.0005f), label = "dial")
-    val needleShown by animateFloatAsState(if (state.running || running > 0.001f) 1f else 0f, tween(250), label = "needle")
+    val needleShown by animateFloatAsState(if (state.testing || running > 0.001f) 1f else 0f, tween(250), label = "needle")
     val seeking = seekLight(state.phase == Phase.CONNECTING)
     val tint = if (upload) UP else DOWN
     val arcColors = if (upload) UP_ARC else DOWN_ARC
@@ -1168,7 +1210,7 @@ private fun Curves(
     downSlots: Int = 0,
     upSlots: Int = 0,
     live: Boolean = false,
-    /** Another test's curves (the other SIM's), drawn underneath on the same scale. */
+    /** Another test's curves (the other SIM's, or the one before in a series), drawn underneath on the same scale. */
     ghostDown: List<Float> = emptyList(),
     ghostUp: List<Float> = emptyList(),
 ) {
@@ -1420,7 +1462,7 @@ private fun HistoryRow(result: SpeedResult, unit: SpeedUnit, onClick: () -> Unit
 }
 
 @Composable
-private fun Rate(up: Boolean, bps: Double?, unit: SpeedUnit, modifier: Modifier) {
+internal fun Rate(up: Boolean, bps: Double?, unit: SpeedUnit, modifier: Modifier) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
         DirectionMark(up, if (up) UP else DOWN, 13.dp)
         Text(bps?.let { speedText(it, unit) } ?: "—", style = AppType.number, color = appColors.foreground, maxLines = 1)
@@ -1741,6 +1783,7 @@ private fun ServersSheet(visible: Boolean, onDismiss: () -> Unit, servers: List<
                             ProbeFailure.Reason.BAD_ADDRESS -> context.getString(R.string.speed_add_bad_address)
                             ProbeFailure.Reason.CLEARTEXT -> context.getString(R.string.speed_add_cleartext)
                             ProbeFailure.Reason.UNREACHABLE -> e.detail?.let { context.getString(R.string.speed_add_unreachable, it) } ?: context.getString(R.string.speed_add_unreachable_plain)
+                            ProbeFailure.Reason.LOCAL_NETWORK -> context.getString(R.string.speed_local_network)
                             ProbeFailure.Reason.UNKNOWN -> context.getString(R.string.speed_add_unknown)
                         }
                     }
@@ -2074,7 +2117,7 @@ private fun DirectoryBody(
 // ───────────────────────────── Options ─────────────────────────────
 
 @Composable
-private fun OptionsSheet(visible: Boolean, onDismiss: () -> Unit, options: SpeedOptions, onChange: (SpeedOptions) -> Unit) {
+private fun OptionsSheet(visible: Boolean, onDismiss: () -> Unit, options: SpeedOptions, server: SpeedServer, onChange: (SpeedOptions) -> Unit) {
     val colors = appColors
     GlassModalSheet(visible, onDismiss, cornerRadius = 14.dp) {
         SheetTitle(stringResource(R.string.speed_options))
@@ -2087,8 +2130,14 @@ private fun OptionsSheet(visible: Boolean, onDismiss: () -> Unit, options: Speed
                 switch = options.cellularOnly,
             )
             Hairline(colors.border.copy(alpha = colors.border.alpha * 0.6f))
+            RepeatOptions(options, server, onChange)
+            Hairline(colors.border.copy(alpha = colors.border.alpha * 0.6f))
             StackedRow(stringResource(R.string.speed_option_streams)) {
-                StreamsChoice(options.streams) { onChange(options.copy(streams = it)) }
+                val typed = SpeedOptions.STREAMS_TYPED
+                NumberChoice(
+                    SpeedOptions.STREAMS, options.streams, stringResource(R.string.speed_option_streams_auto), typed, TYPED_STREAMS_START,
+                    stringResource(R.string.speed_option_streams_range, typed.first, typed.last),
+                ) { onChange(options.copy(streams = it)) }
             }
             Hairline(colors.border.copy(alpha = colors.border.alpha * 0.6f))
             StackedRow(stringResource(R.string.speed_option_units)) {
@@ -2116,41 +2165,43 @@ private fun OptionsSheet(visible: Boolean, onDismiss: () -> Unit, options: Speed
     }
 }
 
-/** Sentinel for the custom (typed) stream count. */
-private const val TYPED_STREAMS = -1
+/** Sentinel for the custom (typed) number. */
+private const val TYPED_NUMBER = -1
 
+/**
+ * Presets and a field for any other number in [typed] ([range] names it), which starts at [start] after [zero]: the
+ * preset 0, none or automatic.
+ */
 @Composable
-private fun StreamsChoice(value: Int, onChange: (Int) -> Unit) {
-    val context = LocalContext.current
-    var typing by remember { mutableStateOf(value !in SpeedOptions.STREAMS) }
+internal fun NumberChoice(presets: List<Int>, value: Int, zero: String, typed: IntRange, start: Int, range: String, onChange: (Int) -> Unit) {
+    val custom = stringResource(R.string.speed_option_streams_typed)
+    var typing by remember { mutableStateOf(value !in presets) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Choice(
-            SpeedOptions.STREAMS + TYPED_STREAMS,
-            if (typing) TYPED_STREAMS else value,
+            presets + TYPED_NUMBER,
+            if (typing) TYPED_NUMBER else value,
             {
                 when (it) {
-                    SpeedOptions.AUTO_STREAMS -> context.getString(R.string.speed_option_streams_auto)
-                    TYPED_STREAMS -> context.getString(R.string.speed_option_streams_typed)
+                    0 -> zero
+                    TYPED_NUMBER -> custom
                     else -> it.toString()
                 }
             },
             fill = true,
         ) { item ->
-            if (item == TYPED_STREAMS) {
+            if (item == TYPED_NUMBER) {
                 typing = true
-                // Start from the current count (8 after auto).
-                if (value == SpeedOptions.AUTO_STREAMS) onChange(TYPED_STREAMS_START)
+                if (value == 0) onChange(start)
             } else {
                 typing = false
                 onChange(item)
             }
         }
         androidx.compose.animation.AnimatedVisibility(typing, enter = TypedIn, exit = TypedOut) {
-            val range = SpeedOptions.STREAMS_TYPED
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                val wrong = NumberField(value.takeIf { it != SpeedOptions.AUTO_STREAMS } ?: TYPED_STREAMS_START, { it in range }, Modifier.width(110.dp), onCommit = onChange)
+                val wrong = NumberField(value.takeIf { it != 0 } ?: start, { it in typed }, Modifier.width(110.dp), onCommit = onChange)
                 Text(
-                    stringResource(R.string.speed_option_streams_range, range.first, range.last),
+                    range,
                     style = AppType.xs,
                     color = if (wrong) appColors.destructive else appColors.mutedForeground,
                     modifier = Modifier.weight(1f),
@@ -2316,9 +2367,9 @@ private fun <T> Choice(values: List<T>, value: T, label: (T) -> String, fill: Bo
     }
 }
 
-private val TypedIn = androidx.compose.animation.expandVertically(androidx.compose.animation.core.tween(240), expandFrom = Alignment.Top) +
+internal val TypedIn = androidx.compose.animation.expandVertically(androidx.compose.animation.core.tween(240), expandFrom = Alignment.Top) +
     androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(240))
-private val TypedOut = androidx.compose.animation.shrinkVertically(androidx.compose.animation.core.tween(200), shrinkTowards = Alignment.Top) +
+internal val TypedOut = androidx.compose.animation.shrinkVertically(androidx.compose.animation.core.tween(200), shrinkTowards = Alignment.Top) +
     androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(160))
 
 // ───────────────────────────── The bar over the modem's pages ─────────────────────────────
@@ -2335,7 +2386,8 @@ internal fun SpeedTestBar(
     val state by tests.state.collectAsStateWithLifecycle()
     val servers by tests.servers.collectAsStateWithLifecycle()
     val selectedId by tests.selected.collectAsStateWithLifecycle()
-    val unit = tests.options.collectAsStateWithLifecycle().value.unit
+    val options by tests.options.collectAsStateWithLifecycle()
+    val unit = options.unit
     val server = (if (state.running || state.phase == Phase.DONE) state.server else null) ?: servers.firstOrNull { it.id == selectedId } ?: SpeedServer.CLOUDFLARE
     var serversOpen by remember { mutableStateOf(false) }
     val running = state.running
@@ -2362,7 +2414,8 @@ internal fun SpeedTestBar(
             }
             if (!right) button()
             Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                val head = when (state.phase) {
+                val series = state.series
+                val head = if (series?.waiting == true) stringResource(R.string.speed_series_next_short, secondsTo(series.nextAt)) else when (state.phase) {
                     Phase.CONNECTING -> stringResource(R.string.speed_phase_connecting)
                     Phase.PING -> stringResource(R.string.speed_phase_ping)
                     Phase.DOWNLOAD -> stringResource(R.string.speed_phase_download)
@@ -2372,9 +2425,17 @@ internal fun SpeedTestBar(
                 Row(
                     Modifier.then(if (!running) Modifier.pressable({ serversOpen = true }, shape = RoundedCornerShape(6.dp), pressedScale = 0.98f) else Modifier),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    if (head != null) Text(head, style = AppType.xsSemibold, color = tint, maxLines = 1)
+                    AnimatedVisibility(
+                        if (running) series != null else options.repeat && server.repeats,
+                        enter = fadeIn(tween(200)) + expandHorizontally(tween(200)), exit = fadeOut(tween(160)) + shrinkHorizontally(tween(200)),
+                    ) {
+                        AppIcon(
+                            R.drawable.ic_repeat, tint = if (head != null) tint else colors.mutedForeground, size = 12.dp,
+                            description = stringResource(R.string.speed_repeats), modifier = Modifier.padding(end = 4.dp),
+                        )
+                    }
+                    if (head != null) Text(head, style = AppType.xsSemibold.copy(fontFeatureSettings = "tnum"), color = tint, maxLines = 1)
                     val where = server.location ?: state.where.takeIf { state.server?.id == server.id }
                     val name = listOfNotNull(server.name, where?.takeIf { it != server.name }).joinToString(" · ")
                     Text(
@@ -2383,9 +2444,9 @@ internal fun SpeedTestBar(
                         color = colors.mutedForeground,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
+                        modifier = Modifier.weight(1f, fill = false).padding(start = if (head != null) 4.dp else 0.dp),
                     )
-                    if (!running) AppIcon(R.drawable.ic_arrow_down, tint = colors.mutedForeground, size = 12.dp)
+                    if (!running) AppIcon(R.drawable.ic_arrow_down, tint = colors.mutedForeground, size = 12.dp, modifier = Modifier.padding(start = 4.dp))
                 }
                 val running = runningSpeed(state, unit)
                 val (figure, unit) = when (state.phase) {
@@ -2409,7 +2470,17 @@ internal fun SpeedTestBar(
             horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val clock = @Composable { UnderButton(right) { if (state.startedAt > 0) RunClock(state.running, state.startedAt, state.endedAt, SystemClock::elapsedRealtime) } }
+            // A series' time runs on through its pauses.
+            val clock = @Composable {
+                UnderButton(right) {
+                    val series = state.series
+                    if (series != null) {
+                        RunClock(series.going, series.startedAt, series.endedAt, SystemClock::elapsedRealtime)
+                    } else if (state.startedAt > 0) {
+                        RunClock(state.running, state.startedAt, state.endedAt, SystemClock::elapsedRealtime)
+                    }
+                }
+            }
             if (!right) clock()
             val ping = state.ping?.ms
             Text(
@@ -2425,11 +2496,20 @@ internal fun SpeedTestBar(
                 clock()
             }
         }
-        failureText(state)?.let { text ->
+        // Kept while it fades out, as on the page.
+        val failure = failureText(state)
+        val kept = remember { arrayOfNulls<Pair<String, Failure?>>(1) }
+        if (failure != null) kept[0] = failure to state.failure
+        AnimatedVisibility(
+            failure != null,
+            enter = fadeIn(tween(200)) + expandVertically(tween(200), expandFrom = Alignment.Top),
+            exit = fadeOut(tween(160)) + shrinkVertically(tween(200), shrinkTowards = Alignment.Top),
+        ) {
+            val (text, why) = kept[0] ?: return@AnimatedVisibility
             Text(
                 text,
                 style = AppType.xs,
-                color = if (state.failure == Failure.STOPPED) colors.mutedForeground else colors.destructive,
+                color = if (why == null || why == Failure.STOPPED) colors.mutedForeground else colors.destructive,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = if (right) Modifier.padding(start = 10.dp, end = 54.dp, top = 4.dp) else Modifier.padding(start = 54.dp, end = 8.dp, top = 4.dp),
@@ -2509,7 +2589,14 @@ internal fun UnderButton(right: Boolean = false, content: @Composable () -> Unit
 /** Elapsed time of a test or script, by the [now] clock. */
 @Composable
 internal fun RunClock(running: Boolean, startedAt: Long, endedAt: Long, now: () -> Long) {
-    val ms by produceState(0L, running, startedAt, endedAt) {
+    val ms = runMs(running, startedAt, endedAt, now)
+    Text(clock(ms), style = AppType.xs.copy(fontSize = 11.sp, fontFeatureSettings = "tnum"), color = appColors.mutedForeground.copy(alpha = 0.55f), maxLines = 1, softWrap = false)
+}
+
+/** Time since [startedAt], updated every second, or the whole time once ended. */
+@Composable
+internal fun runMs(running: Boolean, startedAt: Long, endedAt: Long, now: () -> Long): Long {
+    val ms by produceState((if (running) now() else endedAt) - startedAt, running, startedAt, endedAt) {
         if (!running) value = endedAt - startedAt
         while (running) {
             value = now() - startedAt
@@ -2517,7 +2604,7 @@ internal fun RunClock(running: Boolean, startedAt: Long, endedAt: Long, now: () 
             delay(1000 - value.mod(1000L))
         }
     }
-    Text(clock(ms), style = AppType.xs.copy(fontSize = 11.sp, fontFeatureSettings = "tnum"), color = appColors.mutedForeground.copy(alpha = 0.55f), maxLines = 1, softWrap = false)
+    return ms
 }
 
 @Composable
@@ -2554,7 +2641,7 @@ private fun unitRes(unit: SpeedUnit): Int = when (unit) {
 @Composable
 internal fun unitText(unit: SpeedUnit): String = stringResource(unitRes(unit))
 
-private fun msText(ms: Double): String = NumberFormat.getNumberInstance().apply { maximumFractionDigits = if (ms < 10) 1 else 0 }.format(ms)
+internal fun msText(ms: Double): String = NumberFormat.getNumberInstance().apply { maximumFractionDigits = if (ms < 10) 1 else 0 }.format(ms)
 
 private fun axisText(value: Float): String = NumberFormat.getNumberInstance().apply {
     maximumFractionDigits = 1

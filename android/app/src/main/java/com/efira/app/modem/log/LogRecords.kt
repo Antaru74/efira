@@ -78,6 +78,12 @@ class NoteRecord(override val at: Long, val slot: Int, val text: String) : LogRe
 class AppRecord(override val at: Long, val slot: Int, val text: String) : LogRecord()
 
 /**
+ * Takes back the mark made at [mark] (an [AppRecord] named [com.efira.app.modem.ModemJournal.MARK]). Older apps skip
+ * these and keep the mark.
+ */
+class UnmarkRecord(override val at: Long, val mark: Long) : LogRecord()
+
+/**
  * A sample of the raw, undecoded DIAG logs (Qualcomm with root): the newest payloads of the logs the readings come
  * from, those this log doesn't have yet ([RawSampler]). The readings are already in the log, decoded by the helper;
  * these show which log versions a modem writes and what they look like, so a shared log is enough to decode an
@@ -137,6 +143,7 @@ internal class RecordCodec {
             is RawsRecord -> RAWS
             is DiagRecord -> DIAG
             is IndoorRecord -> INDOOR
+            is UnmarkRecord -> UNMARK
         }
         sink.byte(kind)
         sink.zigzag(record.at - lastAt)
@@ -207,6 +214,7 @@ internal class RecordCodec {
                 }
             }
             is IndoorRecord -> indoor(body, record.step)
+            is UnmarkRecord -> body.zigzag(record.mark - record.at)
             is DiagRecord -> Unit
         }
         sink.varint(body.size)
@@ -262,6 +270,7 @@ internal class RecordCodec {
             }
             DIAG -> DiagRecord(at, body.byte(), body.bytes(length - 1))
             INDOOR -> indoor(body)?.let { IndoorRecord(at, it) }
+            UNMARK -> UnmarkRecord(at, at + body.zigzag())
             // A kind from a later version: skipped.
             else -> null
         }
@@ -537,6 +546,7 @@ internal class RecordCodec {
         const val RAWS = 9
         const val DIAG = 10
         const val INDOOR = 11
+        const val UNMARK = 12
 
         const val INDOOR_PLAN = 0
         const val INDOOR_PIN = 1

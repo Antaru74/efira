@@ -67,6 +67,14 @@ class LocalNetworkTest {
     }
 
     @Test
+    fun blockedIsFoundAmongCauses() {
+        assertTrue(LocalNetwork.blocked(LocalNetwork.Blocked()))
+        assertTrue(LocalNetwork.blocked(java.io.IOException("call failed", LocalNetwork.Blocked())))
+        assertFalse(LocalNetwork.blocked(java.io.IOException(LocalNetwork.BLOCKED.uppercase())))
+        assertFalse(LocalNetwork.blocked(java.net.SocketTimeoutException("timeout")))
+    }
+
+    @Test
     fun stepsAimAtTheLocalNetworkThroughHostsUrlsAndServers() {
         assertTrue(LocalNetwork.inSteps(listOf(ScriptStep(StepKind.PING, host = "192.168.1.1"))))
         assertFalse(LocalNetwork.inSteps(listOf(ScriptStep(StepKind.PING, host = "1.1.1.1"), ScriptStep(StepKind.WAIT))))

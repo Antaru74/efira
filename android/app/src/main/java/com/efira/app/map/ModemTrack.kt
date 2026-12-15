@@ -510,6 +510,17 @@ object ModemTrack {
         return speed.takeIf { it <= JUMP_MPS }
     }
 
+    /**
+     * Where [build] puts a reading at [at]: the last fix up to [FIX_REACH_MS] before it, else the next within
+     * [SAMPLE_REACH_MS]; null for neither. [places] in time order, up to at least [at] + [SAMPLE_REACH_MS].
+     */
+    fun placeAt(places: List<Timed<LatLon>>, at: Long): LatLon? {
+        var next = places.size
+        while (next > 0 && places[next - 1].at > at) next--
+        val before = places.getOrNull(next - 1)?.takeIf { at - it.at <= FIX_REACH_MS }
+        return (before ?: places.getOrNull(next)?.takeIf { it.at - at <= SAMPLE_REACH_MS })?.value
+    }
+
     private fun coordinate(out: StringBuilder, place: LatLon) {
         if (out.isNotEmpty()) out.append(',')
         out.append('[').append(place.lon).append(',').append(place.lat).append(']')

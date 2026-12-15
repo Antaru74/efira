@@ -456,7 +456,7 @@ private val SETTINGS_AREAS: List<Pair<Int, Set<String>>> = listOf(
         "mapStyle", "mapVariant", "mapSatelliteLabels", "modemOnMap", "modemMapHandovers", "modemMapSpeedDown", "modemMapSpeedUp",
         "modemMapValues", "modemMapMotion", "modemMapNsaLeg", "modemMapMetric", "indoorPins",
     ),
-    R.string.settings_file_area_reading to setOf("modemRate", "modemDiagMemoryDevice", "modemRawDiagLevel"),
+    R.string.settings_file_area_reading to setOf("modemRate", "modemTaStep", "modemDiagMemoryDevice", "modemRawDiagLevel"),
     R.string.settings_file_area_location to setOf("modemGps", "gpsGuard"),
     R.string.set_group_battery to setOf("locationAlways", "keepScreenOn"),
     R.string.set_group_privacy to setOf("hiddenIds", "hiddenIdsInScreenshots", "modemShareAnonymous"),

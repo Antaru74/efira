@@ -110,7 +110,7 @@ internal fun signs(state: GnssState, sim: ResolvedSim?): List<String> = buildLis
     val station = serving?.file?.takeIf { it.exact }?.site
     if (fix != null && station != null) {
         val metres = GnssWatch.distance(fix.latitude, fix.longitude, station.lat, station.lon)
-        val ta = serving.cell.takeIf { it.rat == Rat.LTE }?.timingAdvanceMetres
+        val ta = serving.cell.takeIf { it.rat == Rat.LTE }?.timingAdvanceMetres(LocalTaStepM.current)
         when {
             metres > FAR_M -> add(stringResource(R.string.gnss_spoof_far, (metres / 1000).roundToInt()))
             ta != null && metres > ta + TA_MARGIN_M && metres > 3 * ta -> add(stringResource(R.string.gnss_spoof_ta, (metres / 1000).roundToInt(), String.format(java.util.Locale.US, "%.1f", ta / 1000)))

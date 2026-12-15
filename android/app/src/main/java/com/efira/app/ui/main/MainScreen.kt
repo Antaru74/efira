@@ -96,8 +96,9 @@ fun MainScreen(services: EfiraApp.Services, darkTheme: Boolean, onMapDarkness: (
     val navBottom = maxOf(12.dp, bottomInset + 4.dp)
     val modalBlur by animateFloatAsState(if (modalHost.anyVisible) 1f else 0f, tween(if (modalHost.anyVisible) 200 else 160), label = "modal-blur")
 
-    // The map engine is created when its section first opens, then kept.
+    // The map engine is created when its section first opens (or the map first stands beside the modem pages), then kept.
     val modemMap = modemNav.section == ModemSection.MAP
+    val mapOnScreen = modemMap || modemNav.section == ModemSection.MODEM && modemNav.mapBeside
     val mapCredits = remember { MapCreditsState() }
     LaunchedEffect(modemMap) { mapCredits.close() }
     LaunchedEffect(modemNav) { modemNav.map = true }
@@ -110,7 +111,7 @@ fun MainScreen(services: EfiraApp.Services, darkTheme: Boolean, onMapDarkness: (
     }
     val context = LocalContext.current
     val engineKept = remember { arrayOfNulls<MapEngine>(1) }
-    val engine = engineKept[0] ?: if (modemMap) MapEngine(context, services.settings.camera).also { engineKept[0] = it } else null
+    val engine = engineKept[0] ?: if (mapOnScreen) MapEngine(context, services.settings.camera).also { engineKept[0] = it } else null
     val mapHost = remember(engine) { engine?.let { ModemMapHost(it, mapGlass).apply { fitWanted = true } } }
     // A file cell tapped on a modem page waits until the map exists.
     var fileWanted by remember { mutableStateOf<FileMatch?>(null) }
@@ -153,10 +154,10 @@ fun MainScreen(services: EfiraApp.Services, darkTheme: Boolean, onMapDarkness: (
           ) {
           // What the shutter captures; not the bar or sheets
           com.efira.app.ui.shot.ShotSource(shutter) {
-            if (engine != null && mapHost != null) ModemOnlyMap(engine, mapHost, services, modemMap, mapGlass, modalHost.anyVisible, darkTheme) { underDarkness = it }
+            if (engine != null && mapHost != null) ModemOnlyMap(engine, mapHost, services, mapOnScreen, modemMap, mapGlass, modalHost.anyVisible, darkTheme) { underDarkness = it }
             // Map credits, under the map's panels and menus
             if (engine != null) {
-                com.efira.app.ui.map.MapCreditsLine(engine, mapCredits, shown = modemMap, inFront = modemMap && !settingsOpen && !modalHost.anyVisible)
+                com.efira.app.ui.map.MapCreditsLine(engine, mapCredits, shown = mapOnScreen, inFront = mapOnScreen && !settingsOpen && !modalHost.anyVisible)
                 com.efira.app.ui.map.MapCreditsButton(engine, mapCredits)
             }
             ModemScreen(
@@ -165,6 +166,7 @@ fun MainScreen(services: EfiraApp.Services, darkTheme: Boolean, onMapDarkness: (
                     fileWanted = found
                     modemNav.section = ModemSection.MAP
                 },
+                mapBeside = true,
             )
             CompositionLocalProvider(com.efira.app.ui.glass.LocalPageGlass provides settingsGlass) {
             AnimatedVisibility(settingsOpen, enter = fadeIn(tween(180)), exit = fadeOut(tween(140))) {
@@ -207,13 +209,17 @@ fun MainScreen(services: EfiraApp.Services, darkTheme: Boolean, onMapDarkness: (
     }
 }
 
-/** The modem map's view; ModemMapPage draws the track and sites. Renders only while [shown]. */
+/**
+ * The modem map's view; ModemMapPage draws the track and sites. Renders only while [shown]: in its section ([full]) or
+ * beside the modem pages; the status bar follows the map only in its section.
+ */
 @Composable
 private fun ModemOnlyMap(
     engine: MapEngine,
     host: ModemMapHost,
     services: EfiraApp.Services,
     shown: Boolean,
+    full: Boolean,
     glass: GlassState,
     behindSheet: Boolean,
     darkTheme: Boolean,
@@ -249,7 +255,7 @@ private fun ModemOnlyMap(
     val darkBase = if (!mapStyle.hasVariants || mapVariant == MapVariant.AUTO) darkTheme else mapVariant == MapVariant.DARK
     val darkMap = darkBase || MapStyles.isDarkImagery(mapStyle)
     LaunchedEffect(engine, mapStyle, darkBase, satelliteLabels) { engine.setStyle(mapStyle, darkBase, satelliteLabels && mapStyle.isSatellite) }
-    LaunchedEffect(darkMap, darkTheme, shown) { onMapDarkness(if (shown) darkMap else darkTheme) }
+    LaunchedEffect(darkMap, darkTheme, full) { onMapDarkness(if (full) darkMap else darkTheme) }
 
     val watched = shown && services.modem.permitted
     val lines by settings.modemOnMap.state.collectAsStateWithLifecycle()

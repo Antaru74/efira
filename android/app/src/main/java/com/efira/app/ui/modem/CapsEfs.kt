@@ -49,7 +49,7 @@ internal class EfsLock {
 
     /** Closes an open lock, or asks before opening a closed one. */
     fun toggle() {
-        if (open) open = false else asking = !asking
+        if (open) open = false else asking = true
     }
 }
 
@@ -119,11 +119,15 @@ internal fun ColumnScope.EfsBrowser(modem: ModemMonitor, visible: Boolean, slot:
         }
     }
 
+    val locked = stringResource(R.string.efs_locked_note)
     val editor = EfsEditor(
         unlocked = lock.open,
         busy = busy,
         run = { title, after, block ->
-            if (!busy) {
+            // A control still fading out after the lock closed, or a file picked before it did, must not write.
+            if (!lock.open) {
+                report = EfsReport(title, error = locked)
+            } else if (!busy) {
                 busy = true
                 scope.launch {
                     val outcome = runCatching { block() }
@@ -160,7 +164,9 @@ internal fun ColumnScope.EfsBrowser(modem: ModemMonitor, visible: Boolean, slot:
         },
         Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 6.dp),
     )
-    if (lock.asking) UnlockCard({ lock.open = true; lock.asking = false }) { lock.asking = false }
+    // Read as the page opens, so the warning has the newest backup from its first frame; again with each warning.
+    LaunchedEffect(lock.asking) { modem.partitionBackups.refresh() }
+    if (lock.asking) EfsUnlockDialog(modem.partitionBackups, { lock.open = true; lock.asking = false }) { lock.asking = false }
     report?.let { EfsReportCard(it) { report = null } }
     if (wrote || restart?.running == true) {
         val blocked = restartBlock(modem)
@@ -183,24 +189,6 @@ internal fun ColumnScope.EfsBrowser(modem: ModemMonitor, visible: Boolean, slot:
         EfsView.SNAPSHOTS -> EfsSnapshotsView(modem)
         EfsView.CHANGED -> EfsChanged(modem, kept, visible, editor)
         EfsView.TOOLS -> EfsTools(modem, slot, editor)
-    }
-}
-
-@Composable
-private fun UnlockCard(onUnlock: () -> Unit, onCancel: () -> Unit) {
-    val colors = appColors
-    Column(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
-            .background(colors.amber.copy(alpha = if (colors.isDark) 0.14f else 0.1f), RoundedCornerShape(10.dp))
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Text(stringResource(R.string.efs_unlock_title), style = AppType.smMedium, color = colors.foreground)
-        Text(stringResource(R.string.efs_unlock_note), style = AppType.xs, color = colors.foreground)
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-            AppButton(stringResource(R.string.efs_cancel), onCancel, kind = ButtonKind.OUTLINE, height = 34.dp)
-            AppButton(stringResource(R.string.efs_unlock_confirm), onUnlock, height = 34.dp)
-        }
     }
 }
 

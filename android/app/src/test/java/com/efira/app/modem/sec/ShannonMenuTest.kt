@@ -183,4 +183,24 @@ class ShannonMenuTest {
         val lteBack = mapOf(BandFamily.LTE to setOf(1, 3, 20), BandFamily.NR_NSA to setOf(1, 28, 78))
         assertEquals(lteBack, ShannonForcing.bandChanges(lteBack, saOnly))
     }
+
+    /**
+     * An Exynos 5300 on firmware g5300o of 2026-08 has no "Multi Band Selection": "Band Selection" and "Band Disable"
+     * instead (screen as journaled). The forbid lists are not band pages; a page drawn only in part is no such menu.
+     */
+    @Test
+    fun aMenuWithoutTheBandPageIsToldFromAPartialOne() {
+        val texts = listOf(
+            "[SIM1] Network Setting", "1)Band Selection", "2)Band Disable", "3)NR MODE SETTING", "4)NR T-PUT", "5)NR SILENCE MODE",
+            "6)Frequency Lock", "7)LTE Band Forbid", "8)LTE TAC Forbid", "9)Frequency Forbid", "10)LTE Cell Forbid",
+        )
+        val other = EngScreen(texts.mapIndexed { index, text -> EngLine(index + 1, text) }, 1, false)
+        assertEquals(true, ShannonForcing.noBandPage(other))
+        assertEquals(listOf("Band Selection", "Band Disable"), ShannonForcing.bandPages(other))
+
+        val known = EngScreen(listOf(EngLine(1, "[SIM1] Network Setting"), EngLine(2, "1)Multi Band Selection"), EngLine(3, "2)NR MODE SETTING"), EngLine(4, "3)Frequency Lock")), 1, false)
+        assertEquals(false, ShannonForcing.noBandPage(known))
+        val partial = EngScreen(listOf(EngLine(1, "[SIM1] Network Setting")), 1, false)
+        assertEquals(false, ShannonForcing.noBandPage(partial))
+    }
 }

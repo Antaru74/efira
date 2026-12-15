@@ -84,7 +84,7 @@ object IcmpPing {
                     tally(Os.sendto(fd, packet, 0, packet.size, 0, address, 0))
                     sent++
                 } catch (e: ErrnoException) {
-                    if (e.errno == OsConstants.EPERM) throw IOException(if (LocalNetwork.allowed(context)) "Android does not let the app send (EPERM)" else LocalNetwork.BLOCKED)
+                    if (e.errno == OsConstants.EPERM) throw if (LocalNetwork.allowed(context)) IOException("Android does not let the app send (EPERM)") else LocalNetwork.Blocked()
                     // No route at the moment (the network dropped briefly): counted as lost.
                     sent++
                     onReply(seq, null)

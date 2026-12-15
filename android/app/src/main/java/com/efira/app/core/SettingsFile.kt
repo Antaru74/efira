@@ -283,7 +283,7 @@ object SettingsFile {
     private val CUSTOMIZATION_KEYS = setOf("modemPageOrder", "modemSignallingHidden", "modemSignallingTemplates", "modemChartSpan", "modemScale", "modemMessageZoom")
 
     /** App state stored among the settings: never exported or imported. */
-    private val APP_STATE = setOf("modemBatteryAsked", "modemAccessShown", "modemBarHidden", "cameraLat", "cameraLon", "cameraZoom")
+    private val APP_STATE = setOf("modemBatteryAsked", "modemAccessShown", "modemBarHidden", "modemBarHintShown", "cameraLat", "cameraLon", "cameraZoom")
 
     private val pretty = Json { prettyPrint = true }
 }

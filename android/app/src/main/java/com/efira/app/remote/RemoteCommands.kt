@@ -240,7 +240,7 @@ class RemoteCommands : BroadcastReceiver() {
                 notBusy()
                 choose(app, intent)
                 val server = tests.server()
-                tests.start()
+                tests.startOnce()
                 if (!tests.state.value.running) throw Refused("not_started")
                 ModemJournal.event(JOURNAL, "speed test on ${server.name}")
                 follow(app)
@@ -321,6 +321,7 @@ class RemoteCommands : BroadcastReceiver() {
 
             "history" -> {
                 val n = intent.getIntExtra("n", 10).coerceIn(0, 200)
+                tests.historyReady()
                 val speed = tests.history.value.take(n)
                 val runs = scripts.runs.value.take(n)
                 withContext(Dispatchers.Default) {

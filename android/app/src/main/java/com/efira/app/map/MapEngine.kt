@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.PointF
 import android.graphics.RectF
+import android.os.SystemClock
 import android.view.MotionEvent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -70,6 +71,12 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         gestureListeners.remove(listener)
     }
 
+    private fun gestureBegan() {
+        aimedUntil = 0L
+        untie()
+        for (listener in gestureListeners.toList()) listener()
+    }
+
     /** Called on every touch-down, before the map handles it. */
     private val touchListeners = LinkedHashSet<() -> Unit>()
 
@@ -110,26 +117,20 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
             // Overlays follow the drawn frame, not the camera, which runs ahead of it.
             view.addOnDidFinishRenderingFrameListener { _, _, _ -> frame() }
             ready.addOnMoveListener(object : MapLibreMap.OnMoveListener {
-                override fun onMoveBegin(detector: org.maplibre.android.gestures.MoveGestureDetector) {
-                    for (listener in gestureListeners.toList()) listener()
-                }
+                override fun onMoveBegin(detector: org.maplibre.android.gestures.MoveGestureDetector) = gestureBegan()
 
                 override fun onMove(detector: org.maplibre.android.gestures.MoveGestureDetector) = Unit
                 override fun onMoveEnd(detector: org.maplibre.android.gestures.MoveGestureDetector) = Unit
             })
             ready.addOnScaleListener(object : MapLibreMap.OnScaleListener {
-                override fun onScaleBegin(detector: org.maplibre.android.gestures.StandardScaleGestureDetector) {
-                    for (listener in gestureListeners.toList()) listener()
-                }
+                override fun onScaleBegin(detector: org.maplibre.android.gestures.StandardScaleGestureDetector) = gestureBegan()
 
                 override fun onScale(detector: org.maplibre.android.gestures.StandardScaleGestureDetector) = Unit
                 override fun onScaleEnd(detector: org.maplibre.android.gestures.StandardScaleGestureDetector) = Unit
             })
             // Tilting counts as moving the map too.
             ready.addOnShoveListener(object : MapLibreMap.OnShoveListener {
-                override fun onShoveBegin(detector: org.maplibre.android.gestures.ShoveGestureDetector) {
-                    for (listener in gestureListeners.toList()) listener()
-                }
+                override fun onShoveBegin(detector: org.maplibre.android.gestures.ShoveGestureDetector) = gestureBegan()
 
                 override fun onShove(detector: org.maplibre.android.gestures.ShoveGestureDetector) = Unit
                 override fun onShoveEnd(detector: org.maplibre.android.gestures.ShoveGestureDetector) = Unit
@@ -174,6 +175,9 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
     /** The style's [credits], kept while the next style loads. */
     var creditsLines by mutableStateOf<List<String>>(emptyList())
         private set
+
+    /** Px the map's panels move down in the app's own shots (ui/shot), for the credits line over them. */
+    var shotDrop: () -> Int = { 0 }
 
     var creditsRoom by mutableStateOf(CreditsRoom(left = false, bottom = 0, side = 0))
         private set
@@ -244,14 +248,95 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         return CameraSnapshot(target.latitude, target.longitude, position.zoom, position.bearing, at.x, at.y, density, position.tilt, view.height.toFloat(), position.fov)
     }
 
+    // animateCamera is MapLibre's flyTo, which zooms out midway on long moves. A move started during it would take
+    // that midway zoom as the current one, so moves restarted every frame drift out further each time. Every animated
+    // move records the zoom it ends at and until when (uptime ms); a move started before then builds on that zoom.
+    private var aimedZoom = 0.0
+    private var aimedUntil = 0L
+    private var aimedMs = 0
+    private var aimedFrom: CameraPosition? = null
+    private var aimedNorth = false
+
+    /** The zoom the running camera move ends at, else the current one. */
+    private fun heldZoom(current: MapLibreMap): Double =
+        if (SystemClock.uptimeMillis() < aimedUntil) aimedZoom else current.cameraPosition.zoom
+
+    /** Records [zoom], clamped to the map's limits, as the end of a move of [durationMs], [north] up; returns it clamped. */
+    private fun aim(current: MapLibreMap, zoom: Double, durationMs: Int, north: Boolean = false): Double {
+        aimedZoom = zoom.coerceIn(current.minZoomLevel, current.maxZoomLevel)
+        aimedUntil = SystemClock.uptimeMillis() + durationMs
+        aimedMs = durationMs
+        aimedFrom = current.cameraPosition
+        aimedNorth = north
+        return aimedZoom
+    }
+
+    /**
+     * Keeps the camera on a moving point at the zoom it is heading for: a pan (easeTo, the same ease-out curve as
+     * flyTo) while the point is near ([far]), a fly beyond.
+     */
+    fun follow(lat: Double, lon: Double, durationMs: Int, bearing: Double? = null) {
+        untie()
+        val current = map ?: return
+        val position = CameraPosition.Builder()
+            .target(LatLng(lat, lon))
+            .zoom(aim(current, heldZoom(current), durationMs))
+            .padding(leftPadding.toDouble(), topPadding.toDouble(), rightPadding.toDouble(), bottomPadding.toDouble())
+            .apply { if (bearing != null) bearing(bearing) }
+            .build()
+        val update = CameraUpdateFactory.newCameraPosition(position)
+        val from = current.cameraPosition.target ?: return
+        if (far(doubleArrayOf(from.latitude, from.longitude), doubleArrayOf(lat, lon))) current.animateCamera(update, durationMs)
+        else current.easeCamera(update, durationMs)
+    }
+
+    /** [a] and [b] are more than [FOLLOW_PAN_SCREENS] of the map's longer side apart: a pan would cross unloaded tiles. */
+    private fun far(a: DoubleArray, b: DoubleArray): Boolean = screenDistance(a, b) > FOLLOW_PAN_SCREENS * maxOf(view.width, view.height)
+
+    // The camera keeps the phone's dot centred in every frame of the dot's own move. Moved apart from the dot
+    // ([follow]), it starts a frame later, which shows on quick moves: the dot jerks off centre and back.
+    private var tied = false
+    /** A tied camera is finishing a zoom or a turn north ([aim]), which its own moves would cut short. */
+    private var finishing = false
+
+    /** Ties the camera to the phone's dot, until it is moved elsewhere or a gesture begins. */
+    fun tie() {
+        tied = true
+        startMarkers()
+    }
+
+    fun untie() {
+        tied = false
+        finishing = false
+    }
+
+    private fun centreOn(place: DoubleArray) {
+        val current = map ?: return
+        val position = CameraPosition.Builder()
+            .target(LatLng(place[0], place[1]))
+            .zoom(current.cameraPosition.zoom)
+            .padding(leftPadding.toDouble(), topPadding.toDouble(), rightPadding.toDouble(), bottomPadding.toDouble())
+        val left = aimedUntil - SystemClock.uptimeMillis()
+        val from = aimedFrom
+        if (from != null && (left > 0 || finishing)) {
+            finishing = left > 0
+            val done = if (finishing) moveEase.getInterpolation(1f - left.toFloat() / aimedMs).toDouble() else 1.0
+            position.zoom(from.zoom + (aimedZoom - from.zoom) * done)
+            if (aimedNorth) position.bearing((if (from.bearing > 180) from.bearing - 360 else from.bearing) * (1 - done)).tilt(from.tilt * (1 - done))
+        }
+        current.moveCamera(CameraUpdateFactory.newCameraPosition(position.build()))
+    }
+
     /** Moves the camera, timed like GL JS flyTo at [speed]; [animate] false jumps. */
     fun flyTo(
         lat: Double, lon: Double, zoom: Double? = null, minZoom: Double? = null, speed: Double = 1.2, animate: Boolean = true, durationMs: Int? = null,
         /** Degrees from north; null keeps the current one. */
         bearing: Double? = null,
     ) {
+        untie()
         val current = map ?: return
-        val nextZoom = zoom ?: minZoom?.let { maxOf(it, current.cameraPosition.zoom) } ?: current.cameraPosition.zoom
+        val held = heldZoom(current)
+        val nextZoom = zoom ?: minZoom?.let { maxOf(it, held) } ?: held
         val position = CameraPosition.Builder()
             .target(LatLng(lat, lon))
             .zoom(nextZoom)
@@ -259,10 +344,13 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
             .apply { if (bearing != null) bearing(bearing) }
             .build()
         if (!animate) {
+            aimedUntil = 0L
             current.moveCamera(CameraUpdateFactory.newCameraPosition(position))
             return
         }
-        current.animateCamera(CameraUpdateFactory.newCameraPosition(position), durationMs ?: flyDuration(lat, lon, nextZoom, speed))
+        val duration = durationMs ?: flyDuration(lat, lon, nextZoom, speed)
+        aim(current, nextZoom, duration)
+        current.animateCamera(CameraUpdateFactory.newCameraPosition(position), duration)
     }
 
     /** GL JS flyTo's duration in ms: the length of its zoom-out-and-in path (curve 1.42) over [speed]. */
@@ -288,6 +376,7 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
 
     /** Fits the camera to all [places] (lat, lon), within the part of the map the panels leave free. */
     fun fitTo(places: List<Pair<Double, Double>>, maxZoom: Double = 15.5) {
+        untie()
         val current = map ?: return
         if (places.isEmpty()) return
         val minLat = places.minOf { it.first }
@@ -303,20 +392,23 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         val fit = current.getCameraForLatLngBounds(bounds, intArrayOf(leftPadding + margin, topPadding + margin, rightPadding + margin, bottomPadding + margin)) ?: return
         val position = CameraPosition.Builder()
             .target(fit.target)
-            .zoom(minOf(fit.zoom, maxZoom))
+            .zoom(aim(current, minOf(fit.zoom, maxZoom), 650))
             .padding(leftPadding.toDouble(), topPadding.toDouble(), rightPadding.toDouble(), bottomPadding.toDouble())
             .build()
         current.animateCamera(CameraUpdateFactory.newCameraPosition(position), 650)
     }
 
+    /** From the zoom a running move ends at, so quick taps add up. */
     fun zoomBy(delta: Double) {
-        map?.animateCamera(CameraUpdateFactory.zoomBy(delta), 300)
+        val current = map ?: return
+        current.animateCamera(CameraUpdateFactory.zoomTo(aim(current, heldZoom(current) + delta, 300)), 300)
     }
 
     /** Also resets the tilt. */
     fun resetNorth() {
         val current = map ?: return
-        current.animateCamera(CameraUpdateFactory.newCameraPosition(CameraPosition.Builder(current.cameraPosition).bearing(0.0).tilt(0.0).build()), 300)
+        val zoom = aim(current, heldZoom(current), 300, north = true)
+        current.animateCamera(CameraUpdateFactory.newCameraPosition(CameraPosition.Builder(current.cameraPosition).zoom(zoom).bearing(0.0).tilt(0.0).build()), 300)
     }
 
     /**
@@ -336,20 +428,27 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
     private var me: DoubleArray? = null
     private var meFrom: DoubleArray? = null
     private var meMoveStart = 0L
+    private var meMoveNs = 0L
     private var markersRunning = false
 
-    /** Sets the phone's dot (null: none); a new fix glides over 800 ms, ease-out cubic. */
-    fun setMyLocation(lat: Double?, lon: Double?) {
+    /** easeTo's curve, so the dot and the camera that [follow]s it move together. */
+    private val moveEase = android.view.animation.PathInterpolator(0f, 0f, 0.25f, 1f)
+
+    /** Sets the phone's dot (null: none); a new fix glides over [durationMs]. */
+    fun setMyLocation(lat: Double?, lon: Double?, durationMs: Int = MOVE_MS) {
         val next = if (lat != null && lon != null) doubleArrayOf(lat, lon) else null
         val target = me
         // The modem repeats the same fix with every reading.
         if (next != null && target != null && next[0] == target[0] && next[1] == target[1]) return
         val from = currentMe()
-        // Tiny steps (a still phone's jitter) and off-screen ones jump: each glide frame redraws the whole map.
-        val glide = from != null && next != null && (onScreen(from) || onScreen(next)) && screenDistance(from, next) >= MIN_GLIDE_DP * density
+        // Tiny steps (a still phone's jitter) and off-screen ones jump: each glide frame redraws the whole map. So do
+        // far ones with the camera tied to the dot.
+        val glide = from != null && next != null && (onScreen(from) || onScreen(next)) &&
+            screenDistance(from, next) >= MIN_GLIDE_DP * density && !(tied && far(from, next))
         meFrom = if (glide) from else null
         me = next
         meMoveStart = System.nanoTime()
+        meMoveNs = durationMs * 1_000_000L
         startMarkers()
     }
 
@@ -363,8 +462,7 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
     private fun currentMe(): DoubleArray? {
         val to = me ?: return null
         val from = meFrom ?: return to
-        val t = ((System.nanoTime() - meMoveStart) / 800_000_000.0).coerceIn(0.0, 1.0)
-        val eased = 1 - (1 - t) * (1 - t) * (1 - t)
+        val eased = moveEase.getInterpolation(((System.nanoTime() - meMoveStart).toFloat() / meMoveNs).coerceIn(0f, 1f))
         return doubleArrayOf(from[0] + (to[0] - from[0]) * eased, from[1] + (to[1] - from[1]) * eased)
     }
 
@@ -384,9 +482,11 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
     /** Moves the dot each frame while it glides; idle otherwise. */
     private val markersFrame = object : android.view.Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
-            val gliding = meFrom != null && System.nanoTime() - meMoveStart < MOVE_NS
+            val gliding = meFrom != null && System.nanoTime() - meMoveStart < meMoveNs
             // In the background nothing animates: the dot jumps to its fix.
-            val places = listOfNotNull(if (background) me else currentMe())
+            val place = if (background) me else currentMe()
+            if (tied && place != null) centreOn(place)
+            val places = listOfNotNull(place)
             style?.let { loaded ->
                 val json = places.joinToString(",", prefix = """{"type":"FeatureCollection","features":[""", postfix = "]}") {
                     """{"type":"Feature","geometry":{"type":"Point","coordinates":[${it[1]},${it[0]}]},"properties":{}}"""
@@ -396,7 +496,7 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
                     markersJson = json
                 }
             }
-            if (gliding && !background && !covered) {
+            if ((gliding || finishing) && !background && !covered) {
                 android.view.Choreographer.getInstance().postFrameCallback(this)
             } else {
                 markersRunning = false
@@ -420,7 +520,9 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
 
     private fun addMarkers(style: Style) {
         markersJson = null
-        style.addSource(GeoJsonSource(SOURCE_MARKERS, EMPTY))
+        // Synchronous: updated on a worker, the dot comes frames after a camera that jumped with it, so off centre or
+        // off screen while moves follow each other.
+        style.addSource(GeoJsonSource(SOURCE_MARKERS, EMPTY, org.maplibre.android.style.sources.GeoJsonOptions().withSynchronousUpdate(true)))
         style.addLayer(
             CircleLayer(LAYER_MARKER_DOT, SOURCE_MARKERS).withProperties(
                 PropertyFactory.circleColor(MyPlaceColor.toArgb()),
@@ -864,6 +966,46 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         return if (best < 0) null else best to bestAway
     }
 
+    // ───────────────────────────── Log marks ─────────────────────────────
+
+    private val markFlag by lazy { MarkFlagImage(context) }
+    private var markFlagsJson = EMPTY
+    private var markFlagColor: Int? = null
+
+    /** A mark's flag tapped, with the mark's moment. */
+    var onMarkFlagClick: ((at: Long) -> Unit)? = null
+
+    /** Flags of a log's marks: `t` the mark's moment, `a` opacity, `s` size. EMPTY clears them. */
+    fun setMarkFlags(geoJson: String) {
+        if (geoJson == markFlagsJson) return
+        markFlagsJson = geoJson
+        (style?.getSource(SOURCE_MARK_FLAGS) as? GeoJsonSource)?.setGeoJson(geoJson)
+    }
+
+    /** The flags' colour, ARGB; they are drawn once it is set. */
+    fun setMarkFlagColor(color: Int) {
+        if (color == markFlagColor) return
+        markFlagColor = color
+        style?.addImage(IMAGE_MARK_FLAG, markFlag.bitmap(color))
+    }
+
+    /** Over the track and its labels at every zoom, without pushing labels aside. */
+    private fun addMarkFlags(style: Style) {
+        markFlagColor?.let { style.addImage(IMAGE_MARK_FLAG, markFlag.bitmap(it)) }
+        style.addSource(GeoJsonSource(SOURCE_MARK_FLAGS, markFlagsJson))
+        style.addLayer(
+            SymbolLayer(LAYER_MARK_FLAGS, SOURCE_MARK_FLAGS).withProperties(
+                PropertyFactory.iconImage(IMAGE_MARK_FLAG),
+                PropertyFactory.iconAnchor(Property.ICON_ANCHOR_TOP_LEFT),
+                PropertyFactory.iconOffset(markFlag.offset),
+                PropertyFactory.iconSize(Expression.get("s")),
+                PropertyFactory.iconOpacity(Expression.get("a")),
+                PropertyFactory.iconAllowOverlap(true),
+                PropertyFactory.iconIgnorePlacement(true),
+            ),
+        )
+    }
+
     // ───────────────────────────── Lines to sites ─────────────────────────────
 
     private var modemLinksJson = EMPTY
@@ -922,12 +1064,13 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         }
     }
 
-    /** Layers bottom up: the track (glow, handovers), lines to sites, file sites, track labels, the phone's dot. */
+    /** Layers bottom up: the track (glow, handovers), lines to sites, file sites, track labels, marks, the phone's dot. */
     private fun addLayers(style: Style) {
         addModemTrack(style)
         addModemLinks(style)
         addFileSites(style)
         TrackLabelLayers.add(style, modemLabelsJson, modemCellLabelsJson, dark, density, modemLabelParts, modemUntil, modemTrackOpacity, modemLabelFade)
+        addMarkFlags(style)
         addMarkers(style)
     }
 
@@ -940,6 +1083,19 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
             val point = feature?.geometry() as? org.maplibre.geojson.Point ?: return Float.MAX_VALUE
             val at = current.projection.toScreenLocation(LatLng(point.latitude(), point.longitude()))
             return (at.x - screen.x) * (at.x - screen.x) + (at.y - screen.y) * (at.y - screen.y)
+        }
+        // A flag over the track wins; one fading out takes no taps.
+        val onMark = onMarkFlagClick
+        if (onMark != null) {
+            val near = MARK_FLAG_REACH * view.resources.displayMetrics.density
+            val flag = current.queryRenderedFeatures(RectF(screen.x - near, screen.y - near, screen.x + near, screen.y + near), LAYER_MARK_FLAGS)
+                .filter { (it.getNumberProperty("a")?.toFloat() ?: 0f) >= 0.5f }
+                .minByOrNull { away(it) }
+            val at = flag?.getNumberProperty("t")?.toLong()
+            if (at != null) {
+                onMark(at)
+                return true
+            }
         }
         val file = current.queryRenderedFeatures(box, LAYER_FILE_SITES).minByOrNull { away(it) }
         // A track dot nearer than any file site wins.
@@ -1042,9 +1198,13 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         }
         private const val SOURCE_MARKERS = "place-markers"
         private const val LAYER_MARKER_DOT = "place-markers-dot"
-        /** The dot's glide to a new fix (setMyLocation), and the smallest on-screen step (dp) that glides. */
-        private const val MOVE_NS = 800_000_000L
+        /** The dot's move to a new fix (setMyLocation) and the camera's after it (follow), ms; the quick one is for a picked moment. */
+        const val MOVE_MS = 600
+        const val QUICK_MOVE_MS = 120
+        /** The smallest on-screen step (dp) the dot glides over. */
         private const val MIN_GLIDE_DP = 3f
+        /** See [far]. */
+        private const val FOLLOW_PAN_SCREENS = 2f
         private const val SOURCE_MODEM_LINKS = "modem-links"
         private const val LAYER_MODEM_EDGE = "modem-links-edge"
         private const val LAYER_MODEM_HELD = "modem-links-held"
@@ -1074,6 +1234,11 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         private const val LAYER_MODEM_MARKS2 = "modem-track-2-handover-dots"
         private const val SOURCE_CAR_MARKS = "car-marks"
         private const val LAYER_CAR_MARKS = "car-marks-dots"
+        private const val SOURCE_MARK_FLAGS = "mark-flags"
+        private const val LAYER_MARK_FLAGS = "mark-flags-icons"
+        private const val IMAGE_MARK_FLAG = "mark-flag"
+        /** Tap reach around a mark's flag, dp. */
+        private const val MARK_FLAG_REACH = 6f
 
         /** A moment later than any real one. */
         private const val NO_END = 1L shl 52

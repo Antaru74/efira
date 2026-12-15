@@ -763,6 +763,10 @@ class Scripts(
     private class Run(val script: Script, val moved: AtomicLong) {
         @Volatile var round = 1
         val counts = ConcurrentHashMap<String, AtomicInteger>()
+
+        /** Failed steps so far, and the last of them. */
+        val failures = AtomicInteger()
+        @Volatile var failed: Pair<ScriptStep, List<Int>>? = null
     }
 
     fun start(id: String) {
@@ -799,7 +803,13 @@ class Scripts(
                         run.round = round
                         run.counts.clear()
                         _state.update { it.copy(round = round) }
+                        val began = System.nanoTime()
+                        val failures = run.failures.get()
                         runLevel(run, script.steps, emptyList())
+                        val failed = run.failed
+                        if (failed != null && run.failures.get() > failures && (script.repeat == 0 || round < script.repeat)) {
+                            holdRetry(failed.first, failed.second, 1, began)
+                        }
                         round++
                     }
                     counting.cancel()
@@ -834,12 +844,15 @@ class Scripts(
     private suspend fun runNode(run: Run, step: ScriptStep, path: List<Int>) {
         if (step.kind != StepKind.GROUP) return runStep(run, step, path)
         for (time in 1..step.repeat) {
+            val began = System.nanoTime()
+            val failures = run.failures.get()
             if (step.parallel) {
                 coroutineScope { step.steps.forEachIndexed { i, inner -> launch { runNode(run, inner, path + i) } } }
             } else {
                 runLevel(run, step.steps, path)
             }
             pauseAfter(step, path, time)
+            if (run.failures.get() > failures && time < step.repeat) holdRetry(step, path, time, began)
         }
     }
 
@@ -851,6 +864,7 @@ class Scripts(
             val target = targetOf(step)
             val active = ActiveStep(path, step.kind, repeat, step.repeat, target, seconds = countdownOf(step))
             _state.update { it.copy(active = (it.active.filterNot { a -> a.key == key } + active).sortedWith(PATH_ORDER)) }
+            val began = System.nanoTime()
             val started = System.currentTimeMillis()
             val result = try {
                 execute(run, key, step).copy(path = path, round = run.round, repeat = count, startedAt = started, durationMs = System.currentTimeMillis() - started)
@@ -865,18 +879,37 @@ class Scripts(
             }
             _state.update { it.copy(results = (it.results + result).takeLast(MAX_RESULTS), active = it.active.filterNot { a -> a.key == key }) }
             ModemJournal.add("Script «${run.script.name}» ${run.round}.$key ${step.kind.key}${target?.let { " $it" }.orEmpty()}: ${summary(result)}")
+            if (result.error != null) {
+                run.failed = step to path
+                run.failures.incrementAndGet()
+            }
             pauseAfter(step, path, repeat)
+            if (result.error != null && repeat < step.repeat) holdRetry(step, path, repeat, began)
         }
     }
 
-    /** The step's pause after each repetition, held as an active step that counts down. */
+    /** The step's pause after each repetition. */
     private suspend fun pauseAfter(step: ScriptStep, path: List<Int>, repeat: Int) {
-        if (step.pause <= 0) return
+        if (step.pause > 0) hold(step, path, repeat, step.pause * 1000L)
+    }
+
+    /**
+     * Before a repetition after one that failed: it starts no sooner than [SpeedSeries.RETRY_SECONDS] after that one
+     * [began] (nanoTime). A step without a network fails at once, and a loop of such failures would push the script's
+     * earlier results out of the [MAX_RESULTS] kept.
+     */
+    private suspend fun holdRetry(step: ScriptStep, path: List<Int>, repeat: Int, began: Long) {
+        val left = SpeedSeries.RETRY_SECONDS * 1000L - (System.nanoTime() - began) / 1_000_000
+        if (left > 0) hold(step, path, repeat, left)
+    }
+
+    /** Waits [ms], shown as an active step that counts down. */
+    private suspend fun hold(step: ScriptStep, path: List<Int>, repeat: Int, ms: Long) {
         val key = pathLabel(path)
-        val active = ActiveStep(path, step.kind, repeat, step.repeat, null, seconds = step.pause, waiting = true, progress = 0f)
+        val active = ActiveStep(path, step.kind, repeat, step.repeat, null, seconds = ((ms + 999) / 1000).toInt(), waiting = true, progress = 0f)
         _state.update { it.copy(active = (it.active.filterNot { a -> a.key == key } + active).sortedWith(PATH_ORDER)) }
         try {
-            countdown(key, step.pause * 1000L)
+            countdown(key, ms)
         } finally {
             _state.update { it.copy(active = it.active.filterNot { a -> a.key == key }) }
         }

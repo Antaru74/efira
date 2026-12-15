@@ -18,6 +18,9 @@
     <string name="modem_map_served_title">Stations and cells</string>
     <string name="modem_map_served_none">The phone has not been on any cell yet</string>
     <string name="modem_map_served_times">×%1$d</string>
+    <string name="modem_map_export">Export the track as CSV</string>
+    <string name="modem_map_export_share">Share the track</string>
+    <string name="modem_map_export_failed">Couldn\'t write the track: %1$s</string>
     <plurals name="modem_map_handover_count">
         <item quantity="one">%d handover</item>
         <item quantity="other">%d handovers</item>

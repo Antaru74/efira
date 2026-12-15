@@ -409,7 +409,8 @@ internal class ScreenshotCover(private val activity: Activity) {
         }
         SurfaceControl.Transaction().use {
             skip!!.invoke(it, control, on)
-            if (on) it.addTransactionCommittedListener(activity.mainExecutor) { done() }
+            // The listener is API 33; on 31–32 its lambda class does not even load, so only the fallback below runs there.
+            if (on && Build.VERSION.SDK_INT >= 33) it.addTransactionCommittedListener(activity.mainExecutor) { done() }
             it.apply()
         }
         // Fallback if Android never reports the commit: 30 frames is well past it.

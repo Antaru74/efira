@@ -23,6 +23,12 @@ object LocalNetwork {
     /** Step error for an address Android closes to the app. */
     const val BLOCKED = "Android blocks the local network: allow Nearby devices in the app's permissions"
 
+    /** An address Android closes to the app ([BLOCKED]). */
+    class Blocked : IOException(BLOCKED)
+
+    /** True if [e] or one of its causes is [Blocked]. */
+    fun blocked(e: Throwable): Boolean = generateSequence(e) { it.cause }.any { it is Blocked }
+
     /** True if the app may reach local addresses: always before Android 17. */
     fun allowed(context: Context): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.CINNAMON_BUN ||
@@ -32,7 +38,7 @@ object LocalNetwork {
     fun open(context: Context, network: Network?, addresses: List<InetAddress>): List<InetAddress> {
         if (addresses.isEmpty() || allowed(context)) return addresses
         val own = prefixes(context, network)
-        return addresses.filterNot { closed(own, it) }.ifEmpty { throw IOException(BLOCKED) }
+        return addresses.filterNot { closed(own, it) }.ifEmpty { throw Blocked() }
     }
 
     /** Throws [BLOCKED] if [host] is a literal address Android closes to the app on [network]. */

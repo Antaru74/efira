@@ -39,6 +39,7 @@ import com.efira.app.modem.asn1.CapabilityExchange
 import com.efira.app.modem.qc.CaCombo
 import com.efira.app.modem.qc.CaComboSet
 import com.efira.app.modem.qc.L3Message
+import com.efira.app.modem.sec.ModemLteCa
 import com.efira.app.modem.sec.ShannonCombos
 import com.efira.app.modem.sec.ShannonVariant
 import com.efira.app.ui.components.AppIcon
@@ -79,18 +80,28 @@ internal fun lastSentCapability(messages: List<L3Message>, decode: (L3Message) -
  * An Exynos 5300's EN-DC and NR CA for this phone: the carrier file's combinations of its hardware variant ([bit]), with
  * LTE CA from the answer that confirmed the variant ([sent]).
  */
-internal class VariantCombos(val series: ShannonCombos.Series, val bit: Int, val endc: List<CaCombo>, val nrca: List<CaCombo>, val sent: SentCapability) {
+internal class VariantCombos(
+    val series: ShannonCombos.Series,
+    val bit: Int,
+    val endc: List<CaCombo>,
+    val nrca: List<CaCombo>,
+    val sent: SentCapability,
+    /** LTE CA the modem keeps in NV ([ModemLteCa]); else the answer's. */
+    val modemLte: ModemLteCa? = null,
+) {
+    val lte: List<CaCombo>? get() = modemLte?.combos ?: sent.overview.lte
+
     /** The lists as shown, for sharing. */
-    val set: CaComboSet get() = CaComboSet(sent.overview.lte, endc, nrca, null, null, emptySet(), sent.message.at, emptyList(), files = listOf(series.name))
+    val set: CaComboSet get() = CaComboSet(lte, endc, nrca, null, null, emptySet(), sent.message.at, emptyList(), files = listOf(series.name) + modemLte?.files?.map { it.first }.orEmpty())
 }
 
 /** [series]'s lists for this phone when its model has a known bit ([ShannonVariant.BIT]) that [sent] confirms; null else. */
-internal fun variantCombos(series: ShannonCombos.Series, sent: SentCapability): VariantCombos? {
+internal fun variantCombos(series: ShannonCombos.Series, sent: SentCapability, modemLte: ModemLteCa? = null): VariantCombos? {
     val bit = series.sku?.let { ShannonVariant.BIT[it.uppercase(Locale.ROOT)] } ?: return null
     val overview = sent.overview
     if (!ShannonVariant.confirms(series.log, bit, overview.endc.orEmpty(), overview.nrca.orEmpty(), overview.requestedLte, overview.requestedNr)) return null
     val (endc, nrca) = series.file.variant(bit)
-    return VariantCombos(series, bit, endc, nrca, sent)
+    return VariantCombos(series, bit, endc, nrca, sent, modemLte)
 }
 
 /** RAT containers that hold combinations. */
@@ -103,8 +114,9 @@ private const val TRIES = 12
  * the combinations of the newest UE Capability Information the SIM in [slot] sent in the live session
  * ([lastSentCapability]), under a note that they are only what the network asked about. With the series' files read
  * ([files]) and the answer confirming the phone's variant, EN-DC and NR CA come from the file instead
- * ([variantCombos]). Looked for again every [LOOK_MS] while shown, so an answer sent meanwhile (after airplane mode)
- * takes the place of the lists. [onSent] and [onVariant] get what is shown, for sharing; [onShown] the list as filtered.
+ * ([variantCombos]). LTE CA comes from the modem's own NV list where it was read ([modemLte]): shown at once, before
+ * any answer. Looked for again every [LOOK_MS] while shown, so an answer sent meanwhile (after airplane mode) takes the
+ * place of the lists. [onSent] and [onVariant] get what is shown, for sharing; [onShown] the list as filtered.
  */
 @Composable
 internal fun ColumnScope.SentCombos(
@@ -112,6 +124,7 @@ internal fun ColumnScope.SentCombos(
     slot: Int?,
     series: Boolean,
     files: ShannonCombos.Series?,
+    modemLte: ModemLteCa?,
     onSent: (SentCapability?) -> Unit,
     onVariant: (VariantCombos?) -> Unit,
     onShown: (ComboShown) -> Unit,
@@ -121,7 +134,7 @@ internal fun ColumnScope.SentCombos(
     var looked by remember(slot) { mutableStateOf(false) }
     val report by rememberUpdatedState(onSent)
     val reportVariant by rememberUpdatedState(onVariant)
-    LaunchedEffect(slot, files) {
+    LaunchedEffect(slot, files, modemLte) {
         var newest: L3Message? = null
         while (true) {
             val list = slot?.let { modem.session.value?.messagesUpTo(it) }.orEmpty()
@@ -129,7 +142,7 @@ internal fun ColumnScope.SentCombos(
             if (last !== newest) {
                 newest = last
                 val found = if (last == null) null else withContext(Dispatchers.Default) { lastSentCapability(list, modem.decoder::decode) }
-                variant = if (found == null || files == null) null else withContext(Dispatchers.Default) { variantCombos(files, found) }
+                variant = if (found == null || files == null) null else withContext(Dispatchers.Default) { variantCombos(files, found, modemLte) }
                 sent = found
             }
             looked = true
@@ -139,13 +152,15 @@ internal fun ColumnScope.SentCombos(
     LaunchedEffect(sent) { report(sent) }
     LaunchedEffect(variant) { reportVariant(variant) }
     AnimatedContent(
-        sent to variant, Modifier.fillMaxSize(),
+        Triple(sent, variant, modemLte), Modifier.fillMaxSize(),
         transitionSpec = { fadeIn(tween(220, delayMillis = 40)) togetherWith fadeOut(tween(150)) },
-        contentKey = { (shown, mine) -> shown?.message to mine?.bit },
+        contentKey = { (shown, mine, own) -> Triple(shown?.message, mine?.bit, own != null) },
         label = "sentCombos",
-    ) { (shown, mine) ->
+    ) { (shown, mine, own) ->
         if (mine != null) {
             Column(Modifier.fillMaxSize()) { VariantLists(mine, (slot ?: 0) + 1, onShown) }
+        } else if (shown == null && own != null) {
+            Column(Modifier.fillMaxSize()) { ModemLteLists(own, (slot ?: 0) + 1, onShown) }
         } else if (shown == null) {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = LocalCapsBottom.current)) {
                 Spacer(Modifier.height(8.dp))
@@ -154,24 +169,45 @@ internal fun ColumnScope.SentCombos(
                 }
             }
         } else {
-            Column(Modifier.fillMaxSize()) { SentLists(shown, (slot ?: 0) + 1, series, onShown) }
+            Column(Modifier.fillMaxSize()) { SentLists(shown, (slot ?: 0) + 1, series, own, onShown) }
         }
     }
 }
 
 @Composable
-private fun ColumnScope.SentLists(sent: SentCapability, sim: Int, series: Boolean, onShown: (ComboShown) -> Unit) {
+private fun ColumnScope.SentLists(sent: SentCapability, sim: Int, series: Boolean, own: ModemLteCa?, onShown: (ComboShown) -> Unit) {
     val context = LocalContext.current
     val lines = remember(sent) { overviewLines(context, sent.overview, sent.message.at) }
     val fold = rememberComboFold()
     Column(Modifier.fillMaxWidth().folding(fold)) {
         val at = remember(sent) { SimpleDateFormat("dd.MM HH:mm", Locale.US).format(Date(sent.message.at)) }
-        SentNote(stringResource(if (series) R.string.modem_caps_sent_note_series else R.string.modem_caps_sent_note, sim, at))
-        for ((title, value) in lines) CapsLine(title, value)
+        if (own != null) {
+            SentNote(stringResource(R.string.modem_caps_modem_lte_sent_note, own.combos.size, own.carrier, sim, at) + uncheckedNote(own))
+        } else {
+            SentNote(stringResource(if (series) R.string.modem_caps_sent_note_series else R.string.modem_caps_sent_note, sim, at))
+        }
+        // The counts are the answer's, not the modem's own list's shown below.
+        val counts = stringResource(R.string.modem_caps_combos)
+        for ((title, value) in lines) if (own == null || title != counts) CapsLine(title, value)
     }
     // LTE CA first where there is one, as with the files.
-    ComboTabs(sent.overview.lte, sent.overview.endc, sent.overview.nrca, fold = fold, onShown = onShown)
+    ComboTabs(own?.combos ?: sent.overview.lte, sent.overview.endc, sent.overview.nrca, fold = fold, onShown = onShown)
 }
+
+/** The modem's own LTE CA list before any UE Capability Information: EN-DC and NR CA wait for one. */
+@Composable
+private fun ColumnScope.ModemLteLists(own: ModemLteCa, sim: Int, onShown: (ComboShown) -> Unit) {
+    val fold = rememberComboFold()
+    Column(Modifier.fillMaxWidth().folding(fold)) {
+        Spacer(Modifier.height(8.dp))
+        CardNote(stringResource(R.string.modem_caps_modem_lte_note, own.combos.size, own.carrier, sim) + uncheckedNote(own))
+    }
+    ComboTabs(own.combos, null, null, fold = fold, onShown = onShown)
+}
+
+/** Where the modem did not confirm which LTE set it holds: says the last one loaded is shown. */
+@Composable
+private fun uncheckedNote(own: ModemLteCa): String = if (own.checked) "" else " " + stringResource(R.string.modem_caps_modem_lte_unchecked)
 
 @Composable
 private fun ColumnScope.VariantLists(mine: VariantCombos, sim: Int, onShown: (ComboShown) -> Unit) {
@@ -184,9 +220,14 @@ private fun ColumnScope.VariantLists(mine: VariantCombos, sim: Int, onShown: (Co
             mine.series.name.removeSuffix(".binarypb") + asked,
             style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp),
         )
-        SentNote(stringResource(R.string.modem_caps_variant_note, mine.series.sku.orEmpty(), sim, format.format(Date(mine.sent.message.at))))
+        val own = mine.modemLte
+        val at = format.format(Date(mine.sent.message.at))
+        SentNote(
+            if (own == null) stringResource(R.string.modem_caps_variant_note, mine.series.sku.orEmpty(), sim, at)
+            else stringResource(R.string.modem_caps_variant_note_modem_lte, mine.series.sku.orEmpty(), sim, at, own.combos.size, own.carrier) + uncheckedNote(own),
+        )
     }
-    ComboTabs(mine.sent.overview.lte, mine.endc, mine.nrca, fold = fold, onShown = onShown)
+    ComboTabs(mine.lte, mine.endc, mine.nrca, fold = fold, onShown = onShown)
 }
 
 /** The amber note over the lists: where they come from, and that they are not the modem's whole list. */

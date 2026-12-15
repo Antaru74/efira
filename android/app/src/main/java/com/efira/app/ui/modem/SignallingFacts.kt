@@ -26,6 +26,8 @@ import com.efira.app.modem.asn1.FactTone
 import com.efira.app.modem.asn1.MessageFact
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
+import com.efira.app.ui.settings.hideId
+import com.efira.app.ui.settings.hideIdsIn
 
 /** A fact's localized text, such as "Handover → B7 · PCI 245". */
 internal fun factText(context: Context, fact: MessageFact): String {
@@ -44,6 +46,16 @@ private fun localUnits(context: Context, arg: String): String = UNIT.replace(arg
 }
 
 private val UNIT = Regex("(\\d+(?:\\.\\d+)?) (MHz|Mbps|Kbps)")
+
+// HideId
+/** [factText] as pages write it: cells' identities hidden ([hideIdsIn]), the other party of a call or SMS hidden whole. */
+internal fun factTextHidingIds(context: Context, fact: MessageFact): String {
+    val shown = if (fact.kind in PARTY) MessageFact(fact.kind, *fact.args.map { hideId(it) }.toTypedArray()) else fact
+    return hideIdsIn(factText(context, shown))
+}
+
+/** Facts whose argument is a phone number or an SMS sender's name. */
+private val PARTY = setOf(FactKind.CALL_OUT, FactKind.CALL_IN, FactKind.SMS_TO, FactKind.SMS_FROM)
 
 /** Plain information is blue, not grey: grey is easy to skip when scanning the list. */
 @Composable

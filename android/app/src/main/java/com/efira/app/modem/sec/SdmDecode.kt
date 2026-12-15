@@ -178,6 +178,8 @@ object SdmDecode {
     /** A call's RTP per second (no SIM): received, sent. */
     private const val RTP_DOWN = 3
     private const val RTP_UP = 4
+    /** RTP's fixed header, bytes (RFC 3550 5.1). */
+    private const val RTP_HEADER = 12
     /** LTE downlink transport blocks by modulation, per carrier, per second. */
     private const val LTE_MODS = 5
     /** LTE 0x75: the modem's own count of a call's received RTP (helper v24+). */
@@ -631,14 +633,24 @@ object SdmDecode {
 
     // ── VoLTE RTP and LTE downlink modulation (helper sums) ───────────────
 
-    /** The helper's per-direction RTP sum (layout as in efira-sdmd.c): span, packets, bytes, lost, SSRC, last
-     *  payload size and type, jitter (µs), clock (Hz), packets and lost since the stream began. */
+    /**
+     * The helper's per-direction RTP sum (layout as in efira-sdmd.c): span, packets, bytes, lost, SSRC, last packet's
+     * size and payload type, jitter (µs), clock (Hz), packets and lost since the stream began, last speech packet's size
+     * (v40, 0 before), and the voice bearer's last counted window (v41): PDUs, PDCP bytes, the RTP packets' bytes. The modem's sizes are whole RTP packets: silence descriptors of AMR-WB come as 19 bytes, 7 of
+     * payload. Its fixed header is taken off each, CSRCs and extensions not counted (the first byte is not kept).
+     */
     private fun rtp(p: Bytes): com.efira.app.modem.RtpStream? {
         if (p.size < 4) return null
+        val packets = p.u32(4)
+        val last = p.u32(20)
+        val pdus = p.u32(48)
         return com.efira.app.modem.RtpStream(
-            spanMs = p.u32(0), packets = p.u32(4), bytes = p.u32(8), lost = p.u32(12), ssrc = p.u32(16).toLong() and 0xFFFFFFFFL,
-            payloadBytes = p.u32(20), payloadType = p.u32(24), jitterMs = p.u32(28) / 1000.0, clockHz = p.u32(32),
-            total = p.u32(36).toLong() and 0xFFFFFFFFL, totalLost = p.u32(40).toLong() and 0xFFFFFFFFL,
+            spanMs = p.u32(0), packets = packets, bytes = maxOf(0, p.u32(8) - RTP_HEADER * packets), lost = p.u32(12),
+            ssrc = p.u32(16).toLong() and 0xFFFFFFFFL, payloadBytes = maxOf(0, last - RTP_HEADER), payloadType = p.u32(24),
+            jitterMs = p.u32(28) / 1000.0, clockHz = p.u32(32), total = p.u32(36).toLong() and 0xFFFFFFFFL,
+            totalLost = p.u32(40).toLong() and 0xFFFFFFFFL,
+            speechBytes = (p.u32(44).takeIf { it > 0 } ?: last).let { it - RTP_HEADER }.takeIf { it > 0 },
+            headerBytes = if (pdus > 0) (p.u32(52) - p.u32(56)).toDouble() / pdus + RTP_HEADER else null,
         )
     }
 

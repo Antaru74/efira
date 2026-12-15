@@ -60,7 +60,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "39"
+#define VERSION "42"
 #define DM_PORT "/dev/umts_dm0"
 #define DMD_SERVICE "DM-daemon"
 #define IDLE_MS 20000
@@ -397,18 +397,34 @@ static void common_parts(Frag *frag, int radio, const uint8_t *p, int n) {
 
 /*
  * LTE 0x70 (sent) and 0x71 (received) report every RTP packet of a call, 50 a second each way, without a SIM (radio
- * 0): payload size (u16), two bytes, the RTP header's first byte, marker and payload type, sequence number (u16),
- * timestamp and SSRC (u32, all little-endian). Summed here into one item per direction per second (group 0x83: 3
- * received, 4 sent). Packet time is the SDM header's (1/32768 s); from it and the RTP timestamps the RFC 3550
- * interarrival jitter is kept, at the clock rate the stream's own 20 ms steps reveal.
+ * 0): size (u16, the whole RTP packet, header included), two bytes, the RTP header's first byte, marker and payload
+ * type, sequence number (u16), timestamp and SSRC (u32, all little-endian). Summed here into one item per direction per
+ * second (group 0x83: 3 received, 4 sent). Packet time is the SDM header's (1/32768 s); from it and the RTP timestamps
+ * the RFC 3550 interarrival jitter is kept, at the clock rate the stream's own 20 ms steps reveal.
+ *
+ * The records carry no payload bytes, so the codec rate can only come from the size. A speech packet is one that
+ * follows the one before by one frame (20 ms of timestamp) with the same size: silence descriptors come three or more
+ * frames apart. Its size is kept through silence until the stream or its payload type changes.
+ *
+ * What the voice bearer adds to each packet (the PDCP header and the IP, UDP and RTP headers, compressed if RoHC is on)
+ * comes from LTE 0x4C, the PDCP bytes per bearer over a window that ends at the record (voice_record). The window's RTP
+ * packets are picked by the modem's clock. Sent, a window counts only where the bearer carried exactly as many PDUs, so
+ * no RTCP; received, the bearer also carries RoHC feedback every second, told apart by size (voice_down).
  */
+#define RTP_MARKS 128                /* over two seconds at 50 packets a second */
 typedef struct {
     int seen, quiet;             /* had packets; windows without any since (reported for a few, then dropped) */
     uint32_t ssrc, last_ts, last_tick, clock, size, pt;
+    uint32_t speech;             /* last speech packet's size (see above); 0: none yet */
     uint16_t last_seq;
     int have_last;
     double jitter_us;
     uint32_t packets, bytes, lost, total, total_lost;
+    struct { uint32_t tick, size; } marks[RTP_MARKS];
+    uint32_t marked;                              /* packets put into marks since the stream began */
+    uint32_t voice_pdus, voice_bytes, voice_rtp;  /* last window counted: PDUs, PDCP bytes, RTP packets' bytes; 0: none */
+    uint32_t voice_guess;                         /* received: size << 8 | header bytes of the window before; 0: none */
+    int64_t voice_at;                             /* when the voice bearer last carried anything, ms */
 } Rtp;
 static Rtp rtp[2];
 
@@ -420,7 +436,8 @@ static void rtp_record(int sent, const uint8_t *p, const uint8_t *b, int len) {
     uint32_t ts = b[8] | (b[9] << 8) | (b[10] << 16) | ((uint32_t)b[11] << 24);
     uint32_t ssrc = b[12] | (b[13] << 8) | (b[14] << 16) | ((uint32_t)b[15] << 24);
     if (!r->have_last || ssrc != r->ssrc) {
-        r->have_last = 1; r->ssrc = ssrc; r->jitter_us = 0; r->clock = 16000; r->total = 0; r->total_lost = 0;
+        r->have_last = 1; r->ssrc = ssrc; r->jitter_us = 0; r->clock = 16000; r->total = 0; r->total_lost = 0; r->speech = 0;
+        r->marked = 0; r->voice_pdus = r->voice_bytes = r->voice_rtp = r->voice_guess = 0;
     } else {
         uint32_t steps = (seq - r->last_seq) & 0xffff;
         if (steps > 1 && steps < 3000) { r->lost += steps - 1; r->total_lost += steps - 1; }
@@ -428,15 +445,85 @@ static void rtp_record(int sent, const uint8_t *p, const uint8_t *b, int len) {
             uint32_t dtick = tick - r->last_tick, dts = ts - r->last_ts;
             /* A 20 ms frame (655 ticks) gives the clock: 160 per frame at 8 kHz, 320 at 16 kHz, … */
             if (steps == 1 && dtick > 600 && dtick < 720 && (dts == 160 || dts == 320 || dts == 640 || dts == 960)) r->clock = dts * 50;
+            if (steps == 1 && dts * 50 == r->clock && size == r->size) r->speech = size;
             double d = dtick * 1e6 / 32768.0 - (double)dts * 1e6 / r->clock;
             if (d < 0) d = -d;
             if (d < 2e6) r->jitter_us += (d - r->jitter_us) / 16.0;
         }
     }
     r->last_seq = (uint16_t)seq; r->last_ts = ts; r->last_tick = tick;
+    if ((uint32_t)(b[5] & 0x7f) != r->pt) r->speech = 0;
     r->size = size; r->pt = b[5] & 0x7f;
     r->packets++; r->bytes += size; r->total++;
     r->seen = 1; r->quiet = 0;
+    r->marks[r->marked % RTP_MARKS].tick = tick; r->marks[r->marked % RTP_MARKS].size = size;
+    r->marked++;
+}
+
+/*
+ * LTE 0x4C (layout in the app's SdmDecode.pdcpBytes): windows up and down (ms), data bearer counts up and down (u8),
+ * two bytes, then 20 bytes a bearer, up then down: id, RLC mode (1 unacknowledged: voice), two bytes, PDUs, bytes, two
+ * words.
+ */
+#define VOICE_MIN_PACKETS 10
+#define VOICE_QUIET_PACKETS 4
+#define VOICE_GONE_MS 5000
+
+/*
+ * Header bytes per received packet in a window of [pdus] PDUs and [bytes], where the clock gives about [count] packets
+ * (they are reported a little after their PDUs) of [payload] bytes each; 0 if it does not add up. Up to three of the
+ * PDUs are RoHC feedback, 3 to 8 bytes each (6 seen, about two a second); what is left must divide evenly, so a window
+ * with RTCP or changing headers mostly fails.
+ */
+static uint32_t voice_down(uint32_t pdus, uint32_t bytes, uint32_t count, uint32_t payload) {
+    for (uint32_t extra = 0; extra <= 3 && extra + VOICE_MIN_PACKETS <= pdus; extra++) {
+        uint32_t n = pdus - extra;
+        if (n > count + 3 || count > n + 3 || bytes <= n * payload) continue;
+        uint32_t left = bytes - n * payload, rest = left % n;
+        if (left >= n && rest >= 3 * extra && rest <= 8 * extra) return left / n;
+    }
+    return 0;
+}
+
+static void voice_record(const uint8_t *b, int len) {
+    if (len < 12 || b[8] > 8 || b[9] > 8 || 12 + 20 * (b[8] + b[9]) > len) return;
+    for (int sent = 0; sent < 2; sent++) {
+        Rtp *r = &rtp[sent];
+        const uint8_t *w = b + (sent ? 0 : 4);
+        uint32_t ms = w[0] | (w[1] << 8) | (w[2] << 16) | ((uint32_t)w[3] << 24);
+        if (ms < 100 || ms > 2000) ms = 960;      /* an Exynos 5400 leaves it out */
+        uint32_t ticks = ms * 32768 / 1000, count = 0, sum = 0, first = 0;
+        int same = 1;
+        for (uint32_t i = 0; i < RTP_MARKS && i < r->marked; i++) {
+            if (packet_tick - r->marks[i].tick >= ticks) continue;
+            if (!count++) first = r->marks[i].size;
+            else if (r->marks[i].size != first) same = 0;
+            sum += r->marks[i].size;
+        }
+        const uint8_t *e = b + 12 + (sent ? 0 : 20 * b[8]);
+        for (int i = 0; i < b[sent ? 8 : 9]; i++, e += 20) {
+            if (e[1] != 1) continue;
+            uint32_t pdus = e[4] | (e[5] << 8) | (e[6] << 16) | ((uint32_t)e[7] << 24);
+            uint32_t bytes = e[8] | (e[9] << 8) | (e[10] << 16) | ((uint32_t)e[11] << 24);
+            if (pdus == 0) continue;
+            r->voice_at = mono_ms();
+            if (!sent) {
+                /* Two windows in a row must agree: one alone may add up by chance. */
+                int fits = same && count >= VOICE_MIN_PACKETS && first > 12;
+                uint32_t each = fits ? voice_down(pdus, bytes, count, first - 12) : 0;
+                uint32_t guess = each ? first << 8 | each : 0, before = r->voice_guess;
+                r->voice_guess = guess;
+                if (!guess || each > 0xff || guess != before) continue;
+                r->voice_pdus = count; r->voice_bytes = count * (first - 12 + each); r->voice_rtp = count * first;
+                continue;
+            }
+            if (pdus != count || count < VOICE_QUIET_PACKETS || bytes + 12 * count <= sum) continue;
+            /* A call starts with whole headers: through silence the count may only go down from there. */
+            if (count < VOICE_MIN_PACKETS && (!r->voice_pdus ||
+                (uint64_t)(bytes + 12 * count - sum) * r->voice_pdus >= (uint64_t)(r->voice_bytes + 12 * r->voice_pdus - r->voice_rtp) * count)) continue;
+            r->voice_pdus = pdus; r->voice_bytes = bytes; r->voice_rtp = sum;
+        }
+    }
 }
 
 /* ── LTE downlink modulation, a second at a time ─────────────────────── */
@@ -866,14 +953,19 @@ static void sched_turn(int64_t mono) {
         memset(c->sum, 0, sizeof c->sum);
     }
     /* RTP, each way: the span, packets, payload bytes, packets lost (sequence gaps), the SSRC, the last payload's size
-     * and type, the jitter (µs), the clock (Hz), packets and losses since the stream began. Reported while packets
-     * arrive and for three seconds after, so the app sees the call end. */
+     * and type, the jitter (µs), the clock (Hz), packets and losses since the stream began, (v40) the last speech
+     * packet's size and (v41) the voice bearer's last counted window: PDUs, PDCP bytes, the RTP packets' bytes (kept
+     * through silence). Sizes and bytes are whole RTP packets. Reported while packets arrive and for three seconds
+     * after, so the app sees the call end. */
     for (int sent = 0; sent < 2; sent++) {
         Rtp *r = &rtp[sent];
         if (!r->seen || r->quiet > 3) continue;
-        uint8_t out[4 * 11];
-        uint32_t v[11] = {span, r->packets, r->bytes, r->lost, r->ssrc, r->size, r->pt, (uint32_t)r->jitter_us, r->clock, r->total, r->total_lost};
-        for (int i = 0; i < 11; i++) wr32(out + 4 * i, v[i]);
+        /* The call left LTE. */
+        if (r->voice_pdus && mono_ms() - r->voice_at > VOICE_GONE_MS) r->voice_pdus = r->voice_bytes = r->voice_rtp = 0;
+        uint8_t out[4 * 15];
+        uint32_t v[15] = {span, r->packets, r->bytes, r->lost, r->ssrc, r->size, r->pt, (uint32_t)r->jitter_us, r->clock, r->total, r->total_lost, r->speech,
+                          r->voice_pdus, r->voice_bytes, r->voice_rtp};
+        for (int i = 0; i < 15; i++) wr32(out + 4 * i, v[i]);
         keep_item((0 << 16) | (0x83 << 8) | (sent ? 4 : 3), out, sizeof out);
         if (r->packets == 0) r->quiet++;
         r->packets = 0; r->bytes = 0; r->lost = 0;
@@ -1027,6 +1119,7 @@ static void packet(const uint8_t *p, int n) {
     if (group == 0x01 && command == 0x06) { common_parts(&sip_frag, radio, body, len); return; }
     if (group == 0x02 && command == 0x12) lte_dl_record(radio, body, len);
     if (group == 0x02 && command == 0x13) lte_ul_record(radio, body, len);
+    if (group == 0x02 && command == 0x4c) voice_record(body, len);
     /* SIP (common 0x03): IMS messages as text, sent and received. */
     int signalling =
         (group == 0x01 && (command == 0x03 || command == 0x09)) ||

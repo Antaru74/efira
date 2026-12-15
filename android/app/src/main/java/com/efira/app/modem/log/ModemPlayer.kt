@@ -21,13 +21,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-/** A position in [session], playing or paused. [log] is the saved log it was opened from, if any. */
+/**
+ * A position in [session], playing or paused. [log] is the saved log it was opened from, if any. [sought]: the moment
+ * was picked (a seek, a step, a hold), not reached by playback.
+ */
 data class Cursor(
     val session: ModemSession,
     val at: Long,
     val playing: Boolean = false,
     val speed: Int = 1,
     val log: File? = null,
+    val sought: Boolean = true,
 )
 
 /**
@@ -44,6 +48,10 @@ class HeldFrame(val cursor: Cursor, val state: ModemState, val view: SessionView
 class ModemPlayer(private val monitor: ModemMonitor, private val scope: CoroutineScope) {
     val cursor: StateFlow<Cursor?> get() = held
     private val held = MutableStateFlow<Cursor?>(null)
+
+    /** The part of the cursor's session being picked to keep as a log of its own ([LogCut]); null when none is. */
+    val trim: StateFlow<LongRange?> get() = trimmed
+    private val trimmed = MutableStateFlow<LongRange?>(null)
 
     /** Progress of a log being loaded, 0…1; null when none is. */
     val loading: StateFlow<Float?> get() = progress
@@ -86,13 +94,40 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
         return state.sims.firstOrNull { it.sim.slot == slot && it.primary != null }
     }
 
-    /** Holds the live session at [at] (its last reading if null), not before its first reading; no-op until there is one. */
-    fun hold(at: Long? = null) {
+    /**
+     * Holds the live session at [at] (its last reading if null), not before its first reading; no-op until there is
+     * one. With [mark] the moment is marked in its log ([ModemMonitor.mark]).
+     */
+    fun hold(at: Long? = null, mark: Boolean = false) {
         val session = monitor.session.value ?: return
         val first = session.firstReadingAt ?: return
         val moment = at?.coerceAtLeast(first) ?: session.lastReadingAt ?: return
         stop()
+        if (held.value?.session !== session) trimmed.value = null
         held.value = Cursor(session, moment)
+        if (mark) monitor.mark(session, moment)
+    }
+
+    /** Starts picking a part of the cursor's session: all of it at first. Playback stops. */
+    fun startTrim() {
+        val cursor = held.value ?: return
+        val first = cursor.session.firstReadingAt ?: return
+        stop()
+        trimmed.value = first..maxOf(cursor.session.lastReadingAt ?: first, first + 1)
+    }
+
+    fun setTrim(from: Long, to: Long) {
+        if (trimmed.value != null) trimmed.value = from..to
+    }
+
+    fun endTrim() {
+        trimmed.value = null
+    }
+
+    /** [session]'s reading at [at] named against the map, as the pages would show it. Blocking: it unpacks the reading. */
+    fun stateAt(session: ModemSession, at: Long): ModemState {
+        val (reading, place) = session.readingAt(at)
+        return monitor.named(reading, place, files = !session.meta.anonymous)
     }
 
     /** Returns to live, closing any opened log. */
@@ -100,6 +135,7 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
         stop()
         loader?.cancel()
         progress.value = null
+        trimmed.value = null
         held.value = null
     }
 
@@ -110,7 +146,7 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
     fun seek(at: Long) {
         // Not coerceIn: live, a new first reading is listed just before lastAt moves to it, so the bounds may cross.
         val cursor = held.updateAndGet { cursor ->
-            cursor?.copy(at = at.coerceAtMost(cursor.session.lastAt).coerceAtLeast(cursor.session.firstReadingAt ?: cursor.session.firstAt))
+            cursor?.copy(at = at.coerceAtMost(cursor.session.lastAt).coerceAtLeast(cursor.session.firstReadingAt ?: cursor.session.firstAt), sought = true)
         }
         if (cursor?.playing == true && !scrubbing) play()
     }
@@ -127,7 +163,7 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
     /** Steps a reading forward (+1) or back (−1). */
     fun step(direction: Int) {
         stop()
-        held.update { cursor -> cursor?.session?.stepFrom(cursor.at, direction)?.let { cursor.copy(at = it, playing = false) } ?: cursor?.copy(playing = false) }
+        held.update { cursor -> cursor?.session?.stepFrom(cursor.at, direction)?.let { cursor.copy(at = it, playing = false, sought = true) } ?: cursor?.copy(playing = false) }
     }
 
     fun setSpeed(speed: Int) {
@@ -142,7 +178,7 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
         }
         // At the end: start over where the log opened.
         val from = if (cursor.session.stepFrom(cursor.at, 1) == null) cursor.session.openingAt() ?: cursor.at else cursor.at
-        held.value = cursor.copy(at = from, playing = true)
+        held.value = cursor.copy(at = from, playing = true, sought = true)
         if (!scrubbing) play()
     }
 
@@ -161,7 +197,7 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
                 // Gaps in the log (reading was paused) are capped at MAX_STEP_MS.
                 delay(((next - now.at) / now.speed).coerceIn(MIN_STEP_MS, MAX_STEP_MS))
                 // Skip the step if the cursor moved meanwhile (a seek during the delay).
-                held.update { if (it != null && it.playing && it.session === now.session && it.at == now.at) it.copy(at = next) else it }
+                held.update { if (it != null && it.playing && it.session === now.session && it.at == now.at) it.copy(at = next, sought = false) else it }
             }
         }
     }
@@ -172,8 +208,8 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
         held.update { it?.copy(playing = false) }
     }
 
-    /** Loads a saved log ([loading] reports progress) and holds it at its first reading. */
-    fun open(file: File, onFailure: (Exception) -> Unit) = load(onFailure) { file }
+    /** Loads a saved log ([loading] reports progress) and holds it at its first reading; with [trim], picking a part. */
+    fun open(file: File, onFailure: (Exception) -> Unit, trim: Boolean = false) = load(onFailure, trim) { file }
 
     /**
      * Opens a log shared from another app (a messenger, a file manager…): [copy] brings it onto the app's storage, then
@@ -181,7 +217,7 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
      */
     fun openSent(onFailure: (Exception) -> Unit, copy: () -> File) {
         sentLog.value = true
-        load(onFailure, copy)
+        load(onFailure, file = copy)
     }
 
     /** True while a log shared from another app is not opened in the UI yet; cleared by [sentShown]. */
@@ -192,9 +228,10 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
         sentLog.value = false
     }
 
-    private fun load(onFailure: (Exception) -> Unit, file: () -> File) {
+    private fun load(onFailure: (Exception) -> Unit, trim: Boolean = false, file: () -> File) {
         stop()
         loader?.cancel()
+        trimmed.value = null
         progress.value = 0f
         loader = scope.launch {
             try {
@@ -206,6 +243,7 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
                     ModemSession.load(log, monitor.decoder, monitor.gnbLengths) { ensureActive(); progress.value = it }
                 }
                 held.value = Cursor(session, session.openingAt() ?: session.firstAt, log = log)
+                if (trim) startTrim()
             } catch (failure: Exception) {
                 if (failure is kotlinx.coroutines.CancellationException) throw failure
                 onFailure(failure)

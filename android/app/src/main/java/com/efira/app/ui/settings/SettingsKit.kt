@@ -66,6 +66,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -343,6 +344,7 @@ internal fun SetButton(
     val pressed by interaction.collectIsPressedAsState()
     val shape = RoundedCornerShape(size.radius)
     val red = kind == BtnKind.DESTRUCTIVE_GHOST && pressed
+    val shown by animateFloatAsState(if (enabled) 1f else 0.5f, tween(150), label = "set-button-enabled")
     val content = when {
         selected -> colors.primary
         kind == BtnKind.PRIMARY -> colors.onPrimary
@@ -365,7 +367,7 @@ internal fun SetButton(
         modifier
             .height(size.height)
             .then(if (size.square) Modifier.width(size.height) else Modifier)
-            .graphicsLayer { alpha = if (enabled) 1f else 0.5f }
+            .graphicsLayer { alpha = shown }
             .clip(shape)
             .background(background)
             .then(if (border != null) Modifier.border(1.dp, border, shape) else Modifier)

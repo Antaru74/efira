@@ -108,7 +108,8 @@
 #define MD_KINDS_EVERY_MS 5000       /* how often their counts go to the helper */
 /* A stream packet kind: whether a 0x98 header was in front, its version and bytes beyond its eight, the command after
  * it; for an async log (0x9E) its version, the log code inside and why it was not passed on ([cut]: 1 truncated in
- * the packet, 2 encrypted). */
+ * the packet, 2 encrypted). [wrapped] 2: a packet of the kernel's that is not the stream, its type in [code] (low 16
+ * bits) and [version] (the next 8). */
 struct md_kind { uint8_t wrapped, ext, more, command, version, cut; uint16_t code; uint32_t count; };
 #define MD_KIND_BYTES 12             /* one kind in message 8: the six bytes, the code, the count */
 #define MD_EVENTS_MOST 4096          /* most event ids a mask is sent for */
@@ -466,6 +467,7 @@ static struct md_kind md_kinds_heard[MD_KINDS];   /* the helper's copy of the la
 static int md_kinds_heard_n;
 static int md_kinds_n;
 static long md_kinds_told;
+static int md_kinds_dirty;           /* the counts changed since they were last told */
 static void md_kinds_tell(int wfd) {
     uint8_t out[MD_KINDS * MD_KIND_BYTES];
     for (int i = 0; i < md_kinds_n; i++) {
@@ -478,8 +480,15 @@ static void md_kinds_tell(int wfd) {
     }
     md_put(wfd, 8, 0, out, MD_KIND_BYTES * md_kinds_n);
     md_kinds_told = now_ms();
+    md_kinds_dirty = 0;
+}
+/* The counts go every MD_KINDS_EVERY_MS while they change, and once more after the stream falls silent (the child's
+ * read is bounded while they are untold), so the last packets before a silence are counted too. */
+static void md_kinds_due(int wfd) {
+    if (md_kinds_dirty && now_ms() - md_kinds_told >= MD_KINDS_EVERY_MS) md_kinds_tell(wfd);
 }
 static void md_kind(int wfd, const uint8_t *whole, int whole_n, struct md_kind kind, int show) {
+    md_kinds_dirty = 1;
     for (int i = 0; i < md_kinds_n; i++) {
         struct md_kind *k = &md_kinds[i];
         if (k->wrapped == kind.wrapped && k->ext == kind.ext && k->more == kind.more && k->command == kind.command &&
@@ -615,9 +624,8 @@ static uint32_t md_reply_kind;
 static uint8_t md_reply[ROUTER_ANSWER_MOST];
 static int md_reply_len;
 
-/* Reads the stream once and handles its buffers. [wait_ms] > 0 bounds the wait (by SIGALRM); 0 waits for data or a
- * signal. 0 after data, a timeout or a signal; -1 when the stream is over. */
-static int md_pump(int fd, int wfd, int wait_ms) {
+/* Reads the stream once and handles its buffers (md_pump, below). */
+static int md_read_once(int fd, int wfd, int wait_ms) {
     struct itimerval t;
     memset(&t, 0, sizeof t);
     if (wait_ms > 0) {
@@ -656,7 +664,10 @@ static int md_pump(int fd, int wfd, int wait_ms) {
         }
     } else {
         if (type & MD_DEINIT) { md_say(wfd, "off: the kernel ended the session"); md_over = 1; return -1; }
-        if (!(type & MD_USER_SPACE_DATA)) return 0;
+        if (!(type & MD_USER_SPACE_DATA)) {
+            md_kind(wfd, NULL, 0, (struct md_kind){ .wrapped = 2, .version = (uint8_t)(type >> 16), .code = (uint16_t)type }, 0);
+            return 0;
+        }
     }
     if (k < 8) return 0;
     int count = (int)le32(md_read_buf + 4), at = 8;
@@ -673,9 +684,17 @@ static int md_pump(int fd, int wfd, int wait_ms) {
         at += v;
         md_buffers++;
     }
-    /* Kind counts every few seconds, for any stream that brings anything (an idle modem's too). */
-    if (md_kinds_n && now_ms() - md_kinds_told >= MD_KINDS_EVERY_MS) md_kinds_tell(wfd);
     return 0;
+}
+
+/* Reads the stream once and handles its buffers. [wait_ms] > 0 bounds the wait (by SIGALRM); 0 waits for data or a
+ * signal. 0 after data, a timeout, a signal or a packet that is not the stream (the kernel's mask updates, which it
+ * sends every client whenever one changes masks); -1 when the stream is over. After any of these the kind counts go
+ * out once due, for any stream that brings anything (an idle modem's too). */
+static int md_pump(int fd, int wfd, int wait_ms) {
+    int r = md_read_once(fd, wfd, wait_ms);
+    if (r == 0) md_kinds_due(wfd);
+    return r;
 }
 
 /* Does what an ioctl of the kernel device does, on the current session: the ioctl itself on /dev/diag; on the
@@ -935,7 +954,7 @@ static void md_child(int proc, int wfd, int cfd, int way, const char *path) {
             else md_say(wfd, "on: processor %d over %s, the masks sent again", proc, over);
             continue;
         }
-        if (md_pump(fd, wfd, cfd >= 0 ? MD_TURN_MS : 0) < 0) break;
+        if (md_pump(fd, wfd, cfd >= 0 ? MD_TURN_MS : md_kinds_dirty ? MD_KINDS_EVERY_MS : 0) < 0) break;
     }
     if (lost) {
         /* The stream is another reader's or nobody's: its masks and mode are not ours to change. Closing ends this

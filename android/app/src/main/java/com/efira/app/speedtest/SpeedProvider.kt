@@ -64,7 +64,7 @@ internal interface SpeedProvider {
     /** Listed after LibreSpeed in the server sheet; other providers come first. */
     val afterLibreSpeed: Boolean get() = false
 
-    /** Its servers may run in scripts (unattended and repeated). */
+    /** Its servers may run unattended: in scripts and in repeated tests ([SpeedSeries]). */
     val inScripts: Boolean get() = true
 
     /** The most connections a direction may use; null: any. */

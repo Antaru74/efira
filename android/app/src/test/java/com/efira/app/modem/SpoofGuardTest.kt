@@ -1,5 +1,6 @@
 package com.efira.app.modem
 
+import com.efira.app.core.TaStep
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -365,6 +366,18 @@ class SpoofGuardTest {
         assertEquals(34_248.0, far.nearM, 1.0)
         assertEquals(34_248.0, far.farM, 1.0)
         assertEquals(19_000.0, Station.of("s", 0.0, 0.0, b3, spreadM = 7_000.0).nearM, 1.0)
+        assertEquals(60_600.0, Station.of("s", 0.0, 0.0, b3.copy(timingAdvance = 400), taStepM = 144.0).nearM, 1.0)
+    }
+
+    @Test
+    fun timingAdvanceStep() {
+        val served = b3.copy(timingAdvance = 10)
+        assertEquals(781.2, served.timingAdvanceMetres(SourceKind.ANDROID.taStepM(TaStep.STANDARD))!!, 0.01)
+        assertEquals(1_440.0, served.timingAdvanceMetres(SourceKind.ANDROID.taStepM(TaStep.LONG))!!, 0.01)
+        assertEquals(1_440.0, served.timingAdvanceMetres(SourceKind.SHIZUKU.taStepM(TaStep.LONG))!!, 0.01)
+        // The modem's own values are always in 16 Ts.
+        for (source in SourceKind.entries.filter { it.rooted }) assertEquals(781.2, served.timingAdvanceMetres(source.taStepM(TaStep.LONG))!!, 0.01)
+        assertNull(served.copy(rat = Rat.NR).timingAdvanceMetres(TaStep.LONG.metres))
     }
 
     @Test

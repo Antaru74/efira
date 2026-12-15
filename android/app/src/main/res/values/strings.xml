@@ -25,6 +25,7 @@
 
     <string name="nav_open_section">Open %s navigation</string>
     <string name="map_fullscreen">Full screen</string>
+    <string name="map_fullscreen_exit">Exit full screen</string>
     <string name="gallery_loading_more">Loading…</string>
     <string name="map_variant_auto">Auto</string>
     <string name="map_variant_light">Light</string>
@@ -184,6 +185,9 @@
     <string name="modem_signalling_find">Search messages</string>
     <string name="modem_signalling_filter">Filter</string>
     <string name="modem_signalling_no_match">No matching messages.</string>
+    <string name="modem_list_to_newest">Go to the newest</string>
+    <string name="modem_bar_hint_title">Bar hidden</string>
+    <string name="modem_bar_hint">Tap any empty spot to bring it back</string>
     <!-- Signalling message fact chips (MessageFacts). -->
     <string name="fact_cell">%1$s</string>
     <string name="fact_shared_network">Shared network: %1$s</string>
@@ -494,8 +498,10 @@
     <string name="modem_usage_voice_note">Voice-centric: leaves LTE and 5G SA where calls cannot be made</string>
     <string name="modem_usage_data_note">Data-centric: stays on LTE and 5G SA, calls may not come through</string>
     <string name="modem_forcing_cells_unsupported">This modem doesn\'t report cell locks</string>
+    <string name="modem_forcing_bands_menu">Bands and technologies can\'t be set on this modem yet: its firmware has a band menu the app doesn\'t know.</string>
     <string name="modem_forcing_cells_hint">One or more cells on one channel. On this SIM the modem locks only cells: a whole channel is its cells heard now and remembered, up to %1$d.</string>
     <string name="modem_forcing_cells_hint_one">One cell, or the whole channel without PCI.</string>
+    <string name="modem_forcing_cells_hint_channels">One cell, or up to %1$d whole channels without PCI.</string>
     <string name="modem_forcing_cells_hint_older">One cell, or the whole channel without a code; some modems lock only the channel. A SIM on another technology re-registers to switch to it.</string>
     <string name="modem_forcing_cells_hint_channel">One or more cells on one channel, or the whole channel without PCI.</string>
     <string name="modem_forcing_cells_shared_pci">Both SIMs share the PCI lock: while it is on, the other SIM gets LTE only on cells with this PCI (in practice it stays on 2G/3G). A whole-channel lock doesn\'t.</string>
@@ -568,6 +574,10 @@
     <string name="modem_caps_shannon_series_files">This modem\'s band combination files serve several phone models and don\'t say which combinations are this phone\'s. The combinations show here from the UE Capability Information SIM %1$d sends when it registers: none in this session yet. Toggle airplane mode to send one.</string>
     <string name="modem_caps_sent_note_series">From the last UE Capability Information SIM %1$d sent (Signaling, %2$s): this modem\'s combination files serve several phone models and don\'t say which combinations are this phone\'s. It is what the phone reported to that network, which can narrow it to the bands it asks about, so the modem may support more.</string>
     <string name="modem_caps_variant_note">EN-DC and NR CA: this file\'s combinations for the hardware of model %1$s; the last UE Capability Information SIM %2$d sent (Signaling, %3$s) matches them. LTE CA: from that UE Capability Information — this modem keeps LTE combinations outside these files, and the network can narrow them to the bands it asks about.</string>
+    <string name="modem_caps_modem_lte_note">LTE CA: the modem\'s own list, %1$d combinations from its carrier configuration (%2$s). EN-DC and NR CA show here from the UE Capability Information SIM %3$d sends when it registers: none in this session yet. Toggle airplane mode to send one.</string>
+    <string name="modem_caps_modem_lte_sent_note">LTE CA: the modem\'s own list, %1$d combinations from its carrier configuration (%2$s). EN-DC and NR CA: from the last UE Capability Information SIM %3$d sent (Signaling, %4$s), which the network can narrow to the bands it asks about.</string>
+    <string name="modem_caps_variant_note_modem_lte">EN-DC and NR CA: this file\'s combinations for the hardware of model %1$s; the last UE Capability Information SIM %2$d sent (Signaling, %3$s) matches them. LTE CA: the modem\'s own list, %4$d combinations from its carrier configuration (%5$s).</string>
+    <string name="modem_caps_modem_lte_unchecked">The modem did not say which of its LTE lists it holds: this is the one its configuration loads last.</string>
     <string name="modem_caps_shannon_reading">Reading the modem\'s files…</string>
     <string name="modem_caps_shannon_asked">taken by the modem %1$s</string>
     <string name="modem_caps_shannon_lte_pick">LTE file in use is unknown — pick one:</string>
@@ -878,12 +888,33 @@
     <string name="speed_no_network">No network connection</string>
     <string name="speed_vpn">A VPN is on over Wi-Fi, and Android lets apps use only the VPN. Turn off Wi-Fi or the VPN.</string>
     <string name="speed_server_failed">The server did not answer: %1$s</string>
+    <string name="speed_local_network">Android blocks the local network for the app. Allow Nearby devices in its permissions.</string>
     <string name="speed_rate_limited">Rate limited: the server refuses more tests from this IP address for now (HTTP 429). Wait a few minutes or pick another server.</string>
     <string name="speed_pick_server">Pick another server</string>
     <string name="speed_history">History</string>
     <string name="speed_history_clear">Clear</string>
     <string name="speed_history_empty">No tests yet.</string>
     <string name="speed_option_cellular">Mobile network only</string>
+    <string name="speed_option_repeat">Repeat</string>
+    <string name="speed_option_repeat_hint">The next test starts by itself until you stop it</string>
+    <string name="speed_option_repeat_not">%1$s servers take no repeated tests: one test at a time</string>
+    <string name="speed_option_pause">Pause between tests, s</string>
+    <string name="speed_option_limit">Data limit, GB</string>
+    <string name="speed_option_limit_range">%1$d–%2$d GB</string>
+    <string name="speed_option_none">None</string>
+    <string name="speed_repeats">Repeats until stopped</string>
+    <string name="speed_repeats_pause">pause %1$d s</string>
+    <string name="speed_repeats_limit">up to %1$d GB</string>
+    <string name="speed_repeats_no_limit">no data limit</string>
+    <string name="speed_series_test">Test %1$d</string>
+    <string name="speed_series_next">Next test in %1$d s</string>
+    <string name="speed_series_next_short">Next in %1$d s</string>
+    <plurals name="speed_series_tests">
+        <item quantity="one">%1$d test</item>
+        <item quantity="other">%1$d tests</item>
+    </plurals>
+    <string name="speed_series_failed">%1$d failed</string>
+    <string name="speed_limit_reached">Data limit reached, no more tests</string>
     <string name="speed_option_streams">Streams</string>
     <string name="speed_option_streams_auto">Auto</string>
     <string name="speed_option_streams_typed">Custom</string>

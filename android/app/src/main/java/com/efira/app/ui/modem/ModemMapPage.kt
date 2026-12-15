@@ -66,6 +66,7 @@ import com.efira.app.map.ModemTrackView
 import com.efira.app.modem.ModemState
 import com.efira.app.modem.Rat
 import com.efira.app.modem.ResolvedSim
+import com.efira.app.modem.taStepM
 import com.efira.app.modem.log.Cursor
 import com.efira.app.modem.log.ModemSession
 import com.efira.app.ui.components.GlassBox
@@ -157,6 +158,13 @@ internal fun ModemMapPage(
     indoor: IndoorState? = null,
     /** The modem head card: this page gives it the title bar, glass, plan and fade; the head reports where it ends. */
     head: ModemHead,
+    /** Beside the modem pages in a wide window (WideColumns): no head card over it, the modem's own bars under it. */
+    embedded: Boolean = false,
+    /** Px the modem's bars take over the page's bottom while [embedded]; read at layout. */
+    lift: () -> Int = { 0 },
+    /** The map controls' corner button: opens the map over the window, or with [fullscreen] puts it back beside the pages. */
+    onFullscreen: (() -> Unit)? = null,
+    fullscreen: Boolean = false,
 ) {
     val colors = appColors
     val density = LocalDensity.current
@@ -306,9 +314,33 @@ internal fun ModemMapPage(
     }
     val courseUp by settings.carCourseUp.state.collectAsStateWithLifecycle()
     val carCourse = car?.course?.takeIf { courseUp }
+    // A held moment's camera goes with the dot, once it has come to it (until comes[0], uptime ms; 0: not following).
+    // Live places and a course to turn to take a move of their own.
+    val comes = remember { longArrayOf(0L) }
     LaunchedEffect(phone?.lat, phone?.lon, host.following, carCourse) {
-        if (!host.following || host.fitWanted || phone == null) return@LaunchedEffect
-        engine.flyTo(phone.lat, phone.lon, durationMs = 600, bearing = carCourse)
+        if (!host.following || host.fitWanted || phone == null) {
+            comes[0] = 0L
+            engine.untie()
+            return@LaunchedEffect
+        }
+        val now = android.os.SystemClock.uptimeMillis()
+        if (comes[0] == 0L) comes[0] = now + MapEngine.MOVE_MS
+        val left = (comes[0] - now).toInt()
+        if (left <= 0 && cursor != null && carCourse == null) engine.tie()
+        else engine.follow(phone.lat, phone.lon, durationMs = if (left > 0 && cursor != null) left else MapEngine.MOVE_MS, bearing = carCourse)
+    }
+    DisposableEffect(engine) { onDispose(engine::untie) }
+    // Widened over the window or put back beside the pages: once there, the followed phone is centred in the new room.
+    val phoneNow by androidx.compose.runtime.rememberUpdatedState(phone)
+    val regionSeen = remember { booleanArrayOf(false) }
+    LaunchedEffect(embedded) {
+        if (!regionSeen[0]) {
+            regionSeen[0] = true
+            return@LaunchedEffect
+        }
+        delay(HEAD_MORPH_MS.toLong())
+        val place = phoneNow ?: return@LaunchedEffect
+        if (host.following && !host.fitWanted) engine.follow(place.lat, place.lon, durationMs = MapEngine.MOVE_MS, bearing = carCourse)
     }
     // Car mode has no locate button, so the camera returns to the phone after CAR_FOLLOW_AGAIN_MS. Leaving restores
     // north up and a single track.
@@ -340,6 +372,11 @@ internal fun ModemMapPage(
             if (places.isEmpty()) MapEngine.EMPTY
             else places.joinToString(",", """{"type":"FeatureCollection","features":[""", "]}") { """{"type":"Feature","geometry":{"type":"Point","coordinates":[${it.lon},${it.lat}]},"properties":{}}""" },
         )
+    }
+    // A log's marks at a held moment only: not live, nor under Car mode's own marks. A tapped flag leaves the camera.
+    MapMarkFlags(engine, session.takeIf { cursor != null && car == null }, services.modem.revision) { at ->
+        host.following = false
+        services.modemPlayer.seek(at)
     }
     // A tapped track dot stops following, so the camera stays put.
     val moment by androidx.compose.runtime.rememberUpdatedState(onMoment)
@@ -375,22 +412,28 @@ internal fun ModemMapPage(
 
     // The floating bar is 40 dp tall, 8 dp under [overBar]; the credits button is centred on it. top: 12 dp under the
     // head card, 0 until the card is laid out.
+    val cardless by androidx.compose.runtime.rememberUpdatedState(embedded)
     val top by remember(head, density) {
-        derivedStateOf { if (head.mapEnd > 0) head.rootTop + head.mapEnd + with(density) { 12.dp.roundToPx() } else 0 }
+        derivedStateOf {
+            val gap = with(density) { 12.dp.roundToPx() }
+            if (cardless) head.rootTop + gap else if (head.mapEnd > 0) head.rootTop + head.mapEnd + gap else 0
+        }
     }
     var bottom by remember { mutableIntStateOf(0) }
     var rootHeight by remember { mutableIntStateOf(0) }
+    // Px from the window's left: beside the modem pages (embedded) the camera centres in the map's column.
+    var pageLeft by remember { mutableIntStateOf(0) }
     // overBar from before going bare keeps the credits button in place. A plain holder, not state: set in composition.
     val dressedOverBar = remember { arrayOf(overBar) }
     if (!bare) dressedOverBar[0] = overBar
     val creditsBottom = with(density) { (dressedOverBar[0] - 8.dp - 20.dp - ATTRIBUTION_HALF).roundToPx() }
     // Observed, not keys: the legend moves on every frame of a bar's animation.
     LaunchedEffect(engine, creditsBottom) {
-        snapshotFlow { carNow?.room to Triple(top, bottom, rootHeight) }.collect { (room, own) ->
-            val (top, bottom, rootHeight) = own
+        snapshotFlow { carNow?.room to listOf(top, bottom, rootHeight, pageLeft) }.collect { (room, own) ->
+            val (top, bottom, rootHeight, left) = own
             // In Car mode its own card and bar set the padding.
             if (room != null) engine.setPadding(room.top, room.bottom, attributionLeft = true, left = room.left, right = room.right)
-            else if (rootHeight > 0) engine.setPadding(top, (rootHeight - bottom).coerceAtLeast(0), attributionLeft = true, attributionBottom = creditsBottom)
+            else if (rootHeight > 0) engine.setPadding(top, (rootHeight - bottom).coerceAtLeast(0), attributionLeft = true, attributionBottom = creditsBottom, left = left)
         }
     }
 
@@ -407,6 +450,39 @@ internal fun ModemMapPage(
     val pciFormat = settings.pciFormat.collect(slot)
     val nciShow = rememberNciShow(services, slot)
     val idFormats = rememberIdFormats(services, slot)
+    // The track's SIM as CSV: written off the main thread from the session as it is now, then shared.
+    val exportContext = androidx.compose.ui.platform.LocalContext.current
+    val exportScope = androidx.compose.runtime.rememberCoroutineScope()
+    var exporting by remember { mutableStateOf(false) }
+    val exportTrack: () -> Unit = export@{
+        val shown = session ?: return@export
+        if (exporting) return@export
+        val exportSlot = trackSlot ?: slot
+        val naming = namings.getOrPut(exportSlot) { CellNaming() }
+        val log = cursor?.log?.name
+        val simCount = sims.size
+        exporting = true
+        exportScope.launch {
+            val zone = java.time.ZoneId.systemDefault()
+            val saved = withContext(Dispatchers.IO) {
+                runCatching {
+                    val places = shown.placesUpTo()
+                    val samples = shown.samplesUpTo(exportSlot)
+                    // Cells the map has not resolved yet (a log just opened) are read now, so no row lacks its PCI or channel.
+                    val cells = naming.all(samples.mapNotNull { it.cellId }.distinct(), samples, shown, exportSlot, services.modem)
+                    TrackCsv.save(exportContext, TrackCsv.fileName(log, shown.firstAt, exportSlot, simCount, zone)) { out ->
+                        TrackCsv.write(out, exportSlot, places, samples, cells, nciShow, idFormats, zone)
+                    }
+                }
+            }
+            exporting = false
+            saved.onSuccess { TrackCsv.share(exportContext, it) }.onFailure {
+                android.widget.Toast.makeText(
+                    exportContext, exportContext.getString(R.string.modem_map_export_failed, it.message.orEmpty()), android.widget.Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+    }
     // A file's site name, else the cell ID (NR split at the learned gNB ID length).
     val cellTitle: (Long) -> String = remember(names, seen, nciShow, idFormats) {
         { cell -> names[cell]?.file?.site?.name ?: cellIdentity(cell, seen[cell]?.cell, nciShow, idFormats) }
@@ -454,6 +530,14 @@ internal fun ModemMapPage(
     val titleBottom by remember(head) { derivedStateOf { if (head.mapTitleEnd > 0) head.rootTop + head.mapTitleEnd else 0 } }
     var pageTop by remember { mutableIntStateOf(0) }
     var barsHeight by remember { mutableIntStateOf(0) }
+    // Own screenshots (ui/shot), where all that stands over the floating bar moves down into its place: the bars
+    // by barsDrop, what is over them also by the room of those left out. barsNow: their height in the shot too.
+    var barsNow by remember { mutableIntStateOf(0) }
+    val inShot = com.efira.app.ui.shot.inShotFrame()
+    val barsDrop = com.efira.app.ui.shot.shotDrop(overBar)
+    val mapDrop = remember(barsDrop) { { barsDrop() + barsHeight - barsNow } }
+    val dropped = com.efira.app.ui.shot.droppedInShot(mapDrop)
+    androidx.compose.runtime.SideEffect { engine.shotDrop = mapDrop }
     // Changes on every frame of a bar's animation: read it at layout for what is always shown, not in composition.
     fun overBars() = overBar + with(density) { barsHeight.toDp() }
     // The legend and buttons follow the bars animated; the plan uses barsHeight directly, so it fits above Indoor's bar
@@ -667,6 +751,7 @@ internal fun ModemMapPage(
                 val bounds = coordinates.boundsInRoot()
                 rootHeight = bounds.bottom.toInt()
                 pageTop = bounds.top.toInt()
+                pageLeft = bounds.left.toInt()
             },
         ) {
             if (indoorUi != null) {
@@ -682,7 +767,9 @@ internal fun ModemMapPage(
             androidx.compose.animation.AnimatedVisibility(
                 motionShown && top > 0 && !planOn,
                 // Clamped: the title card isn't laid out on first view.
-                Modifier.align(Alignment.TopEnd).padding(top = (with(density) { (top - pageTop).toDp() } - 12.dp + 6.dp).coerceAtLeast(0.dp), end = 12.dp),
+                // Under the card's end, also where a wide window narrows the card.
+                Modifier.align(Alignment.TopEnd).padding(top = (with(density) { (top - pageTop).toDp() } - 12.dp + 6.dp).coerceAtLeast(0.dp), end = 12.dp)
+                    .offset { IntOffset(if (embedded) 0 else -head.mapCardRoom, 0) },
                 enter = androidx.compose.animation.fadeIn(tween(PLAN_IN_MS)),
                 exit = androidx.compose.animation.fadeOut(tween(PLAN_OUT_MS)),
             ) {
@@ -730,13 +817,14 @@ internal fun ModemMapPage(
             val panelPlace = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(start = 12.dp, end = 12.dp, bottom = barsRoom + 8.dp)
+                .then(dropped)
             PanelSlot(fileShown != null, panelPlace) {
                 val shown = lastFile[0] ?: return@PanelSlot
                 GlassBox(
                     colors.glassPanel, RoundedCornerShape(16.dp),
                     Modifier
                         .heightIn(max = room.coerceAtLeast(GPS_TEST_MIN))
-                        .onGloballyPositioned { if (fileShown != null) bottom = it.boundsInRoot().top.toInt() },
+                        .onGloballyPositioned { if (fileShown != null && !inShot()) bottom = it.boundsInRoot().top.toInt() },
                     shadow = 8.dp,
                     cached = true,
                 ) {
@@ -752,6 +840,7 @@ internal fun ModemMapPage(
             val cellsPlace = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(start = 12.dp, end = 12.dp, bottom = cellsLift + 8.dp)
+                .then(dropped)
             PanelSlot(fileShown == null && cellsOpen, cellsPlace) {
                 CompositionLocalProvider(LocalPciFormat provides pciFormat, LocalNciShow provides nciShow, LocalIdFormats provides idFormats) {
                     TrackCellsPanel(
@@ -770,10 +859,12 @@ internal fun ModemMapPage(
                             }
                         },
                         onClose = { cellsOpen = false },
+                        onExport = exportTrack,
+                        exporting = exporting,
                         modifier = Modifier
                             .heightIn(max = if (keyboard > barsRoom) cellsRoom.coerceAtLeast(120.dp) else cellsRoom.coerceAtLeast(GPS_TEST_MIN))
                             // Only the incoming panel, not one leaving, sets where the map's free part ends.
-                            .onGloballyPositioned { if (fileShown == null && cellsOpen) bottom = it.boundsInRoot().top.toInt() },
+                            .onGloballyPositioned { if (fileShown == null && cellsOpen && !inShot()) bottom = it.boundsInRoot().top.toInt() },
                     )
                 }
             }
@@ -783,16 +874,19 @@ internal fun ModemMapPage(
                     from = { searchFrom },
                     onSite = { found -> openFile(found.entry, found.index, found.site, found.cells) },
                     room = if (keyboard > barsRoom) cellsRoom.coerceAtLeast(120.dp) else cellsRoom.coerceAtLeast(GPS_TEST_MIN),
-                    modifier = Modifier.onGloballyPositioned { if (fileShown == null && searching) bottom = it.boundsInRoot().top.toInt() },
+                    modifier = Modifier.onGloballyPositioned { if (fileShown == null && searching && !inShot()) bottom = it.boundsInRoot().top.toInt() },
                 )
             }
             PanelSlot(fileShown == null && !cellsOpen && !searching && gpsTest, panelPlace) {
-                GpsTestPanel(
-                    sim, spoofing, { gpsTest = false },
-                    Modifier
-                        .heightIn(max = room.coerceAtLeast(GPS_TEST_MIN))
-                        .onGloballyPositioned { if (fileShown == null && !cellsOpen && !searching && gpsTest) bottom = it.boundsInRoot().top.toInt() },
-                )
+                val taStep by settings.modemTaStep.state.collectAsStateWithLifecycle()
+                CompositionLocalProvider(LocalTaStepM provides state.source.taStepM(taStep)) {
+                    GpsTestPanel(
+                        sim, spoofing, { gpsTest = false },
+                        Modifier
+                            .heightIn(max = room.coerceAtLeast(GPS_TEST_MIN))
+                            .onGloballyPositioned { if (fileShown == null && !cellsOpen && !searching && gpsTest && !inShot()) bottom = it.boundsInRoot().top.toInt() },
+                    )
+                }
             }
             val plain = fileShown == null && !cellsOpen && !gpsTest && !searching
             var legendAt by remember { mutableStateOf(0f to 0f) }
@@ -804,8 +898,9 @@ internal fun ModemMapPage(
             androidx.compose.animation.AnimatedVisibility(
                 plain,
                 Modifier.align(Alignment.BottomStart).padding(start = 12.dp, bottom = overBar + 8.dp)
-                    .offset { IntOffset(legendAside.value.roundToPx(), -barsLift) }
-                    .onGloballyPositioned { coordinates -> legendAt = coordinates.boundsInRoot().let { it.top to it.bottom } },
+                    .offset { IntOffset(legendAside.value.roundToPx(), -barsLift - lift()) }
+                    .then(dropped)
+                    .onGloballyPositioned { coordinates -> if (!inShot()) legendAt = coordinates.boundsInRoot().let { it.top to it.bottom } },
                 enter = androidx.compose.animation.fadeIn(tween(PANEL_IN_MS)),
                 exit = androidx.compose.animation.fadeOut(tween(PANEL_OUT_MS)),
             ) {
@@ -815,7 +910,7 @@ internal fun ModemMapPage(
                     metric, legends, rat, planCells ?: track.cells, cellTitle, inView.takeIf { planCells == null },
                     handovers && planCells == null, speedDown && planCells == null, speedUp && planCells == null,
                     onMetric = { settings.modemMapMetric.set(it) },
-                    modifier = Modifier.onGloballyPositioned { if (plain) bottom = it.boundsInRoot().top.toInt() },
+                    modifier = Modifier.onGloballyPositioned { if (plain && !inShot()) bottom = it.boundsInRoot().top.toInt() },
                     footer = { com.efira.app.ui.map.LegendCredit(engine, hidden = planFade > 0.5f) },
                 )
             }
@@ -823,8 +918,9 @@ internal fun ModemMapPage(
             androidx.compose.animation.AnimatedVisibility(
                 plain,
                 Modifier.align(Alignment.BottomEnd).padding(end = 8.dp, bottom = overBar + 8.dp)
-                    .offset { IntOffset(-buttonsAside.value.roundToPx(), -barsLift) }
-                    .onGloballyPositioned { coordinates -> buttonsAt = coordinates.boundsInRoot().let { it.top to it.bottom } },
+                    .offset { IntOffset(-buttonsAside.value.roundToPx(), -barsLift - lift()) }
+                    .then(dropped)
+                    .onGloballyPositioned { coordinates -> if (!inShot()) buttonsAt = coordinates.boundsInRoot().let { it.top to it.bottom } },
                 enter = androidx.compose.animation.fadeIn(tween(PANEL_IN_MS)),
                 exit = androidx.compose.animation.fadeOut(tween(PANEL_OUT_MS)),
             ) {
@@ -844,20 +940,25 @@ internal fun ModemMapPage(
                             host.following = true
                             phone?.let { engine.flyTo(it.lat, it.lon, minZoom = FOLLOW_ZOOM) }
                         },
-                        onFullscreen = null,
+                        onFullscreen = onFullscreen,
+                        fullscreenOn = fullscreen,
                         tracking = host.following,
                     )
                 }
                 }
             }
 
-            val inShot = com.efira.app.ui.shot.inShotFrame()
             Column(
                 Modifier
                     .align(Alignment.BottomCenter)
                     .padding(horizontal = 12.dp)
                     .padding(bottom = overBar)
-                    .onSizeChanged { if (!inShot()) barsHeight = it.height },
+                    // Not the shot's own layout (ui/shot)
+                    .onSizeChanged {
+                        barsNow = it.height
+                        if (!inShot()) barsHeight = it.height
+                    }
+                    .then(com.efira.app.ui.shot.droppedInShot(barsDrop)),
             ) {
                 // Indoor's bar takes its room at once, so the plan is fitted above it from the first frame.
                 val barOf = indoorUi ?: lastIndoorUi[0]
@@ -875,7 +976,7 @@ internal fun ModemMapPage(
 
             // Clamped: the title may not be laid out yet when panels return to a map that came up bare (Car mode).
             val menuTop = (with(density) { (titleBottom - pageTop).toDp() } + 4.dp).coerceAtLeast(0.dp)
-            MoreMenu(layersOpen, menuTop, { layersOpen = false }) {
+            MoreMenu(layersOpen, menuTop, { layersOpen = false }, endRoom = { head.mapCardRoom }) {
                 androidx.compose.animation.AnimatedVisibility(
                     !planOn,
                     enter = androidx.compose.animation.expandVertically(tween(PLAN_IN_MS)) + androidx.compose.animation.fadeIn(tween(PLAN_IN_MS)),
@@ -928,7 +1029,7 @@ internal fun ModemMapPage(
                 }
             }
             if (indoorUi != null) IndoorSheets(indoorUi)
-            MoreMenu(gpsOpen, menuTop, { gpsOpen = false }) {
+            MoreMenu(gpsOpen, menuTop, { gpsOpen = false }, endRoom = { head.mapCardRoom }) {
                 for (source in GpsSource.entries) {
                     MenuChoice(gpsIcon(source), stringResource(gpsName(source)), source == gps) {
                         settings.modemGps.set(source)
@@ -1441,26 +1542,40 @@ private class CellNaming {
     ): Pair<Map<Long, com.efira.app.modem.ResolvedCell>, Map<Long, com.efira.app.modem.ResolvedCell>> {
         val now = System.currentTimeMillis()
         val due = synchronized(this) { cells.filter { it !in named && missed[it]?.let { at -> now - at < RETRY_MS } != true } }
-        if (due.isNotEmpty()) {
-            // When each cell first served, in one pass over the readings.
-            val wanted = due.toHashSet()
-            val first = HashMap<Long, Long>()
-            for (sample in samples) {
-                val cell = sample.cellId ?: continue
-                if (cell in wanted && cell !in first) first[cell] = sample.at
-            }
-            for (cell in due) {
-                currentCoroutineContext().ensureActive()
-                val at = first[cell] ?: continue
-                val (reading, place) = session.readingAt(at)
-                val serving = modem.named(reading, place, files = !session.meta.anonymous).sims.firstOrNull { it.sim.slot == slot }?.primary
-                synchronized(this) {
-                    if (serving != null) read[cell] = serving
-                    if (serving != null && serving.file != null) named[cell] = serving else missed[cell] = now
-                }
+        resolve(due, samples, session, slot, modem, now)
+        return known()
+    }
+
+    /** All of [cells] resolved, reading only those never read (a track export wants every one, named or not). */
+    suspend fun all(
+        cells: List<Long>, samples: List<com.efira.app.modem.Sample>, session: ModemSession, slot: Int, modem: com.efira.app.modem.ModemMonitor,
+    ): Map<Long, com.efira.app.modem.ResolvedCell> {
+        val due = synchronized(this) { cells.filter { it !in read } }
+        resolve(due, samples, session, slot, modem, System.currentTimeMillis())
+        return known().second
+    }
+
+    private suspend fun resolve(
+        due: List<Long>, samples: List<com.efira.app.modem.Sample>, session: ModemSession, slot: Int, modem: com.efira.app.modem.ModemMonitor, now: Long,
+    ) {
+        if (due.isEmpty()) return
+        // When each cell first served, in one pass over the readings.
+        val wanted = due.toHashSet()
+        val first = HashMap<Long, Long>()
+        for (sample in samples) {
+            val cell = sample.cellId ?: continue
+            if (cell in wanted && cell !in first) first[cell] = sample.at
+        }
+        for (cell in due) {
+            currentCoroutineContext().ensureActive()
+            val at = first[cell] ?: continue
+            val (reading, place) = session.readingAt(at)
+            val serving = modem.named(reading, place, files = !session.meta.anonymous).sims.firstOrNull { it.sim.slot == slot }?.primary
+            synchronized(this) {
+                if (serving != null) read[cell] = serving
+                if (serving != null && serving.file != null) named[cell] = serving else missed[cell] = now
             }
         }
-        return known()
     }
 }
 

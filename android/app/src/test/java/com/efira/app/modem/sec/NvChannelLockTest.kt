@@ -53,6 +53,20 @@ class NvChannelLockTest {
         assertArrayEquals(bytes(1), writes[10].value)
     }
 
+    /** Several whole channels: in order at the head of the list, as many as it holds. */
+    @Test
+    fun severalChannelsFillTheHeadOfTheList() {
+        val writes = NvChannelLock.lockWrites(use, list, bytes(0), unlocked, listOf(375, 1721, 6300))
+        assertEquals(listOf(375L, 1721L, 6300L), writes.take(3).map { ShannonNv.numberOf(it.value) })
+        assertArrayEquals(bytes(0xFF, 0xFF, 0xFF, 0xFF), writes[3].value)
+        assertEquals(use, writes.last().name)
+        // Read back: all three while the switch is on, none while it is off.
+        val held = writes.dropLast(1).map { it.value }
+        assertEquals(listOf(375, 1721, 6300), NvChannelLock.held(bytes(1), held))
+        assertEquals(emptyList<Int>(), NvChannelLock.held(bytes(0), held))
+        assertThrows(IOException::class.java) { NvChannelLock.lockWrites(use, list, bytes(0), unlocked, (1..11).map { it * 100 }) }
+    }
+
     @Test
     fun aNarrowListTakesOnlyChannelsThatFit() {
         val narrow = List(4) { bytes(0, 0) }

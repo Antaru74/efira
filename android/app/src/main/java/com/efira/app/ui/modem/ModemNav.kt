@@ -36,6 +36,9 @@ class ModemNav(section: ModemSection = ModemSection.MODEM) {
     /** The map without its panels, buttons and the floating bar; toggled by a tap off the track. */
     var mapBare by mutableStateOf(false)
 
+    /** The modem page leaves a column at the right to the map, which the host shows there in the modem section. */
+    var mapBeside by mutableStateOf(false)
+
     companion object {
         val Saver: Saver<ModemNav, String> = Saver(save = { it.section.name }, restore = { name -> ModemNav(ModemSection.valueOf(name)) })
     }

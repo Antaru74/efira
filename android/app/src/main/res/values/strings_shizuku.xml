@@ -67,7 +67,9 @@
     <string name="shizuku_gsm_1800_alone">This phone\'s radio drops GSM 1800 from any band lock, so it can\'t be locked to 1800 alone.</string>
     <!-- %1$s: the GSM bands locked, such as «900» or «850 and 900». -->
     <string name="shizuku_gsm_1800_left_out">This phone\'s radio drops GSM 1800 from any band lock, so the lock holds only %1$s.</string>
-    <string name="shizuku_gsm_1800_off">GSM 1800 is off while a band lock is on: this phone\'s radio drops it from the bands it is given. «Clear all» brings it back.</string>
+    <string name="shizuku_gsm_1800_off">GSM 1800 is off while a band lock is on: this phone\'s radio drops it from the bands it is given. «Clear all» asks for it back, but some phones keep it off without root.</string>
+    <string name="shizuku_gsm_1800_at_risk">A 2G or 3G lock turns GSM 1800 off: this phone\'s radio drops it from the bands it is given. «Clear all» asks for it back, but some phones keep it off without root.</string>
+    <string name="shizuku_gsm_1800_stays_off">GSM 1800 is off in the modem. This phone\'s radio drops it from every band list and didn\'t turn it back on after a release, so it can\'t be turned on without root.</string>
     <string name="shizuku_legacy_bands_note">Without root this phone can\'t fully take back a 2G or 3G lock: afterwards GSM 1800, and 2G or 3G, may stay off. «Automatic» in Android\'s band menu (Modem, below) gives them back on SIM 1.</string>
     <string name="shizuku_legacy_bands_plain">Without root this phone can\'t fully take back a 2G or 3G lock: afterwards GSM 1800, and 2G or 3G, may stay off until root puts them back.</string>
     <string name="shizuku_band_menu_missing">The phone\'s band menu couldn\'t be opened.</string>
@@ -82,6 +84,8 @@
     <!-- %1$s: EARFCN or ARFCN; %2$s: the channels, such as «3025» or «1500 and 3025». -->
     <string name="shizuku_mtk_channels">MediaTek\'s radio locks channels rather than bands, so the lock holds the channels seen on this network: %1$s %2$s.</string>
     <string name="shizuku_mtk_no_nr_lock">The radio refused the NR lock: MediaTek\'s radio takes LTE locks from Android, but not NR.</string>
+    <string name="shizuku_mtk_lock_ignored">MediaTek\'s radio took the %1$s lock but kept the phone on %2$s even after a radio restart: on this phone it doesn\'t follow locks sent from Android, so the lock was taken back. Without root, bands can\'t be locked here.</string>
+    <string name="shizuku_mtk_ignores_locks">MediaTek\'s radio on this phone doesn\'t follow band locks sent from Android: an earlier lock left the phone on its cell even after a radio restart. Without root, bands can\'t be locked here.</string>
     <string name="shizuku_fell_back">With bands alone the phone dropped to 2G or 3G, so the lock was resent with the visible channels, as it will be on this phone from now on.</string>
     <string name="shizuku_band_lock_ignored">Android took the %1$s lock, but the phone is still on %2$s: this modem seems not to follow such locks.</string>
     <string name="shizuku_samsung_hint">Samsung\'s own band menu may do it.</string>

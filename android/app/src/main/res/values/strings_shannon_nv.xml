@@ -183,6 +183,8 @@
     <string name="shannon_prefs_no_metamodule">KernelSU mounts module files only through a metamodule (meta-overlayfs, for one): without it a change lasts until the next reboot.</string>
     <string name="shannon_prefs_waiting">The modem hasn\'t loaded the files yet; it will on its next restart.</string>
     <string name="shannon_prefs_none">The modem\'s combination files have none of these.</string>
+    <string name="shannon_prefs_series">Not on this phone yet: its combination files serve several phone models, and the modem doesn\'t log which one it took, so the app can\'t tell which file to change.</string>
+    <string name="shannon_prefs_no_files">This modem has no combination files to change.</string>
     <string name="shannon_prefs_how_ca_only">a single carrier keeps four layers</string>
     <string name="shannon_prefs_apply_note">«Apply» restarts the modem: about 10 s without service on both SIMs.</string>
 </resources>

@@ -213,7 +213,8 @@ fun MapCreditsButton(engine: MapEngine, state: MapCreditsState) {
     var bounds by remember { mutableStateOf(Rect.Zero) }
     val description = stringResource(R.string.map_credits_title)
     Layout(
-        modifier = Modifier.fillMaxSize(),
+        // The panels take its place in the app's own shots (droppedInShot).
+        modifier = Modifier.fillMaxSize().then(com.efira.app.ui.shot.shotHidden()),
         content = {
             GlassBox(colors.glassPanel, CircleShape, Modifier.insetHighlight(colors.isDark, null), shadow = 6.dp) {
                 Box(
@@ -375,6 +376,7 @@ fun MapCreditsLine(engine: MapEngine, state: MapCreditsState, shown: Boolean, in
     val shape = RoundedCornerShape(8.dp)
     val ring = colors.foreground.copy(alpha = 0.05f)
     var bounds by remember { mutableStateOf(Rect.Zero) }
+    val inShot = com.efira.app.ui.shot.inShotFrame()
     Layout(
         modifier = Modifier.fillMaxSize(),
         content = {
@@ -420,7 +422,9 @@ fun MapCreditsLine(engine: MapEngine, state: MapCreditsState, shown: Boolean, in
         val room = engine.creditsRoom
         val margin = 12.dp.roundToPx()
         val gap = 8.dp.roundToPx()
-        val across = acrossIcon(room, atIcon[0])
+        // In the app's own shots the panels stand where the button is, so the line goes over them.
+        val shot = inShot()
+        val across = !shot && acrossIcon(room, atIcon[0])
         val icon = buttonAt(room, constraints.maxWidth, constraints.maxHeight)
         val size = BUTTON.roundToPx()
         // Across: from the opposite edge (minus what covers it) to 8 dp short of the button.
@@ -440,7 +444,7 @@ fun MapCreditsLine(engine: MapEngine, state: MapCreditsState, shown: Boolean, in
             } else {
                 // Over the legend (or whatever takes its place).
                 val x = if (room.left) room.side + margin else constraints.maxWidth - room.side - margin - child.width
-                child.place(x, constraints.maxHeight - room.bottom - gap - child.height)
+                child.place(x, constraints.maxHeight - room.bottom - gap - child.height + if (shot) engine.shotDrop() else 0)
             }
         }
     }

@@ -1,6 +1,10 @@
 package com.efira.app.ui.main
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
@@ -54,6 +58,8 @@ fun MapControls(
     locating: Boolean = false,
     /** Following the phone's location. */
     tracking: Boolean = false,
+    /** The map is open over the whole window: [onFullscreen] puts it back. */
+    fullscreenOn: Boolean = false,
 ) {
     val colors = appColors
     val shape = RoundedCornerShape(8.dp)
@@ -83,7 +89,10 @@ fun MapControls(
             }
         }
         if (onFullscreen != null) GlassBox(colors.glassControl, shape, shadow = 2.dp, cached = true) {
-            ControlButton(R.drawable.ic_maximize, stringResource(R.string.map_fullscreen), onFullscreen)
+            AnimatedContent(fullscreenOn, transitionSpec = { fadeIn(tween(FOLLOW_FADE_MS)) togetherWith fadeOut(tween(FOLLOW_FADE_MS)) }, label = "fullscreen") { on ->
+                if (on) ControlButton(R.drawable.ic_minimize, stringResource(R.string.map_fullscreen_exit), onFullscreen)
+                else ControlButton(R.drawable.ic_maximize, stringResource(R.string.map_fullscreen), onFullscreen)
+            }
         }
     }
 }

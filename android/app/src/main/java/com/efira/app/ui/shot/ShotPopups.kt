@@ -12,16 +12,18 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
-import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.GlobalPositionAwareModifierNode
 import androidx.compose.ui.node.LayoutModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.node.invalidateMeasurement
+import androidx.compose.ui.node.invalidatePlacement
 import androidx.compose.ui.platform.InspectorInfo
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalScrollCaptureInProgress
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import com.efira.app.core.Settings
 
 /** Pop-up bars over the pages, which the app's own shots may leave out ([Settings.screenshotHideReplay] and the rest). */
@@ -61,13 +63,32 @@ fun keptInShot(kind: ShotPopup): () -> Boolean {
 
 /**
  * The column of pop-up bars over the pages: left out of long screenshots, Android's and the app's own, as it would
- * repeat in every slice; the app's own full page ends with the bars a shot keeps, drawn once in its last frame.
+ * repeat in every slice; the app's own full page ends with the bars a shot keeps, drawn once in its last frame. It
+ * stands [overBar] above the window's bottom, lower in a shot ([shotDrop]).
  */
 @Composable
-fun popupColumn(): Modifier {
+fun popupColumn(overBar: Dp): Modifier {
     if (LocalScrollCaptureInProgress.current) return Modifier.drawWithContent {}
     val shutter = LocalShutter.current ?: return Modifier
-    return PopupColumnElement(shutter)
+    return droppedInShot(shotDrop(overBar)).then(PopupColumnElement(shutter))
+}
+
+/**
+ * How far content [overBar] above the window's bottom, over the floating bar, moves down in a shot, px: the floating bar
+ * is left out, so the content takes its place, [FOOT_MARGIN] above the shot's bottom edge.
+ */
+@Composable
+fun shotDrop(overBar: Dp): () -> Int {
+    val shutter = LocalShutter.current ?: return { 0 }
+    val above = with(LocalDensity.current) { overBar.roundToPx() - FOOT_MARGIN.roundToPx() }
+    return remember(shutter, above) { { above - shutter.cutBottom } }
+}
+
+/** Moves content down by [drop] px in the shot's frame ([Shutter.asShot]); [drop] is read in placement. */
+@Composable
+fun droppedInShot(drop: () -> Int): Modifier {
+    val shutter = LocalShutter.current ?: return Modifier
+    return DroppedElement(shutter, drop)
 }
 
 private data class PopupColumnElement(val shutter: Shutter) : ModifierNodeElement<PopupColumnNode>() {
@@ -86,8 +107,11 @@ private data class PopupColumnElement(val shutter: Shutter) : ModifierNodeElemen
 /** Gives the [shutter] the column's place, where a full page's last frame takes the kept bars from. */
 private class PopupColumnNode(var shutter: Shutter) : Modifier.Node(), DrawModifierNode, GlobalPositionAwareModifierNode {
     override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
-        shutter.popupsTop = coordinates.positionInWindow().y
-        shutter.popupsHeight = coordinates.size.height
+        shutter.popupsAt = coordinates
+    }
+
+    override fun onDetach() {
+        shutter.popupsAt = null
     }
 
     override fun ContentDrawScope.draw() {
@@ -118,6 +142,42 @@ fun ShotMomentSource(moment: () -> ShotMoment?) {
 fun inShotFrame(): () -> Boolean {
     val shutter = LocalShutter.current
     return remember(shutter) { { shutter?.asShot == true } }
+}
+
+private data class DroppedElement(val shutter: Shutter, val drop: () -> Int) : ModifierNodeElement<DroppedNode>() {
+    override fun create() = DroppedNode(shutter, drop)
+
+    override fun update(node: DroppedNode) {
+        node.swap(shutter, drop)
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "droppedInShot"
+    }
+}
+
+/** Counted in [Shutter.changing] while attached, so a shot takes the extra frame. */
+private class DroppedNode(var shutter: Shutter, var drop: () -> Int) : Modifier.Node(), LayoutModifierNode {
+    override fun onAttach() {
+        shutter.changing++
+    }
+
+    override fun onDetach() {
+        shutter.changing--
+    }
+
+    fun swap(to: Shutter, next: () -> Int) {
+        if (isAttached) onDetach()
+        shutter = to
+        drop = next
+        if (isAttached) onAttach()
+        invalidatePlacement()
+    }
+
+    override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
+        val placeable = measurable.measure(constraints)
+        return layout(placeable.width, placeable.height) { placeable.place(0, if (shutter.asShot) drop() else 0) }
+    }
 }
 
 private data class ShotPopupElement(val shutter: Shutter, val kind: ShotPopup) : ModifierNodeElement<ShotPopupNode>() {

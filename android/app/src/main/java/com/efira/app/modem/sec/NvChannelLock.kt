@@ -5,8 +5,8 @@ import com.efira.app.modem.qc.lteBandForEarfcn
 import java.io.IOException
 
 /**
- * LTE channel lock through NV, for a Pixel whose vendor RIL has no frequency lock request (an Exynos 5123 answers it
- * with REQUEST_NOT_SUPPORTED). The modem camps only on the EARFCNs of `!LTEL3.Fixed Earfcn List` (ten elements, u32
+ * LTE channel lock through NV: on a Pixel whose vendor RIL has no frequency lock request (an Exynos 5123 answers it
+ * with REQUEST_NOT_SUPPORTED), and on any Pixel for several channels at once. The modem camps only on the EARFCNs of `!LTEL3.Fixed Earfcn List` (ten elements, u32
  * little-endian on an Exynos 5400; unused ones all bits set) while `!LTEL3.Use Only Fixed Earfcn List` is 1. Both are
  * read when the modem starts, so a change applies after telephony's modem restart. Channels only, no PCI. SIM 2 has
  * the items with `_DS` where the firmware has them (the 5400 does; the 5123's names list has none, so there SIM 2 gets
@@ -28,14 +28,26 @@ internal class NvChannelLock(private val nv: ShannonNv) {
         return record(switch, channels)
     }
 
-    /** Locks the SIM in [slot] to [earfcn]; the modem keeps to it from its next start. */
-    fun lock(slot: Int, earfcn: Int) {
+    /**
+     * The channels the SIM in [slot] is locked to (empty while the switch is off) and how many the list holds; null
+     * when the firmware has no such items for the SIM.
+     */
+    fun held(slot: Int): Pair<List<Int>, Int>? {
+        val (use, list) = names(slot) ?: return null
+        val values = nv.read(listOf(use, list))
+        val switch = values[use]?.elements?.firstOrNull() ?: return null
+        val channels = values[list]?.elements?.takeIf { it.isNotEmpty() } ?: return null
+        return held(switch, channels) to channels.size
+    }
+
+    /** Locks the SIM in [slot] to [earfcns]; the modem keeps to them from its next start. */
+    fun lock(slot: Int, earfcns: List<Int>) {
         val (use, list) = names(slot) ?: throw IOException("this modem has no LTE channel lock for SIM ${slot + 1}")
         val values = nv.read(listOf(use, list))
         val switch = values[use]?.elements?.firstOrNull() ?: throw IOException("this modem has no LTE channel lock for SIM ${slot + 1}")
         val channels = values[list]?.elements?.takeIf { it.isNotEmpty() } ?: throw IOException("this modem has no LTE channel lock for SIM ${slot + 1}")
-        written(nv.write(lockWrites(use, list, switch, channels, earfcn), requireAll = true), "take the channel lock")
-        ModemJournal.add("LTE channel lock through NV: EARFCN $earfcn", slot)
+        written(nv.write(lockWrites(use, list, switch, channels, earfcns), requireAll = true), "take the channel lock")
+        ModemJournal.add("LTE channel lock through NV: EARFCN ${earfcns.joinToString(", ")}", slot)
     }
 
     /** Releases the lock: the switch off first, then the list back to what it held before the app wrote it. */
@@ -70,6 +82,12 @@ internal class NvChannelLock(private val nv: ShannonNv) {
             else -> null
         }
 
+        /** The EARFCNs of [channels] in an LTE band while [switch] is on, in list order; empty while off. */
+        fun held(switch: ByteArray, channels: List<ByteArray>): List<Int> {
+            if (switch.isEmpty() || switch[0].toInt() != 1) return emptyList()
+            return channels.map { ShannonNv.numberOf(it) }.filter { it in 0..MAX_EARFCN && lteBandForEarfcn(it.toInt()) != null }.map { it.toInt() }.distinct()
+        }
+
         /** [EngMenu.lock]'s layout for [switch] and [channels]: locked to the first channel in an LTE band while on. */
         fun record(switch: ByteArray, channels: List<ByteArray>): IntArray {
             val earfcn = channels.asSequence().map { ShannonNv.numberOf(it) }
@@ -78,16 +96,22 @@ internal class NvChannelLock(private val nv: ShannonNv) {
             return intArrayOf(if (on) 1 else 0, RIL_LTE, NO_PCI, earfcn ?: -1)
         }
 
+        fun lockWrites(use: String, list: String, switch: ByteArray, channels: List<ByteArray>, earfcn: Int): List<NvWrite> =
+            lockWrites(use, list, switch, channels, listOf(earfcn))
+
         /**
-         * The writes that lock to [earfcn], each element in its own width: the channel first, the other elements
-         * unused, the switch last, so it goes on only over a complete list.
+         * The writes that lock to [earfcns], each element in its own width: the channels first, the other elements
+         * unused (all bits set, as the modem keeps them; a lock so written held on an Exynos 5400), the switch last, so
+         * it goes on only over a complete list.
          */
-        fun lockWrites(use: String, list: String, switch: ByteArray, channels: List<ByteArray>, earfcn: Int): List<NvWrite> {
+        fun lockWrites(use: String, list: String, switch: ByteArray, channels: List<ByteArray>, earfcns: List<Int>): List<NvWrite> {
             val width = channels.first().size
-            if (width < 4 && earfcn > 0xFFFF) throw IOException("EARFCN $earfcn does not fit this modem's channel list")
+            if (earfcns.isEmpty()) throw IOException("no channel to lock")
+            if (earfcns.size > channels.size) throw IOException("this modem locks up to ${channels.size} LTE channels")
+            earfcns.firstOrNull { width < 4 && it > 0xFFFF }?.let { throw IOException("EARFCN $it does not fit this modem's channel list") }
             if (switch.isEmpty()) throw IOException("this modem's channel lock switch is empty")
             val unused = ByteArray(width) { 0xFF.toByte() }
-            return channels.indices.map { NvWrite(list, it, if (it == 0) ShannonNv.bytesOf(earfcn.toLong(), width) else unused) } +
+            return channels.indices.map { NvWrite(list, it, earfcns.getOrNull(it)?.let { e -> ShannonNv.bytesOf(e.toLong(), width) } ?: unused) } +
                 NvWrite(use, 0, ByteArray(switch.size).also { it[0] = 1 })
         }
 

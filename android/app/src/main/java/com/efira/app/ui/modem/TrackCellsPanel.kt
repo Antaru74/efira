@@ -1,5 +1,7 @@
 package com.efira.app.ui.modem
 
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -37,6 +39,8 @@ import com.efira.app.map.ModemTrack
 import com.efira.app.map.ServedCell
 import com.efira.app.modem.ResolvedCell
 import com.efira.app.ui.components.GlassBox
+import com.efira.app.ui.components.easedListHeight
+import com.efira.app.ui.components.easedRow
 import com.efira.app.ui.components.pressable
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
@@ -101,7 +105,8 @@ private fun gnbOf(radio: com.efira.app.modem.RadioCell, nci: NciShow): Long? {
 
 /**
  * Stations and cells served during the whole test (the recording session or the opened log). [onCell] holds the page
- * at the cell's first serving moment; [onStation] moves the map to the station.
+ * at the cell's first serving moment; [onStation] moves the map to the station; [onExport] shares the track as CSV,
+ * a spinner in its place while [exporting].
  */
 @Composable
 internal fun TrackCellsPanel(
@@ -112,6 +117,8 @@ internal fun TrackCellsPanel(
     onStation: (ServedStation) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    onExport: (() -> Unit)? = null,
+    exporting: Boolean = false,
 ) {
     val colors = appColors
     val served = track.served
@@ -124,43 +131,74 @@ internal fun TrackCellsPanel(
     val stations = remember(all, query, cells, pci) { findStations(all, query.trim(), cells, nci, ids, pci) }
     val focus = remember { androidx.compose.ui.focus.FocusRequester() }
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
-    LaunchedEffect(searching) { if (searching) focus.requestFocus() }
-    androidx.activity.compose.BackHandler {
-        if (searching) {
-            searching = false
-            query = ""
-        } else {
-            onClose()
+    val list = androidx.compose.foundation.lazy.rememberLazyListState()
+    // Found rows are shown from the top: the list would otherwise keep its place by the first row's key.
+    val find = { text: String ->
+        if (text != query) list.requestScrollToItem(0)
+        query = text
+    }
+    val search = { open: Boolean ->
+        searching = open
+        if (!open) {
+            focusManager.clearFocus()
+            find("")
         }
     }
+    androidx.activity.compose.BackHandler { if (searching) search(false) else onClose() }
     GlassBox(colors.glassPanel, RoundedCornerShape(16.dp), modifier, shadow = 8.dp, cached = true) {
         Column(Modifier.fillMaxWidth()) {
             Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(stringResource(R.string.modem_map_served_title), style = AppType.smSemibold, color = colors.foreground)
-                    val handovers = track.stats.handovers
-                    Text(
-                        trackLength(track) + " · " + pluralStringResource(R.plurals.modem_map_handover_count, handovers, handovers),
-                        style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
+                val title = stringResource(R.string.modem_map_served_title)
+                val handovers = track.stats.handovers
+                val summary = trackLength(track) + " · " + pluralStringResource(R.plurals.modem_map_handover_count, handovers, handovers)
+                val shownCells = stations.sumOf { it.cells.size }
+                val allCells = all.sumOf { it.cells.size }
+                val counted = if (served.isEmpty()) null else pluralStringResource(R.plurals.map_stations_count, stations.size, stations.size.toString()) +
+                    " · " + pluralStringResource(R.plurals.station_cells_count, shownCells, shownCells)
+                // Measured with all stations, so the place doesn't change while a search narrows them.
+                val widest = if (served.isEmpty()) null else pluralStringResource(R.plurals.map_stations_count, all.size, all.size.toString()) +
+                    " · " + pluralStringResource(R.plurals.station_cells_count, allCells, allCells)
+                val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+                val gap = with(androidx.compose.ui.platform.LocalDensity.current) { COUNTS_GAP.roundToPx() }
+                androidx.compose.foundation.layout.BoxWithConstraints(Modifier.weight(1f)) {
+                    // The counts go beside the title while both fit on its line, else under the summary (narrow phones).
+                    val beside = widest == null || remember(title, widest, constraints.maxWidth) {
+                        measurer.measure(title, AppType.smSemibold, maxLines = 1).size.width +
+                            measurer.measure(widest, AppType.xs, maxLines = 1).size.width + gap <= constraints.maxWidth
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(title, style = AppType.smSemibold, color = colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(summary, style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (counted != null && !beside) {
+                                Counts(counted, Alignment.CenterStart)
+                            }
+                        }
+                        if (counted != null && beside) {
+                            Counts(counted, Alignment.CenterEnd, Modifier.padding(end = 6.dp))
+                        }
+                    }
                 }
                 if (served.isNotEmpty()) {
-                    val shownCells = stations.sumOf { it.cells.size }
-                    Text(
-                        pluralStringResource(R.plurals.map_stations_count, stations.size, stations.size.toString()) + " · " +
-                            pluralStringResource(R.plurals.station_cells_count, shownCells, shownCells),
-                        style = AppType.xs, color = colors.mutedForeground, maxLines = 1, modifier = Modifier.padding(end = 6.dp),
-                    )
-                    TitleBarButton(R.drawable.ic_search, stringResource(R.string.modem_map_find_open), {
-                        searching = !searching
-                        if (!searching) query = ""
-                    }, active = searching)
+                    if (onExport != null) {
+                        androidx.compose.animation.Crossfade(exporting, animationSpec = tween(200), label = "track-export") { busy ->
+                            if (busy) {
+                                Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+                                    androidx.compose.material3.CircularProgressIndicator(Modifier.size(16.dp), color = colors.foreground, strokeWidth = 1.5.dp)
+                                }
+                            } else {
+                                TitleBarButton(R.drawable.ic_share, stringResource(R.string.modem_map_export), onExport)
+                            }
+                        }
+                    }
+                    TitleBarButton(R.drawable.ic_search, stringResource(R.string.modem_map_find_open), { search(!searching) }, active = searching)
                 }
                 TitleBarButton(R.drawable.ic_close, stringResource(R.string.action_close), onClose)
             }
-            if (searching) {
+            com.efira.app.ui.filters.Reveal(searching) {
+                LaunchedEffect(searching) { if (searching) focus.requestFocus() }
                 com.efira.app.ui.components.AppTextField(
-                    query, { query = it }, stringResource(R.string.modem_map_find),
+                    query, find, stringResource(R.string.modem_map_find),
                     Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 4.dp).focusRequester(focus),
                     icon = R.drawable.ic_search,
                     keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search, autoCorrectEnabled = false),
@@ -175,26 +213,46 @@ internal fun TrackCellsPanel(
                 )
                 return@Column
             }
-            LazyColumn(Modifier.weight(1f, fill = false).padding(bottom = 6.dp)) {
+            LazyColumn(Modifier.weight(1f, fill = false).padding(bottom = 6.dp).easedListHeight(list), state = list) {
                 for (station in stations) {
-                    item(key = station.key) { StationHead(station, onStation) }
+                    item(key = station.key) { Box(easedRow()) { StationHead(station, onStation) } }
                     items(station.cells, key = { "${station.key}/${it.id}" }) { cell ->
-                        CellLine(cell, cells[cell.id], current == cell.id) {
-                            focusManager.clearFocus()
-                            onCell(cell)
+                        Box(easedRow()) {
+                            CellLine(cell, cells[cell.id], current == cell.id) {
+                                focusManager.clearFocus()
+                                onCell(cell)
+                            }
                         }
                     }
                 }
-                if (stations.isEmpty()) item {
+                if (stations.isEmpty()) item(key = "none") {
                     Text(
                         "—", style = AppType.sm, color = colors.mutedForeground, textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                        modifier = easedRow().fillMaxWidth().padding(vertical = 16.dp),
                     )
                 }
             }
         }
     }
 }
+
+/** The counts, cross-fading as a search or the recording changes them; [align]: the edge they keep as their width changes. */
+@Composable
+private fun Counts(text: String, align: Alignment, modifier: Modifier = Modifier) {
+    androidx.compose.animation.AnimatedContent(
+        text, modifier,
+        transitionSpec = {
+            androidx.compose.animation.fadeIn(tween(160)) togetherWith androidx.compose.animation.fadeOut(tween(120)) using
+                androidx.compose.animation.SizeTransform(clip = false) { _, _ -> tween(160) }
+        },
+        contentAlignment = align, label = "track-counts",
+    ) { shown ->
+        Text(shown, style = AppType.xs, color = appColors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** Least room between the title and the counts beside it, the counts' end padding included. */
+private val COUNTS_GAP = 18.dp
 
 /**
  * Filters by [query], ignoring case: a station whose name matches (eNB or gNB number, site) stays whole; otherwise only

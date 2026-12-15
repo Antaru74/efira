@@ -1988,4 +1988,27 @@ class SdmDecodeTest {
         assertNull(none.carriers.first().ulRbs)
         assertTrue(none.lteUpModsCounted)
     }
+
+    @Test
+    fun rtpSizesLoseTheHeaderAndKeepTheSpeechOne() {
+        // The helper's second of received RTP (v40): 50 packets of 45 bytes, the last a 19-byte SID, the speech ones
+        // 45 (AMR-WB 12.65 bandwidth-efficient with the 12-byte RTP header).
+        fun rtp(vararg words: Int) = Out().apply { words.forEach { u32(it) } }.bytes()
+        val v40 = rtp(1_000, 50, 50 * 45, 0, 0x42c2a136, 19, 100, 4_500, 16_000, 448, 0, 45)
+        val down = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x83, 3) to item(v40)), sdm) as Reading.Cells).snapshot.sims.single().diag!!.rtpDown!!
+        assertEquals(7, down.payloadBytes)
+        assertEquals(50 * 33, down.bytes)
+        assertEquals(13.2, down.kbps!!, 1e-9)
+        assertEquals(33, down.speechBytes)
+        assertEquals(100, down.payloadType)
+        // An older helper: the last packet's size stands in.
+        val v39 = rtp(1_000, 50, 50 * 45, 0, 0x42c2a136, 45, 100, 4_500, 16_000, 448, 0)
+        val old = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x83, 3) to item(v39)), sdm) as Reading.Cells).snapshot.sims.single().diag!!.rtpDown!!
+        assertEquals(33, old.speechBytes)
+        assertNull(old.headerBytes)
+        // v41: the voice bearer's 48 PDUs of 38 bytes against packets of 45 (33 of speech): 5 bytes of headers.
+        val v41 = rtp(1_000, 50, 50 * 45, 0, 0x42c2a136, 45, 100, 4_500, 16_000, 448, 0, 45, 48, 48 * 38, 48 * 45)
+        val new = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x83, 4) to item(v41)), sdm) as Reading.Cells).snapshot.sims.single().diag!!.rtpUp!!
+        assertEquals(5.0, new.headerBytes!!, 1e-9)
+    }
 }

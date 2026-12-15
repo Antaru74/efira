@@ -4,6 +4,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -59,6 +61,8 @@ import com.efira.app.modem.LatLon
 import com.efira.app.ui.components.GlassBox
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.AppTextField
+import com.efira.app.ui.components.easedListHeight
+import com.efira.app.ui.components.easedRow
 import com.efira.app.ui.components.pressable
 import com.efira.app.ui.modem.TitleBarButton
 import com.efira.app.ui.theme.AppType
@@ -187,14 +191,16 @@ fun FileSearchPanel(
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
                     keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
                     textStyle = AppType.sm,
-                    trailing = if (query.isEmpty()) null else {
-                        {
-                            if (result != null) Text(
-                                result.total.toString(), style = AppType.xs.copy(fontFeatureSettings = "tnum"),
-                                color = if (result.total == 0) colors.destructive else colors.mutedForeground, modifier = Modifier.padding(start = 8.dp),
-                            )
-                            Box(Modifier.padding(start = 4.dp).size(32.dp).pressable({ search.query = "" }, shape = CircleShape, pressedScale = 0.9f), contentAlignment = Alignment.Center) {
-                                AppIcon(R.drawable.ic_close, tint = colors.mutedForeground, size = 16.dp, description = stringResource(R.string.modem_signalling_clear))
+                    trailing = {
+                        androidx.compose.animation.AnimatedVisibility(query.isNotEmpty(), enter = fadeIn(tween(160)), exit = fadeOut(tween(120))) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (result != null) Text(
+                                    result.total.toString(), style = AppType.xs.copy(fontFeatureSettings = "tnum"),
+                                    color = if (result.total == 0) colors.destructive else colors.mutedForeground, modifier = Modifier.padding(start = 8.dp),
+                                )
+                                Box(Modifier.padding(start = 4.dp).size(32.dp).pressable({ search.query = "" }, shape = CircleShape, pressedScale = 0.9f), contentAlignment = Alignment.Center) {
+                                    AppIcon(R.drawable.ic_close, tint = colors.mutedForeground, size = 16.dp, description = stringResource(R.string.modem_signalling_clear))
+                                }
                             }
                         }
                     },
@@ -202,16 +208,18 @@ fun FileSearchPanel(
                 TitleBarButton(R.drawable.ic_close, stringResource(R.string.action_close), search::close)
             }
             result ?: return@Column
-            LazyColumn(Modifier.weight(1f, fill = false).padding(bottom = 6.dp), state = search.list) {
+            LazyColumn(Modifier.weight(1f, fill = false).padding(bottom = 6.dp).easedListHeight(search.list), state = search.list) {
                 items(result.found, key = { "${it.entry.id}/${it.index}" }) { found ->
-                    FoundRow(found, severalFiles) {
-                        focusManager.clearFocus()
-                        onSite(found)
+                    Box(easedRow()) {
+                        FoundRow(found, severalFiles) {
+                            focusManager.clearFocus()
+                            onSite(found)
+                        }
                     }
                 }
                 val more = result.total - result.found.size
-                if (more > 0 && query.isNotBlank()) item(key = "more") { Note(stringResource(R.string.files_search_more, more)) }
-                if (result.total == 0) item(key = "none") { Note(stringResource(R.string.files_search_none)) }
+                if (more > 0 && query.isNotBlank()) item(key = "more") { Box(easedRow()) { Note(stringResource(R.string.files_search_more, more)) } }
+                if (result.total == 0) item(key = "none") { Box(easedRow()) { Note(stringResource(R.string.files_search_none)) } }
             }
         }
     }

@@ -56,7 +56,7 @@
 #include "efira_socket.h"
 
 /* The app checks the version and replaces a helper of another build with its own. */
-#define HELPER_VERSION "efira-85"
+#define HELPER_VERSION "efira-88"
 /* The socket name; "-name <abstract name>" overrides it, so two helper builds can run on one phone. */
 static const char *socket_name = "efira_diag";
 #define WATCHDOG_MS 15000             /* the app asks about once a second; after this much silence the helper exits */
@@ -201,6 +201,25 @@ static void head_keep(struct head *ring, int size, uint32_t *count, const uint8_
     h->kept = n < HEAD_BYTES ? n : HEAD_BYTES;
     memcpy(h->b, p, (size_t)h->kept);
 }
+
+/* Whether the modem has joined the kernel's DIAG driver at all (modem_probe, below). [probe_said]: libdiag's answer to
+ * the probe command per file system subsystem (0x13, 0x3E; 0 not sent); [probe_dci]: modem_on for the SoC's and the
+ * external processor (1 listed, 0 not, -1 unknown). Written and read on the main thread only. */
+enum { MODEM_UNKNOWN, MODEM_JOINED, MODEM_ABSENT };
+static int modem_diag = MODEM_UNKNOWN;
+static int probe_said[2], probe_dci[2] = { -1, -1 };
+static long probe_ms, n_probes;      /* when the last probe went (0: none yet), and how many */
+
+/* "joined" once any log came, whatever the probe said. Called with the lock held (n_logs). */
+static const char *modem_diag_word(void) {
+    return n_logs > 0 || modem_diag == MODEM_JOINED ? "joined" : modem_diag == MODEM_ABSENT ? "absent" : "unknown";
+}
+
+/* The DIAG servers on QRTR (service 4097) at the last debug archive: instance, node, port each; -1 when the name
+ * service could not be asked. Filled by "raws" (say_raws) for write_raws. */
+#define LISTED_MOST 48
+static uint32_t raws_listed[LISTED_MOST][3];
+static int raws_listed_n = -1;
 
 #include "diag_md.h"       /* an external modem, read in memory-device mode */
 #include "diag_keep.h"     /* the logs handed over as they came */
@@ -795,6 +814,39 @@ static void diag_stop(void) {
     diag.deinit();
 }
 
+/* ── Has the modem joined the kernel's DIAG driver? ───────────────────────────────────────────────────────────
+ * A modem that never registered with the driver gives no log, over DCI or in an MD session: the driver answers the
+ * masks itself (0x73, 0x60, 0x81, 0x82 are its own) and passes nothing on, so the helper hears its own requests
+ * answered and nothing else. Seen on an SM8150 (kernel 4.14): over DCI its file system
+ * commands came back 1007, DIAG_DCI_TABLE_ERR, which the driver gives when no peripheral registered the command; a
+ * modem registers its commands when its control channel to the driver opens. Two signs, both needed for "absent":
+ *   - the driver's DCI list (modem_on) names no modem on either processor, and says so for one at least (a library
+ *     that cannot tell is no sign): a peripheral's bit is set when its DCI channel opens;
+ *   - the driver refuses a modem command instead of sending it: the file system's query (command 1, read-only) on
+ *     subsystem 0x13, then on the alternate 0x3E. Accepted on either, the driver holds the modem's commands:
+ *     "joined", the answer itself not needed.
+ * Over DCI only (the other routes leave it "unknown"); probed PROBE_AFTER_MS after the start, and while absent again
+ * with every resubscription, since a modem may join late (one restarting at boot). */
+#define PROBE_AFTER_MS 1000
+static void modem_probe(void) {
+    if (!dci_send || md_only || qrtr.on || modem_diag == MODEM_JOINED) return;
+    n_probes++;
+    probe_ms = now_ms();
+    probe_dci[0] = modem_on(DIAG_PROC_MSM);
+    probe_dci[1] = modem_on(DIAG_PROC_MDM);
+    static const unsigned char subsystems[2] = { 0x13, 0x3E };
+    int accepted = 0;
+    for (int i = 0; i < 2; i++) probe_said[i] = 0;
+    for (int i = 0; i < 2 && !accepted; i++) {
+        const unsigned char query[4] = { 0x4B, subsystems[i], 0x01, 0x00 };
+        efs_cmd(query, sizeof query);
+        probe_said[i] = efs_said;
+        accepted = efs_said == DCI_NO_ERROR;
+    }
+    const int unlisted = probe_dci[0] != 1 && probe_dci[1] != 1 && (probe_dci[0] == 0 || probe_dci[1] == 0);
+    modem_diag = accepted ? MODEM_JOINED : unlisted ? MODEM_ABSENT : MODEM_UNKNOWN;
+}
+
 /* ── The requests ──────────────────────────────────────────────────────────────────────────────────────────── */
 
 /* What follows a key in the request; NULL when the key is absent. Requests are searched, not parsed. */
@@ -830,7 +882,23 @@ static uint32_t since(const char *line) {
 static int say_l3(int fd, const char *line) { return write_l3(fd, since(line)); }
 static int say_combos(int fd, const char *line) { return write_combos(fd, since(line)); }
 static int say_modem_restart(int fd, const char *line) { (void)line; return write_modem_restart(fd); }
-static int say_raws(int fd, const char *line) { (void)line; return qrtr.on ? say_commands_only(fd) : write_raws(fd); }
+/* "raws" (the debug archive) also lists the DIAG servers on QRTR: the driver's own for each peripheral (control, data,
+ * DCI) and the modem's (commands, DCI commands) show whether the two ever met. */
+static int say_raws(int fd, const char *line) {
+    (void)line;
+    if (qrtr.on) return say_commands_only(fd);
+    struct qrtr_server listed[LISTED_MOST];
+    int n = qrtr_lookup(QRTR_DIAG, QRTR_MODEM * QRTR_CHANNELS + QRTR_COMMANDS, listed, LISTED_MOST);
+    pthread_mutex_lock(&lock);
+    raws_listed_n = n;
+    for (int i = 0; i < n; i++) {
+        raws_listed[i][0] = listed[i].instance;
+        raws_listed[i][1] = listed[i].node;
+        raws_listed[i][2] = listed[i].port;
+    }
+    pthread_mutex_unlock(&lock);
+    return write_raws(fd);
+}
 static int say_subscribe(int fd, const char *line) {
     (void)line;
     return say(fd, subscribe_again() ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"the subscription was refused\"}\n");
@@ -1037,6 +1105,7 @@ int main(int argc, char **argv) {
     if (md_want >= 0) md_start(md_want);
 
     long last_request = now_ms();
+    const long started = last_request;
     pthread_mutex_lock(&lock);
     if (!heard_ms) heard_ms = last_request;
     pthread_mutex_unlock(&lock);
@@ -1061,7 +1130,9 @@ int main(int argc, char **argv) {
         if (quiet) {
             stream_silent(now_ms());
             subscribe_again();
+            if (modem_diag == MODEM_ABSENT) modem_probe();   /* a modem may join late */
         }
+        if (!probe_ms && now_ms() - started >= PROBE_AFTER_MS) modem_probe();
         stream_idle(now_ms());
         stream_tick(now_ms());
         if (wait[0].revents & POLLIN) client_accept(&app, listener, app_uid);

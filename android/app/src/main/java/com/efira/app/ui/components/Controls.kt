@@ -210,6 +210,8 @@ fun AppButton(
     contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp),
     /** Icon after the text, e.g. an external-link arrow. */
     @DrawableRes trailingIcon: Int? = null,
+    /** [trailingIcon]'s colour; null: the text's, fainter. */
+    trailingTint: Color? = null,
 ) {
     val colors = appColors
     val shape = RoundedCornerShape(10.dp)
@@ -241,7 +243,7 @@ fun AppButton(
         Text(text, style = AppType.base.copy(fontWeight = androidx.compose.ui.text.font.FontWeight(600)), color = content, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (trailingIcon != null) {
             Spacer(Modifier.width(8.dp))
-            Icon(painterResource(trailingIcon), null, Modifier.size(16.dp), content.copy(alpha = 0.7f))
+            Icon(painterResource(trailingIcon), null, Modifier.size(16.dp), trailingTint ?: content.copy(alpha = 0.7f))
         }
     }
 }

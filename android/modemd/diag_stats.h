@@ -536,6 +536,10 @@ static int write_stats(char *text, size_t cap, int for_sim) {
     /* the route to the modem: "dci", or "md" (the helper's own memory-device session, no DCI client; why: dci_off),
      * and where that session is: the kernel's node or the vendor's router */
     put(&o, "\"route\":\"%s\",\"md_dev\":\"%s\",", md_only ? "md" : "dci", md_dev);
+    /* whether the modem has joined the kernel's DIAG driver ("joined", "absent", "unknown"; efira-diagd.c
+     * modem_probe), with the probe's answers per file system subsystem and the driver's DCI list per processor */
+    put(&o, "\"modem_diag\":\"%s\",\"probe\":[%d,%d],\"dci_modem\":[%d,%d],", modem_diag_word(), probe_said[0], probe_said[1],
+        probe_dci[0], probe_dci[1]);
     if (md_only) put(&o, "\"dci_off\":\"%s\",\"md_events\":%ld,\"md_cmds\":[%ld,%ld],", logs_off, md_events_in, md_asked_n_total, md_answered_n);
     put(&o, "\"md_mode\":\"%s\",\"md_want\":%d,\"md\":\"%s\",\"md_logs\":[%ld,%ld,%ld,%ld,%ld],\"md_told\":%ld,\"md_lost\":%ld,\"dci_logs\":[[%ld,%ld],[%ld,%ld]],\"carriers\":[",
         md_mode, md_want, md_state, md_subs[0], md_subs[1], md_subs[2], md_subs[3], md_subs[4], md_kicks, md_lost, dci_logs[0][0], dci_logs[0][1], dci_logs[1][0], dci_logs[1][1]);

@@ -238,7 +238,7 @@ class ShizukuForcing internal constructor(
         val hints = (runCatching { gate.shell("getprop ro.soc.manufacturer; getprop ro.hardware; getprop ro.board.platform; getprop gsm.version.ril-impl") }.getOrDefault("") + " " + Build.HARDWARE)
             .lowercase().replace('\n', ' ')
         val chip = chipOf(hints)
-        val phone = Phone(qualcomm = chip == QUALCOMM, mediatek = chip == MEDIATEK, model = "${Build.MANUFACTURER}.${Build.MODEL}", samsungMenu = SamsungBandMenu.available(context))
+        val phone = Phone(qualcomm = chip == QUALCOMM, mediatek = chip == MEDIATEK, model = "${Build.MANUFACTURER}.${Build.MODEL}", samsungMenu = SamsungBandMenu.available(context), firmware = Build.FINGERPRINT)
         val searches = SearchForcing(
             radio, memory, phone,
             sight = { sim, fresh -> cells(sim.slot, fresh) },
@@ -432,6 +432,7 @@ class ShizukuForcing internal constructor(
                 val known = known(state, kept)
                 val hardware = known.entries.associate { (rat, every) -> familyOf(rat) to every.toSet() }
                 val nrModeSettable = state.hasNr && samsungNr.available
+                val gsm1800 = way.searches.gsm1800(sim, kept)
                 Forcing(
                     technologies = technologies(known.keys),
                     bands = known.entries.associate { (rat, every) -> familyOf(rat) to (kept.bands(rat) ?: every).toSet() },
@@ -456,8 +457,14 @@ class ShizukuForcing internal constructor(
                     seen = hardware.keys.associateWith { seenBands.here(it) },
                     note = note(way.searches.strayBand(kept, seen)?.let { context.getString(R.string.shizuku_stray_band, it) }, strayChannel),
                     androidBandMenu = way.phone.qualcomm && bandMenu,
-                    legacyBandsNote = context.getString(if (bandMenu) R.string.shizuku_legacy_bands_note else R.string.shizuku_legacy_bands_plain)
-                        .takeIf { way.phone.qualcomm && way.searches.oldQualcomm(sim) },
+                    legacyBandsNote = when {
+                        way.phone.qualcomm && way.searches.oldQualcomm(sim) -> if (bandMenu) R.string.shizuku_legacy_bands_note else R.string.shizuku_legacy_bands_plain
+                        gsm1800 == SearchForcing.Gsm1800.AT_RISK -> R.string.shizuku_gsm_1800_at_risk
+                        gsm1800 == SearchForcing.Gsm1800.OFF -> R.string.shizuku_gsm_1800_off
+                        gsm1800 == SearchForcing.Gsm1800.STAYS_OFF -> R.string.shizuku_gsm_1800_stays_off
+                        else -> null
+                    }?.let(context::getString),
+                    off = if (gsm1800 == SearchForcing.Gsm1800.OFF || gsm1800 == SearchForcing.Gsm1800.STAYS_OFF) mapOf(BandFamily.GSM to setOf(1800)) else emptyMap(),
                 )
             }
             Kind.MEDIATEK -> {

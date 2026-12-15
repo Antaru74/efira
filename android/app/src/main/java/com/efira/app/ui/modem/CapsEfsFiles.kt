@@ -6,6 +6,8 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -209,28 +211,37 @@ internal fun ColumnScope.EfsFiles(modem: ModemMonitor, visible: Boolean, editor:
         }
         if (listing?.cut == true) item { Problem(stringResource(R.string.efs_cut)) }
         if (listing != null) item {
-            FlowRow(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 6.dp).animateContentSize(tween(EFS_SIZE_MS)),
+                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 SmallButton(stringResource(R.string.efs_save_zip), enabled = zipping == null && all.isNotEmpty()) { saveZip.launch(zipName(path)) }
-                if (editor.unlocked) {
+                WhileUnlocked(editor.unlocked) {
                     SmallButton(stringResource(R.string.efs_new_folder), enabled = !editor.busy) { naming = true.takeUnless { naming == true }; name = "" }
+                }
+                WhileUnlocked(editor.unlocked) {
                     SmallButton(stringResource(R.string.efs_new_file), enabled = !editor.busy) { naming = false.takeUnless { naming == false }; name = "" }
+                }
+                WhileUnlocked(editor.unlocked) {
                     SmallButton(stringResource(R.string.efs_upload), enabled = !editor.busy) { upload.launch(arrayOf("*/*")) }
-                    if (path != "/") {
-                        SmallButton(stringResource(R.string.efs_permissions), enabled = !editor.busy) {
-                            val folder = path
-                            if (permitting != null) permitting = null else scope.launch {
-                                val now = runCatching { modem.efsStat(folder) }.getOrNull()
-                                if (path == folder) permitting = now?.let { efsMode(it.permissions) }.orEmpty()
-                            }
+                }
+                WhileUnlocked(editor.unlocked && path != "/") {
+                    SmallButton(stringResource(R.string.efs_permissions), enabled = !editor.busy) {
+                        val folder = path
+                        if (permitting != null) permitting = null else scope.launch {
+                            val now = runCatching { modem.efsStat(folder) }.getOrNull()
+                            if (path == folder) permitting = now?.let { efsMode(it.permissions) }.orEmpty()
                         }
-                        SmallButton(stringResource(if (sure) R.string.efs_delete_sure else R.string.efs_delete_folder), enabled = !editor.busy, danger = sure) {
-                            if (!sure) {
-                                sure = true
-                            } else {
-                                val folder = path
-                                editor.run(context.getString(R.string.efs_done_deleted, folder), { path = parent(folder) }) {
-                                    context.getString(R.string.efs_done_deleted_tree, modem.efsRemove(folder))
-                                }
+                    }
+                }
+                WhileUnlocked(editor.unlocked && path != "/") {
+                    SmallButton(stringResource(if (sure) R.string.efs_delete_sure else R.string.efs_delete_folder), enabled = !editor.busy, danger = sure) {
+                        if (!sure) {
+                            sure = true
+                        } else {
+                            val folder = path
+                            editor.run(context.getString(R.string.efs_done_deleted, folder), { path = parent(folder) }) {
+                                context.getString(R.string.efs_done_deleted_tree, modem.efsRemove(folder))
                             }
                         }
                     }
@@ -408,19 +419,27 @@ private fun ColumnScope.EfsFileView(
             }
         }
         item {
-            FlowRow(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val writable = editor.unlocked && !loading && told?.link == null
+            FlowRow(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp).animateContentSize(tween(EFS_SIZE_MS)),
+                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 if (bytes != null) SmallButton(stringResource(R.string.efs_save)) { save.launch(path.substringAfterLast('/')) }
                 if (bytes != null && text != null) SmallButton(stringResource(if (bytesShown) R.string.efs_view_text else R.string.efs_view_hex)) { bytesShown = !bytesShown }
-                if (editor.unlocked && !loading && told?.link == null) {
+                WhileUnlocked(writable) {
                     SmallButton(stringResource(if (missing) R.string.efs_new_file else R.string.efs_edit), enabled = !editor.busy) { editing = true }
-                    if (bytes != null) SmallButton(stringResource(R.string.efs_replace), enabled = !editor.busy) { replace.launch(arrayOf("*/*")) }
-                    if (bytes != null) SmallButton(stringResource(R.string.efs_permissions), enabled = !editor.busy) { permitting = !permitting }
-                    if (bytes != null) {
-                        SmallButton(stringResource(if (sure) R.string.efs_delete_sure else R.string.efs_delete), enabled = !editor.busy, danger = sure) {
-                            if (!sure) sure = true else editor.run(context.getString(R.string.efs_done_deleted, path), { onGone() }) {
-                                modem.efsRemove(path)
-                                null
-                            }
+                }
+                WhileUnlocked(writable && bytes != null) {
+                    SmallButton(stringResource(R.string.efs_replace), enabled = !editor.busy) { replace.launch(arrayOf("*/*")) }
+                }
+                WhileUnlocked(writable && bytes != null) {
+                    SmallButton(stringResource(R.string.efs_permissions), enabled = !editor.busy) { permitting = !permitting }
+                }
+                WhileUnlocked(writable && bytes != null) {
+                    SmallButton(stringResource(if (sure) R.string.efs_delete_sure else R.string.efs_delete), enabled = !editor.busy, danger = sure) {
+                        if (!sure) sure = true else editor.run(context.getString(R.string.efs_done_deleted, path), { onGone() }) {
+                            modem.efsRemove(path)
+                            null
                         }
                     }
                 }
