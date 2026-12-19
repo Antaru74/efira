@@ -4,7 +4,7 @@ on:
   push:
     branches: [ "main", "master" ]
     tags: [ "v*" ]
-  workflow_dispatch: # Memungkinkan trigger manual dari tab Actions
+  workflow_dispatch:
 
 jobs:
   build-and-release:
@@ -22,10 +22,9 @@ jobs:
         run: |
           echo "🛠️ Menyuntikkan mekanisme Auto-Lock cerdas ke dalam kode sumber..."
           
-          # 1. Buat direktori autolock
           mkdir -p android/app/src/main/java/com/efira/app/autolock
 
-          # 2. Inject CellMetric.kt (Scoring Engine Lightweight)
+          # 1. CellMetric.kt
           cat << 'EOF' > android/app/src/main/java/com/efira/app/autolock/CellMetric.kt
           package com.efira.app.autolock
 
@@ -47,7 +46,7 @@ jobs:
           }
           EOF
 
-          # 3. Inject AutoLockManager.kt (Decision Engine dengan Hysteresis & Fallback)
+          # 2. AutoLockManager.kt
           cat << 'EOF' > android/app/src/main/java/com/efira/app/autolock/AutoLockManager.kt
           package com.efira.app.autolock
 
@@ -58,7 +57,7 @@ jobs:
               private val HYSTERESIS_THRESHOLD = 15.0f
               private val CRITICAL_RSRP_THRESHOLD = -115
               private var lastLockTimeMs: Long = 0
-              private val COOLDOWN_MS = 30_000L // Minimal 30 detik antar re-lock
+              private val COOLDOWN_MS = 30_000L
 
               fun evaluateAndLock(availableCells: List<CellMetric>) {
                   if (availableCells.isEmpty()) return
@@ -116,7 +115,7 @@ jobs:
           }
           EOF
 
-          # 4. Inject ModemChipset.kt (Enum untuk deteksi chipset)
+          # 3. ModemChipset.kt
           cat << 'EOF' > android/app/src/main/java/com/efira/app/autolock/ModemChipset.kt
           package com.efira.app.autolock
 
@@ -128,20 +127,23 @@ jobs:
           }
           EOF
 
-          # 5. Inject ModemControllerImpl.kt (Implementasi nyata dengan NetMonster Core + modemd JNI)
+          # 4. ModemControllerImpl.kt (DIPERBAIKI: Sesuai API resmi netmonster-core)
           cat << 'EOF' > android/app/src/main/java/com/efira/app/autolock/ModemControllerImpl.kt
           package com.efira.app.autolock
 
           import android.content.Context
           import android.os.Build
-          import android.telephony.TelephonyManager
           import android.util.Log
-          import cz.mroczis.netmonster.core.NetMonster
+          import cz.mroczis.netmonster.core.NetMonsterFactory
+          import cz.mroczis.netmonster.core.model.cell.CellLte
+          import cz.mroczis.netmonster.core.model.cell.CellNr
           import cz.mroczis.netmonster.core.model.cell.ICell
+          import cz.mroczis.netmonster.core.model.cell.ICellProcessor
+          import cz.mroczis.netmonster.core.model.connection.PrimaryConnection
 
           class ModemControllerImpl(private val context: Context) : ModemController {
               private val TAG = "ModemControllerImpl"
-              private val netMonster = NetMonster.get(context)
+              private val netMonster = NetMonsterFactory.get(context)
               private var modemdAvailable = false
 
               init {
@@ -157,14 +159,12 @@ jobs:
               override fun getNeighbourCells(): List<CellMetric> {
                   val cells = mutableListOf<CellMetric>()
                   try {
-                      val subscriptionIds = getActiveSubscriptionIds()
-                      for (subscriptionId in subscriptionIds) {
-                          val cellsForSub = netMonster.getCells(subscriptionId)
-                          for (cell in cellsForSub) {
-                              val metric = convertToCellMetric(cell)
-                              if (metric != null) cells.add(metric)
-                          }
+                      val allCells = netMonster.getCells()
+                      for (cell in allCells) {
+                          val metric = convertToCellMetric(cell)
+                          if (metric != null) cells.add(metric)
                       }
+                      Log.d(TAG, "Ditemukan ${cells.size} sel dari NetMonster")
                   } catch (e: Exception) {
                       Log.e(TAG, "Error saat membaca sel dari NetMonster", e)
                   }
@@ -193,39 +193,50 @@ jobs:
 
               private fun convertToCellMetric(cell: ICell): CellMetric? {
                   return try {
-                      CellMetric(
-                          band = cell.band?.number ?: 0,
-                          cellId = cell.ci?.toString() ?: "",
-                          rsrp = cell.signalStrength?.rsrp ?: -140,
-                          sinr = cell.signalStrength?.sinr ?: -20,
-                          avgPingMs = estimatePingFromSignal(cell),
-                          isActive = false
-                      )
+                      cell.let(object : ICellProcessor<CellMetric?> {
+                          override fun processGsm(gsm: cz.mroczis.netmonster.core.model.cell.CellGsm): CellMetric? = null
+                          override fun processWcdma(wcdma: cz.mroczis.netmonster.core.model.cell.CellWcdma): CellMetric? = null
+                          override fun processTdscdma(tdscdma: cz.mroczis.netmonster.core.model.cell.CellTdscdma): CellMetric? = null
+                          override fun processCdma(cdma: cz.mroczis.netmonster.core.model.cell.CellCdma): CellMetric? = null
+                          
+                          override fun processLte(lte: CellLte): CellMetric? {
+                              val rsrp = lte.signal.rsrp?.toInt() ?: -140
+                              val snr = lte.signal.snr?.toInt() ?: -20
+                              return CellMetric(
+                                  band = lte.band?.number ?: 0,
+                                  cellId = lte.eci?.toString() ?: "",
+                                  rsrp = rsrp,
+                                  sinr = snr,
+                                  avgPingMs = estimatePingFromSignal(snr),
+                                  isActive = lte.connectionStatus is PrimaryConnection
+                              )
+                          }
+                          
+                          override fun processNr(nr: CellNr): CellMetric? {
+                              val rsrp = nr.signal.rsrp?.toInt() ?: -140
+                              val snr = nr.signal.snr?.toInt() ?: -20
+                              return CellMetric(
+                                  band = nr.band?.number ?: 0,
+                                  cellId = nr.nci?.toString() ?: "",
+                                  rsrp = rsrp,
+                                  sinr = snr,
+                                  avgPingMs = estimatePingFromSignal(snr),
+                                  isActive = nr.connectionStatus is PrimaryConnection
+                              )
+                          }
+                      })
                   } catch (e: Exception) {
+                      Log.w(TAG, "Gagal mengkonversi sel", e)
                       null
                   }
               }
 
-              private fun estimatePingFromSignal(cell: ICell): Int {
-                  val sinr = cell.signalStrength?.sinr ?: 0
+              private fun estimatePingFromSignal(snr: Int): Int {
                   return when {
-                      sinr > 20 -> 15
-                      sinr > 13 -> 30
-                      sinr > 5  -> 60
-                      else      -> 120
-                  }
-              }
-
-              private fun getActiveSubscriptionIds(): List<Int> {
-                  val telephonyManager = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
-                  return try {
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                          telephonyManager.activeModemStackIds
-                      } else {
-                          listOf(0, 1)
-                      }
-                  } catch (e: Exception) {
-                      listOf(0)
+                      snr > 20 -> 15
+                      snr > 13 -> 30
+                      snr > 5  -> 60
+                      else     -> 120
                   }
               }
 
@@ -240,7 +251,6 @@ jobs:
                   }
               }
 
-              // ===== JNI Native Declarations (dihubungkan ke modemd C helper) =====
               private external fun nativeLockQualcomm(band: Int, cellId: String): Boolean
               private external fun nativeUnlockQualcomm(): Boolean
               private external fun nativeLockMediaTek(band: Int, cellId: String): Boolean
@@ -250,7 +260,7 @@ jobs:
           }
           EOF
 
-          # 6. Inject AutoLockService.kt (Foreground Service yang menggunakan ModemControllerImpl)
+          # 5. AutoLockService.kt
           cat << 'EOF' > android/app/src/main/java/com/efira/app/autolock/AutoLockService.kt
           package com.efira.app.autolock
 
@@ -353,7 +363,7 @@ jobs:
           }
           EOF
 
-          # 7. Patch AndroidManifest.xml untuk mendaftarkan service dan izin
+          # 6. Patch AndroidManifest.xml
           echo "📝 Menambahkan izin dan service ke AndroidManifest.xml..."
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           
@@ -369,7 +379,7 @@ jobs:
               fi
               echo "✅ AndroidManifest.xml berhasil di-patch."
           else
-              echo "⚠️ AndroidManifest.xml tidak ditemukan di path yang diharapkan."
+              echo "⚠️ AndroidManifest.xml tidak ditemukan."
           fi
           
           echo "✅ Penyuntikan kode Auto-Lock selesai."
@@ -405,14 +415,13 @@ jobs:
             Build otomatis dengan mekanisme **Intelligent Auto-Locker** yang disuntikkan.
             
             **Fitur Mekanisme:**
-            - ✅ Lightweight Scoring (RSRP, SINR, Ping estimasi, tanpa tes download berat).
+            - ✅ Lightweight Scoring (RSRP, SNR, Ping estimasi, tanpa tes download berat).
             - ✅ Hysteresis Threshold (15 poin) + Cooldown (30 detik) untuk mencegah efek *ping-pong*.
             - ✅ Fallback Mechanism (Otomatis unlock jika RSRP < -115 dBm).
-            - ✅ Terintegrasi dengan NetMonster Core & siap memanggil JNI `modemd`.
+            - ✅ Terintegrasi penuh dengan API resmi `NetMonsterFactory` dan siap memanggil JNI `modemd`.
             
             *Catatan: Pastikan fungsi JNI `nativeLock*` diimplementasikan di sisi C (`android/modemd/`) agar perintah lock benar-benar dieksekusi ke hardware modem.*
           files: |
             android/app/build/outputs/apk/debug/app-debug.apk
           draft: false
           prerelease: false
-        # Token dihapus: action akan otomatis menggunakan GITHUB_TOKEN bawaan GitHub yang aman dan tidak memerlukan konfigurasi manual.
