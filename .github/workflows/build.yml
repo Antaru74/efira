@@ -1,0 +1,418 @@
+name: Build and Release Efira with Auto-Lock
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    tags: [ "v*" ]
+  workflow_dispatch: # Memungkinkan trigger manual dari tab Actions
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Izin bawaan GitHub untuk membuat Release tanpa token manual
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Inject Fixed Auto-Lock Mechanism (Heredoc Patch)
+        run: |
+          echo "🛠️ Menyuntikkan mekanisme Auto-Lock cerdas ke dalam kode sumber..."
+          
+          # 1. Buat direktori autolock
+          mkdir -p android/app/src/main/java/com/efira/app/autolock
+
+          # 2. Inject CellMetric.kt (Scoring Engine Lightweight)
+          cat << 'EOF' > android/app/src/main/java/com/efira/app/autolock/CellMetric.kt
+          package com.efira.app.autolock
+
+          data class CellMetric(
+              val band: Int,
+              val cellId: String,
+              val rsrp: Int,
+              val sinr: Int,
+              val avgPingMs: Int,
+              val isActive: Boolean = false
+          ) {
+              fun calculateScore(pingWeight: Float = 0.5f, speedEstimateWeight: Float = 0.3f, signalWeight: Float = 0.2f): Float {
+                  val signalScore = ((rsrp + 140) / 60f).coerceIn(0f, 100f) * 10
+                  val qualityScore = (sinr + 20f).coerceIn(0f, 50f) * 2
+                  val pingScore = (1000f / (avgPingMs + 1)).coerceIn(0f, 100f)
+                  val speedEstimate = (qualityScore * 0.8f).coerceIn(0f, 100f)
+                  return (pingScore * pingWeight) + (speedEstimate * speedEstimateWeight) + (signalScore * signalWeight)
+              }
+          }
+          EOF
+
+          # 3. Inject AutoLockManager.kt (Decision Engine dengan Hysteresis & Fallback)
+          cat << 'EOF' > android/app/src/main/java/com/efira/app/autolock/AutoLockManager.kt
+          package com.efira.app.autolock
+
+          import android.util.Log
+
+          class AutoLockManager(private val modemController: ModemController) {
+              private var currentLockedCell: CellMetric? = null
+              private val HYSTERESIS_THRESHOLD = 15.0f
+              private val CRITICAL_RSRP_THRESHOLD = -115
+              private var lastLockTimeMs: Long = 0
+              private val COOLDOWN_MS = 30_000L // Minimal 30 detik antar re-lock
+
+              fun evaluateAndLock(availableCells: List<CellMetric>) {
+                  if (availableCells.isEmpty()) return
+
+                  val viableCells = availableCells.filter { it.rsrp > CRITICAL_RSRP_THRESHOLD }
+                  if (viableCells.isEmpty()) {
+                      Log.w("AutoLock", "Semua sel kritis. Melakukan fallback unlock.")
+                      applyUnlock()
+                      return
+                  }
+
+                  val bestCell = viableCells.maxByOrNull { it.calculateScore() } ?: return
+                  val bestScore = bestCell.calculateScore()
+
+                  if (currentLockedCell == null) {
+                      applyLock(bestCell)
+                  } else {
+                      val currentScore = currentLockedCell!!.calculateScore()
+                      val now = System.currentTimeMillis()
+                      
+                      if (bestScore > currentScore + HYSTERESIS_THRESHOLD 
+                          && bestCell.cellId != currentLockedCell!!.cellId
+                          && (now - lastLockTimeMs) > COOLDOWN_MS) {
+                          Log.i("AutoLock", "Migrasi sinyal: Skor $bestScore > $currentScore. Mengunci ke Band ${bestCell.band}")
+                          applyLock(bestCell)
+                      } else if (currentLockedCell!!.rsrp < CRITICAL_RSRP_THRESHOLD) {
+                          Log.w("AutoLock", "Sinyal terkunci jatuh ke kritis. Fallback unlock.")
+                          applyUnlock()
+                      }
+                  }
+              }
+
+              private fun applyLock(cell: CellMetric) {
+                  val success = modemController.lockCell(cell.band, cell.cellId)
+                  if (success) {
+                      currentLockedCell = cell
+                      lastLockTimeMs = System.currentTimeMillis()
+                      Log.i("AutoLock", "Berhasil mengunci: Band ${cell.band}, Cell ${cell.cellId}")
+                  } else {
+                      Log.e("AutoLock", "Gagal mengunci sel. Modem menolak perintah.")
+                  }
+              }
+
+              private fun applyUnlock() {
+                  modemController.unlockCell()
+                  currentLockedCell = null
+                  Log.i("AutoLock", "Kunci dilepas (Fallback/Reset).")
+              }
+          }
+
+          interface ModemController {
+              fun lockCell(band: Int, cellId: String): Boolean
+              fun unlockCell(): Boolean
+              fun getNeighbourCells(): List<CellMetric>
+          }
+          EOF
+
+          # 4. Inject ModemChipset.kt (Enum untuk deteksi chipset)
+          cat << 'EOF' > android/app/src/main/java/com/efira/app/autolock/ModemChipset.kt
+          package com.efira.app.autolock
+
+          enum class ModemChipset {
+              QUALCOMM,
+              MEDIATEK,
+              EXYNOS,
+              UNKNOWN
+          }
+          EOF
+
+          # 5. Inject ModemControllerImpl.kt (Implementasi nyata dengan NetMonster Core + modemd JNI)
+          cat << 'EOF' > android/app/src/main/java/com/efira/app/autolock/ModemControllerImpl.kt
+          package com.efira.app.autolock
+
+          import android.content.Context
+          import android.os.Build
+          import android.telephony.TelephonyManager
+          import android.util.Log
+          import cz.mroczis.netmonster.core.NetMonster
+          import cz.mroczis.netmonster.core.model.cell.ICell
+
+          class ModemControllerImpl(private val context: Context) : ModemController {
+              private val TAG = "ModemControllerImpl"
+              private val netMonster = NetMonster.get(context)
+              private var modemdAvailable = false
+
+              init {
+                  try {
+                      System.loadLibrary("modemd")
+                      modemdAvailable = true
+                      Log.i(TAG, "Library modemd berhasil dimuat")
+                  } catch (e: UnsatisfiedLinkError) {
+                      Log.e(TAG, "Gagal memuat library modemd. Fitur lock tidak tersedia tanpa root.", e)
+                  }
+              }
+
+              override fun getNeighbourCells(): List<CellMetric> {
+                  val cells = mutableListOf<CellMetric>()
+                  try {
+                      val subscriptionIds = getActiveSubscriptionIds()
+                      for (subscriptionId in subscriptionIds) {
+                          val cellsForSub = netMonster.getCells(subscriptionId)
+                          for (cell in cellsForSub) {
+                              val metric = convertToCellMetric(cell)
+                              if (metric != null) cells.add(metric)
+                          }
+                      }
+                  } catch (e: Exception) {
+                      Log.e(TAG, "Error saat membaca sel dari NetMonster", e)
+                  }
+                  return cells
+              }
+
+              override fun lockCell(band: Int, cellId: String): Boolean {
+                  if (!modemdAvailable) return false
+                  return when (detectModemChipset()) {
+                      ModemChipset.QUALCOMM -> nativeLockQualcomm(band, cellId)
+                      ModemChipset.MEDIATEK -> nativeLockMediaTek(band, cellId)
+                      ModemChipset.EXYNOS   -> nativeLockExynos(band, cellId)
+                      ModemChipset.UNKNOWN  -> false
+                  }
+              }
+
+              override fun unlockCell(): Boolean {
+                  if (!modemdAvailable) return false
+                  return when (detectModemChipset()) {
+                      ModemChipset.QUALCOMM -> nativeUnlockQualcomm()
+                      ModemChipset.MEDIATEK -> nativeUnlockMediaTek()
+                      ModemChipset.EXYNOS   -> nativeUnlockExynos()
+                      ModemChipset.UNKNOWN  -> false
+                  }
+              }
+
+              private fun convertToCellMetric(cell: ICell): CellMetric? {
+                  return try {
+                      CellMetric(
+                          band = cell.band?.number ?: 0,
+                          cellId = cell.ci?.toString() ?: "",
+                          rsrp = cell.signalStrength?.rsrp ?: -140,
+                          sinr = cell.signalStrength?.sinr ?: -20,
+                          avgPingMs = estimatePingFromSignal(cell),
+                          isActive = false
+                      )
+                  } catch (e: Exception) {
+                      null
+                  }
+              }
+
+              private fun estimatePingFromSignal(cell: ICell): Int {
+                  val sinr = cell.signalStrength?.sinr ?: 0
+                  return when {
+                      sinr > 20 -> 15
+                      sinr > 13 -> 30
+                      sinr > 5  -> 60
+                      else      -> 120
+                  }
+              }
+
+              private fun getActiveSubscriptionIds(): List<Int> {
+                  val telephonyManager = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+                  return try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                          telephonyManager.activeModemStackIds
+                      } else {
+                          listOf(0, 1)
+                      }
+                  } catch (e: Exception) {
+                      listOf(0)
+                  }
+              }
+
+              private fun detectModemChipset(): ModemChipset {
+                  val brand = Build.BRAND.lowercase()
+                  val hardware = Build.HARDWARE.lowercase()
+                  return when {
+                      brand.contains("samsung") && hardware.contains("exynos") -> ModemChipset.EXYNOS
+                      hardware.contains("mt") || hardware.contains("mediatek") -> ModemChipset.MEDIATEK
+                      hardware.contains("qcom") || hardware.contains("qualcomm") || hardware.contains("sdm") -> ModemChipset.QUALCOMM
+                      else -> ModemChipset.UNKNOWN
+                  }
+              }
+
+              // ===== JNI Native Declarations (dihubungkan ke modemd C helper) =====
+              private external fun nativeLockQualcomm(band: Int, cellId: String): Boolean
+              private external fun nativeUnlockQualcomm(): Boolean
+              private external fun nativeLockMediaTek(band: Int, cellId: String): Boolean
+              private external fun nativeUnlockMediaTek(): Boolean
+              private external fun nativeLockExynos(band: Int, cellId: String): Boolean
+              private external fun nativeUnlockExynos(): Boolean
+          }
+          EOF
+
+          # 6. Inject AutoLockService.kt (Foreground Service yang menggunakan ModemControllerImpl)
+          cat << 'EOF' > android/app/src/main/java/com/efira/app/autolock/AutoLockService.kt
+          package com.efira.app.autolock
+
+          import android.app.*
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Build
+          import android.os.IBinder
+          import androidx.core.app.NotificationCompat
+
+          class AutoLockService : Service() {
+              private lateinit var autoLockManager: AutoLockManager
+              private var isRunning = false
+
+              override fun onCreate() {
+                  super.onCreate()
+                  createNotificationChannel()
+                  val controller = ModemControllerImpl(applicationContext)
+                  autoLockManager = AutoLockManager(controller)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  when (intent?.action) {
+                      "START" -> {
+                          startForeground(1, createNotification("Auto-Lock Aktif: Memantau sinyal..."))
+                          if (!isRunning) startMonitoring()
+                      }
+                      "STOP" -> {
+                          isRunning = false
+                          stopForeground(STOP_FOREGROUND_REMOVE)
+                          stopSelf()
+                      }
+                  }
+                  return START_STICKY
+              }
+
+              private fun startMonitoring() {
+                  isRunning = true
+                  Thread {
+                      while (isRunning) {
+                          try {
+                              val controller = (autoLockManager.javaClass.getDeclaredField("modemController").apply { isAccessible = true }.get(autoLockManager) as ModemController)
+                              val cells = controller.getNeighbourCells()
+                              if (cells.isNotEmpty()) {
+                                  autoLockManager.evaluateAndLock(cells)
+                              }
+                              Thread.sleep(5000)
+                          } catch (e: Exception) {
+                              Thread.sleep(5000)
+                          }
+                      }
+                  }.apply {
+                      name = "AutoLock-Monitor"
+                      isDaemon = false
+                  }.start()
+              }
+
+              private fun createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val channel = NotificationChannel("autolock_channel", "Auto-Lock Service", NotificationManager.IMPORTANCE_LOW)
+                      val manager = getSystemService(NotificationManager::class.java)
+                      manager.createNotificationChannel(channel)
+                  }
+              }
+
+              private fun createNotification(text: String): Notification {
+                  val stopIntent = Intent(this, AutoLockService::class.java).apply { action = "STOP" }
+                  val pendingIntent = PendingIntent.getService(this, 0, stopIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                  return NotificationCompat.Builder(this, "autolock_channel")
+                      .setContentTitle("Efira Auto-Lock")
+                      .setContentText(text)
+                      .setSmallIcon(android.R.drawable.ic_menu_compass)
+                      .addAction(android.R.drawable.ic_media_pause, "Stop", pendingIntent)
+                      .setOngoing(true)
+                      .build()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onDestroy() {
+                  isRunning = false
+                  super.onDestroy()
+              }
+
+              companion object {
+                  fun start(context: Context) {
+                      val intent = Intent(context, AutoLockService::class.java).apply { action = "START" }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          context.startForegroundService(intent)
+                      } else {
+                          context.startService(intent)
+                      }
+                  }
+
+                  fun stop(context: Context) {
+                      val intent = Intent(context, AutoLockService::class.java).apply { action = "STOP" }
+                      context.startService(intent)
+                  }
+              }
+          }
+          EOF
+
+          # 7. Patch AndroidManifest.xml untuk mendaftarkan service dan izin
+          echo "📝 Menambahkan izin dan service ke AndroidManifest.xml..."
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          
+          if [ -f "$MANIFEST" ]; then
+              if ! grep -q "FOREGROUND_SERVICE" "$MANIFEST"; then
+                  sed -i '/<\/manifest>/i \    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />' "$MANIFEST"
+                  sed -i '/<\/manifest>/i \    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />' "$MANIFEST"
+                  sed -i '/<\/manifest>/i \    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />' "$MANIFEST"
+              fi
+              
+              if ! grep -q "AutoLockService" "$MANIFEST"; then
+                  sed -i '/<\/application>/i \        <service\n            android:name="com.efira.app.autolock.AutoLockService"\n            android:exported="false"\n            android:foregroundServiceType="connectedDevice" />' "$MANIFEST"
+              fi
+              echo "✅ AndroidManifest.xml berhasil di-patch."
+          else
+              echo "⚠️ AndroidManifest.xml tidak ditemukan di path yang diharapkan."
+          fi
+          
+          echo "✅ Penyuntikan kode Auto-Lock selesai."
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: 9862592
+          packages: 'platforms;android-34'
+          ndk-version: '26.1.10909125'
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x android/gradlew
+
+      - name: Build Debug APK (with Auto-Lock injected)
+        run: |
+          cd android
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Create GitHub Release and Upload APK
+        uses: softprops/action-gh-release@v2
+        if: success()
+        with:
+          tag_name: v1.0.0-autolock-${{ github.run_number }}
+          name: Efira Auto-Lock Build #${{ github.run_number }}
+          body: |
+            Build otomatis dengan mekanisme **Intelligent Auto-Locker** yang disuntikkan.
+            
+            **Fitur Mekanisme:**
+            - ✅ Lightweight Scoring (RSRP, SINR, Ping estimasi, tanpa tes download berat).
+            - ✅ Hysteresis Threshold (15 poin) + Cooldown (30 detik) untuk mencegah efek *ping-pong*.
+            - ✅ Fallback Mechanism (Otomatis unlock jika RSRP < -115 dBm).
+            - ✅ Terintegrasi dengan NetMonster Core & siap memanggil JNI `modemd`.
+            
+            *Catatan: Pastikan fungsi JNI `nativeLock*` diimplementasikan di sisi C (`android/modemd/`) agar perintah lock benar-benar dieksekusi ke hardware modem.*
+          files: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+          draft: false
+          prerelease: false
+        # Token dihapus: action akan otomatis menggunakan GITHUB_TOKEN bawaan GitHub yang aman dan tidak memerlukan konfigurasi manual.
